@@ -1,12 +1,27 @@
 #!/usr/bin/env bash
 
-export PYTHONPATH="$PWD/vllm:$PWD/vllm-ascend${PYTHONPATH:+:$PYTHONPATH}"
+set -euo pipefail
+
+# Resolve a paired source checkout from the launcher, even when invoked elsewhere.
+plugin_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+engine_root="$(dirname -- "$plugin_root")/vllm"
+if [[ -d "$plugin_root/vllm_ascend" && -d "$engine_root/vllm" ]]; then
+  export PYTHONPATH="$engine_root:$plugin_root${PYTHONPATH:+:$PYTHONPATH}"
+elif [[ -d "$PWD/vllm" && -d "$PWD/vllm-ascend" ]]; then
+  export PYTHONPATH="$PWD/vllm:$PWD/vllm-ascend${PYTHONPATH:+:$PYTHONPATH}"
+fi
+
+model=/home/hy4nxt
+if [[ $# -gt 0 && $1 != -* ]]; then
+  model=$1
+  shift
+fi
 export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-1024}"
 export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
 export VLLM_LOGGING_LEVEL="${VLLM_LOGGING_LEVEL:-INFO}"
 export VLLM_USE_V2_MODEL_RUNNER=1
 
-exec vllm serve /home/hy4nxt \
+exec vllm serve "$model" \
   --host 127.0.0.1 --port 8000 \
   --tensor-parallel-size 8 --enable-expert-parallel \
   --served-model-name hy4-flash --trust-remote-code \

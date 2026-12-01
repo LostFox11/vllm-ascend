@@ -1,0 +1,4 @@
+pr: 10
+entries:
+  - category: documentation
+    text: The HY4 Flash single-service launcher accepts a checkpoint path as its first argument and forwards subsequent vLLM options.

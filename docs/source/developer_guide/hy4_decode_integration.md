@@ -18,7 +18,16 @@ The recorded environment uses Python 3.12, CANN/HIXL 9.3, torch-npu
 These native dependencies are external. Register torch-npu before probing
 Triton or loading RoPE kernels.
 
-Use `examples/hy4flash/start_hy4flash.sh` for one service, or the
+For one service handling both prefill and decode, pass the checkpoint as the
+first launcher argument. Subsequent arguments are passed directly to vLLM.
+
+```bash
+bash examples/hy4flash/start_hy4flash.sh /path/to/HY4-Flash --port 8100
+```
+
+Omitting the checkpoint uses `/home/hy4nxt`. The launcher uses sibling
+`vllm` and plugin source checkouts when available. An installed runtime can
+also be used with its existing Python environment. See the
 [PD launch examples](../../../examples/hy4flash/pd_118/README.md) for separate
 Prefill and Decode services. Update model, source and CANN paths for your host.
 Mooncake's `kv_connector_extra_config.ascend_local_comm_res_path` must point
