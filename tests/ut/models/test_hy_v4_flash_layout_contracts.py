@@ -2,6 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Contracts for packed C8 and layout-only fusion fallbacks."""
 
+import pickle
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -73,26 +78,30 @@ def test_restored_native_attention_dispatches_to_cann_with_host_lengths(monkeypa
     assert calls[0]["return_softmax_lse"] is True
 
 
+@pytest.mark.parametrize("values_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("query_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("with_scores", [False, True])
 @pytest.mark.parametrize("empty_row", [False, True])
-def test_packed_c8_keeps_mask_and_precomputed_score_permutation(with_scores, empty_row):
+def test_packed_c8_keeps_mask_and_precomputed_score_permutation(with_scores, empty_row, values_dtype, query_dtype):
     generator = torch.Generator().manual_seed(1024)
     selected = torch.tensor([[-1, 3, -1, 7]])
     if empty_row:
         selected.fill_(-1)
-    values = torch.randn(1, 4, 576, generator=generator)
+    values = torch.randn(1, 4, 576, generator=generator).to(values_dtype)
     mask = torch.tensor([[[[False, False, True, True]]]])
     if empty_row:
         mask.fill_(True)
     values.masked_fill_(mask.reshape(1, 4, 1), 0)
     old = CompactFIAKV(values[:, :, None, :512].contiguous(), values[:, :, None, 512:].contiguous(), mask)
     packed = PackedC8KV(values, mask)
-    query = torch.randn(1, 2, 576, generator=generator)
+    query = torch.randn(1, 2, 576, generator=generator).to(query_dtype)
     sink = torch.randn(2, generator=generator)
     scores = torch.randn(1, 2, 4, generator=generator) if with_scores else None
     kwargs = dict(length_provider=None, metadata=None, scores=scores)
     expected = native_mla_context(query, selected, old, sink, 576**-0.5, **kwargs)
     actual = native_mla_context(query, selected, packed, sink, 576**-0.5, **kwargs)
+    assert actual.dtype == query_dtype
+    assert packed.values is values and values.dtype == values_dtype
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
@@ -119,3 +128,99 @@ def test_rope_cpu_inputs_select_original_cat_path():
     value = torch.zeros(6, 16, 64)
     phase = torch.zeros(6, 1, 32)
     assert pack_rope_inputs(value[..., ::2], value[..., 1::2], phase, phase) is None
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("token_start", [0, 3])
+@pytest.mark.parametrize("graph_queries", [None, 3])
+def test_fia_provider_builder_retains_request_slice_and_layer_contract(sparse, token_start, graph_queries):
+    from types import SimpleNamespace
+
+    layer = SimpleNamespace(
+        layer_name="attn",
+        window=128,
+        max_model_len=64,
+        indexer=SimpleNamespace(ratio=3, budget=7) if sparse else None,
+    )
+    selected = torch.empty(3, 128, dtype=torch.int64)
+    build = attention.AscendHYV4FlashAttention._fia_length_provider
+    provider = build(layer, selected, token_start, graph_queries)
+    assert provider != build(layer, selected, token_start, graph_queries)
+    meta = SimpleNamespace(seq_lens=[127, 129], query_start_loc=[0, 3, 6])
+    expected = ([23, 24, 22] if token_start == 0 else [22, 23, 24]) if sparse else [64, 64, 64]
+    assert provider.resolve({"attn": meta}) == {"actual_seq_kvlen": expected}
+
+
+def test_kv_types_keep_public_identity_and_pickle_path():
+    from vllm_ascend.models.hy_v4_flash import fia_lengths
+
+    assert fia_lengths.CompactFIAKV is cache_ops.CompactKV
+    assert fia_lengths.PackedC8KV is cache_ops.PackedC8KV
+    for cls, fields in [
+        (fia_lengths.CompactFIAKV, ("nope", "rope", "mask")),
+        (fia_lengths.PackedC8KV, ("values", "mask")),
+    ]:
+        assert cls._fields == fields
+        rows = cls(*(torch.zeros(1) for _ in fields))
+        restored = pickle.loads(pickle.dumps(rows))
+        assert type(restored) is cls
+        for actual, expected in zip(restored, rows, strict=True):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert fia_lengths.CompactFIAKV.__module__ == cache_ops.__name__
+    assert fia_lengths.PackedC8KV.__module__ == fia_lengths.__name__
+
+
+@pytest.mark.parametrize("first", ["cache", "fia_lengths"])
+def test_kv_modules_import_in_either_order(first):
+    root = Path(__file__).resolve().parents[3]
+    code = f"""
+import importlib
+import runpy
+runpy.run_path('tests/ut/conftest.py')
+prefix = 'vllm_ascend.models.hy_v4_flash.'
+importlib.import_module(prefix + {first!r})
+cache = importlib.import_module(prefix + 'cache')
+fia = importlib.import_module(prefix + 'fia_lengths')
+assert cache.PackedC8KV is fia.PackedC8KV
+assert cache.CompactKV is fia.CompactFIAKV
+"""
+    subprocess.run([sys.executable, "-c", code], cwd=root, check=True, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("supplied_output", [False, True])
+@pytest.mark.parametrize("noncontiguous", [False, True])
+def test_packed_fallback_preserves_padding_and_output_storage(monkeypatch, supplied_output, noncontiguous):
+    selected = torch.tensor([[-1, 3, -1, 7], [-1, -1, -1, -1]], dtype=torch.int32)
+    if noncontiguous:
+        storage = torch.full((2, 8), -1, dtype=selected.dtype)
+        storage[:, ::2].copy_(selected)
+        selected = storage[:, ::2]
+        assert not selected.is_contiguous()
+    before = selected.clone()
+    cache = torch.zeros(1, 656, dtype=torch.uint8)
+    table = torch.zeros(1, dtype=torch.int32)
+    nope = torch.zeros(2, 4, 1, 512)
+    rope = torch.zeros(2, 4, 1, 64)
+    nope[0, 0].fill_(3)
+    nope[0, 1].fill_(7)
+    rope[0, 0].fill_(13)
+    rope[0, 1].fill_(17)
+    mask = torch.tensor([[[[False, False, True, True]]], [[[True, True, True, True]]]])
+    calls = []
+
+    def legacy(actual_cache, actual_table, block_size, positions):
+        assert actual_cache is cache and actual_table is table
+        assert block_size == 64 and positions is selected
+        calls.append("legacy")
+        return cache_ops.CompactKV(nope, rope, mask)
+
+    monkeypatch.setattr(cache_ops, "gather_compact_c8_rows", legacy)
+    output = cache_ops.empty_packed_c8_rows(2, 4, "cpu") if supplied_output else None
+    actual = cache_ops.gather_compact_c8_packed_rows(cache, table, 64, selected, output=output)
+    assert type(actual) is PackedC8KV
+    assert calls == ["legacy"]
+    torch.testing.assert_close(actual.values, torch.cat((nope[:, :, 0], rope[:, :, 0]), -1).bfloat16(), rtol=0, atol=0)
+    torch.testing.assert_close(actual.mask, mask)
+    torch.testing.assert_close(selected, before)
+    if output is not None:
+        assert actual.values is output.values and actual.mask is output.mask

@@ -89,6 +89,27 @@ class DecodeAttentionMixin:
         )
         out[start:stop].copy_(_head_bmm(context, wv).reshape_as(out[start:stop]))
 
+    def _gather_decode_batch(self, cache, meta, block_size, selected, num_queries, batch_size):
+        """Read rank-wide C8 rows for [batch * queries, candidates] indices.
+
+        Callers build selected on the query device with one row per query.
+        The index tensor therefore owns allocation geometry for either reader;
+        query activations are not needed to gather KV rows.
+        """
+        allocate_rows, gather_rows = self._decode_c8_reader()
+        kv_rows = allocate_rows(selected.shape[0], selected.shape[-1], selected.device)
+        for request in range(batch_size):
+            query_start = request * num_queries
+            query_stop = query_start + num_queries
+            gather_rows(
+                cache,
+                meta.block_table[request],
+                block_size,
+                selected[query_start:query_stop],
+                output=tuple(buffer[query_start:query_stop] for buffer in kv_rows),
+            )
+        return kv_rows
+
     def _forward_decode_graph(self, meta, cache, block_size, hidden, q_c, positions, query, wv, out):
         seq_lens = meta.decode_seq_lens
         num_tokens = query.shape[0]
@@ -187,18 +208,7 @@ class DecodeAttentionMixin:
                 snapshot[:num_tokens, :window].copy_(selected)
             direct_rows = self._can_gather_decode_rows(cache, query.dtype)
             if direct_rows:
-                allocate_rows, gather_rows = self._decode_c8_reader()
-                rows = allocate_rows(num_tokens, window, query.device)
-                for request in range(batch_size):
-                    start = request * num_queries
-                    stop = start + num_queries
-                    gather_rows(
-                        cache,
-                        meta.block_table[request],
-                        block_size,
-                        selected[start:stop],
-                        output=tuple(tensor[start:stop] for tensor in rows),
-                    )
+                rows = self._gather_decode_batch(cache, meta, block_size, selected, num_queries, batch_size)
             else:
                 rows = torch.empty(
                     (num_tokens, window, query.shape[-1]),
@@ -449,18 +459,7 @@ class DecodeAttentionMixin:
                 logger.info_once("HYV4 Flash uses batched compact CANN C8 attention for sparse Decode verification.")
                 return
             if self._can_gather_decode_rows(cache, query.dtype):
-                allocate_rows, gather_rows = self._decode_c8_reader()
-                rows = allocate_rows(num_tokens, selected.shape[-1], query.device)
-                for request in range(batch_size):
-                    start = request * num_queries
-                    stop = start + num_queries
-                    gather_rows(
-                        cache,
-                        meta.block_table[request],
-                        block_size,
-                        selected[start:stop],
-                        output=tuple(tensor[start:stop] for tensor in rows),
-                    )
+                rows = self._gather_decode_batch(cache, meta, block_size, selected, num_queries, batch_size)
             else:
                 logical = selected.view(batch_size, -1).clamp_min(0)
                 packed = self._gather(

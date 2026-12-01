@@ -13,6 +13,8 @@ from vllm_ascend.device.device_config import is_950
 from .config import uses_prefill_ops
 
 ACL_FORMAT_ND = 2
+# HY4 MLA value width; the remaining query/key channels carry RoPE.
+MLA_LATENT_DIM = 512
 BF16_QUERY_PROJECTION_LAYER = 1
 QUERY_CHUNK = 16
 C8_PREFILL_MAX_HEADS = 16
@@ -260,86 +262,6 @@ def expand_decode_candidates(groups, visible):
     return output
 
 
-@triton.jit
-def _sink_softmax_pv(
-    scores,
-    values,
-    selected,
-    sink,
-    output,
-    heads: tl.constexpr,
-    candidates: tl.constexpr,
-    value_width: tl.constexpr,
-    value_stride: tl.constexpr,
-    selected_stride: tl.constexpr,
-    scale: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-    INVALID_MASK: tl.constexpr,
-):
-    row_head = tl.program_id(0)
-    row = row_head // heads
-    head = row_head % heads
-    k = tl.arange(0, BLOCK_K)
-    d = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
-    valid_k = k < candidates
-    ids = tl.load(selected + row * selected_stride + k, valid_k, 1 if INVALID_MASK else -1)
-    valid_ids = ids == 0 if INVALID_MASK else ids >= 0
-    logits = tl.load(scores + row_head * candidates + k, valid_k, 0) * scale
-    logits = tl.where(valid_k & valid_ids, logits, float("-inf"))
-    sink_logit = tl.load(sink + head).to(tl.float32)
-    maximum = tl.maximum(tl.max(logits, 0), sink_logit)
-    p = tl.exp(logits - maximum)
-    denominator = tl.sum(p, 0) + tl.exp(sink_logit - maximum)
-    result = tl.zeros((BLOCK_D,), tl.float32)
-    for start in range(tl.cdiv(candidates, 128)):
-        kk = start * 128 + tl.arange(0, 128)
-        index = tl.load(selected + row * selected_stride + kk, kk < candidates, 1 if INVALID_MASK else -1)
-        valid_index = index == 0 if INVALID_MASK else index >= 0
-        s = tl.load(scores + row_head * candidates + kk, kk < candidates, 0) * scale
-        probability = tl.exp(tl.where((kk < candidates) & valid_index, s, float("-inf")) - maximum) / denominator
-        value = tl.load(
-            values + row * candidates * value_stride + kk[:, None] * value_stride + d[None, :],
-            ((kk < candidates) & valid_index)[:, None] & (d[None, :] < value_width),
-            0,
-        ).to(tl.float32)
-        result += tl.sum(probability[:, None] * value, 0)
-    tl.store(output + row_head * value_width + d, result, d < value_width)
-
-
-def fused_fp32_mla_context(query, selected, kv, sink, scale, *, invalid_mask=None, scores=None, output_dtype=None):
-    rows, heads, _ = query.shape
-    candidates = selected.shape[-1]
-    values = kv.contiguous()
-    if scores is None:
-        scores = torch.bmm(query.float(), values.transpose(1, 2))
-    scores = scores.contiguous()
-    indices = selected if invalid_mask is None else invalid_mask.reshape(rows, candidates)
-    output = torch.empty((rows, heads, 512), device=query.device, dtype=output_dtype or query.dtype)
-    if rows == 0 or candidates == 0:
-        return output.zero_()
-    block_d = 64
-    _sink_softmax_pv[(rows * heads, triton.cdiv(512, block_d))](
-        scores,
-        values,
-        indices,
-        sink,
-        output,
-        heads,
-        candidates,
-        512,
-        values.shape[-1],
-        indices.stride(0),
-        scale,
-        triton.next_power_of_2(candidates),
-        block_d,
-        invalid_mask is not None,
-        num_warps=4,
-        enable_fp_fusion=False,
-    )
-    return output
-
-
 def uses_decode_fusions(config):
     """Decode fusion is part of the 950 runtime, independent of configuration."""
     return not uses_prefill_ops(config) and is_950()
@@ -371,16 +293,16 @@ def _fia_kv_inputs(query, selected, kv):
     if isinstance(kv, PackedC8KV):
         keys = kv.values.to(query.dtype)
         return (
-            keys[..., :512].unsqueeze(2).contiguous(),
-            keys[..., 512:].unsqueeze(2).contiguous(),
+            keys[..., :MLA_LATENT_DIM].unsqueeze(2).contiguous(),
+            keys[..., MLA_LATENT_DIM:].unsqueeze(2).contiguous(),
         )
     if isinstance(kv, tuple):
         nope, rope, _ = kv
         nope, rope = nope.to(query.dtype), rope.to(query.dtype)
     else:
         keys = kv.to(query.dtype).unsqueeze(2)
-        nope = keys[..., :512].contiguous()
-        rope = keys[..., 512:].contiguous()
+        nope = keys[..., :MLA_LATENT_DIM].contiguous()
+        rope = keys[..., MLA_LATENT_DIM:].contiguous()
     if not isinstance(kv, CompactFIAKV):
         nope, rope = compact_fia_rows(selected, nope, rope)
     return nope.contiguous(), rope.contiguous()
@@ -404,10 +326,10 @@ def native_mla_context(
         )
     nope, rope = _fia_kv_inputs(query, selected, kv)
     kwargs = dict(
-        query=query[..., :512].unsqueeze(1).contiguous(),
+        query=query[..., :MLA_LATENT_DIM].unsqueeze(1).contiguous(),
         key=nope,
         value=nope,
-        query_rope=query[..., 512:].unsqueeze(1).contiguous(),
+        query_rope=query[..., MLA_LATENT_DIM:].unsqueeze(1).contiguous(),
         key_rope=rope,
         num_query_heads=query.shape[1],
         num_key_value_heads=1,
@@ -418,7 +340,7 @@ def native_mla_context(
         return_softmax_lse=True,
     )
     kwargs.update(length_provider.resolve(metadata))
-    if query.device.type == "npu" and torch.npu.is_current_stream_capturing():
+    if torch.npu.is_current_stream_capturing():
         from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
 
         workspace_kwargs = {**kwargs, "actual_seq_kvlen": [selected.shape[1]] * query.shape[0]}
@@ -436,7 +358,9 @@ def native_mla_context(
             workspace_key,
             lambda: torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(**workspace_kwargs),
         )
-        output = torch.empty((query.shape[0], 1, query.shape[1], 512), dtype=query.dtype, device=query.device)
+        output = torch.empty(
+            (query.shape[0], 1, query.shape[1], MLA_LATENT_DIM), dtype=query.dtype, device=query.device
+        )
         lse = torch.empty((query.shape[0], query.shape[1], 1, 1), dtype=torch.float32, device=query.device)
         register_task(
             torch_npu.npu_fused_infer_attention_score_v2.out,
@@ -457,18 +381,16 @@ def _reference_mla_context(
     invalid_mask = None
     if isinstance(kv, PackedC8KV):
         values, invalid_mask = kv
-        if scores is not None:
-            order = torch.argsort((selected < 0).to(torch.int32), dim=-1, stable=True)
-            scores = scores.gather(-1, order[:, None].expand(-1, scores.shape[1], -1))
+        values = values.float()
     elif isinstance(kv, tuple):
         nope, rope, mask = kv
         values = torch.cat((nope[:, :, 0].float(), rope[:, :, 0].float()), dim=-1)
         invalid_mask = mask
-        if isinstance(kv, CompactFIAKV) and scores is not None:
-            order = torch.argsort((selected < 0).to(torch.int32), dim=-1, stable=True)
-            scores = scores.gather(-1, order[:, None].expand(-1, scores.shape[1], -1))
     else:
         values = kv.float()
+    if scores is not None and isinstance(kv, (PackedC8KV, CompactFIAKV)):
+        order = torch.argsort((selected < 0).to(torch.int32), dim=-1, stable=True)
+        scores = scores.gather(-1, order[:, None].expand(-1, scores.shape[1], -1))
     attention_query = query if query_fp32 is None else query_fp32
     # CPU execution is for reference tests; no CANN/Triton launch is possible.
     if scores is None:
@@ -477,7 +399,7 @@ def _reference_mla_context(
     logits = (scores * scale).masked_fill(invalid[:, None], -torch.inf)
     logits = torch.cat((logits, sink[None, :, None].expand(query.shape[0], -1, 1)), -1)
     probabilities = logits.softmax(-1)[..., :-1]
-    return torch.bmm(probabilities, values[..., :512]).to(query.dtype)
+    return torch.bmm(probabilities, values[..., :MLA_LATENT_DIM]).to(query.dtype)
 
 
 def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True):

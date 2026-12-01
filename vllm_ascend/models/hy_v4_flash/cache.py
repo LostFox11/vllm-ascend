@@ -20,6 +20,17 @@ class CompactKV(NamedTuple):
     mask: torch.Tensor
 
 
+class PackedC8KV(NamedTuple):
+    """Stable-packed BF16 [query, candidate, 576] KV with its invalid mask."""
+
+    values: torch.Tensor
+    mask: torch.Tensor
+
+
+# Preserve the public serialization path used before the type moved here.
+PackedC8KV.__module__ = __package__ + ".fia_lengths"
+
+
 def compact_kv_rows(selected, nope, rope):
     """Stable-pack valid KV rows and zero padding for attention readers.
 
@@ -542,8 +553,6 @@ def _compact_c8_positions_and_mask(
 
 
 def empty_packed_c8_rows(queries, candidates, device):
-    from .fia_lengths import PackedC8KV
-
     return PackedC8KV(
         torch.empty((queries, candidates, _LATENT + _ROPE), dtype=torch.bfloat16, device=device),
         torch.empty((queries, 1, 1, candidates), dtype=torch.bool, device=device),
@@ -552,8 +561,6 @@ def empty_packed_c8_rows(queries, candidates, device):
 
 def gather_compact_c8_packed_rows(cache, block_table, block_size, positions, *, output=None):
     """Read stable-packed BF16 KV for the CANN FIA input adapter."""
-    from .fia_lengths import PackedC8KV
-
     queries, candidates = positions.shape
     if output is None:
         output = empty_packed_c8_rows(queries, candidates, cache.device)

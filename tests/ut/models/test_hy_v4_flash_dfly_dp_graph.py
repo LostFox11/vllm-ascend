@@ -308,6 +308,36 @@ def test_c8_metadata_buffers_survive_batch_shrink_and_keep_padding_invalid():
                 assert captured.indices[request, query].tolist() == expected
 
 
+@pytest.mark.parametrize("supported", [False, True])
+def test_metadata_selects_fused_preparation_without_overwriting_its_outputs(monkeypatch, supported):
+    spec = make_speculator(3)
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 18, 3)
+    captured = spec._query_attention_state(desc, 0, None)["draft.0"]
+    spec._prepare_query(target_inputs(spec, 2), 2, 3)
+    spec.device = SimpleNamespace(type="npu")
+
+    def prepare(*args):
+        if supported:
+            captured.block_table.zero_()
+            captured.block_table[:2].fill_(17)
+            captured.indices.fill_(-1)
+            captured.indices[:2].fill_(5)
+        return supported
+
+    fused = Mock(side_effect=prepare)
+    monkeypatch.setattr(dfly_ops, "try_prepare_c8_metadata", fused)
+    target = {"target.0": SimpleNamespace(block_table=torch.full((2, 16), 7, dtype=torch.int32))}
+    spec._query_attention_state(desc, 2, target)
+    fused.assert_called_once()
+    if supported:
+        assert captured.block_table[:2].eq(17).all()
+        assert captured.indices[:2].eq(5).all()
+    else:
+        assert captured.block_table[:2].eq(7).all()
+    assert captured.block_table[2:].eq(0).all()
+    assert captured.indices[2:].eq(-1).all()
+
+
 def test_capture_prepares_metadata_outside_model_graph(monkeypatch):
     spec = make_speculator()
     state = {"switched": False, "in_graph": False}
@@ -474,3 +504,41 @@ def test_memory_profile_keeps_mrope_shape_before_attention_binding():
     )
     assert observed == [torch.Size([3, 12])]
     assert result.eq(-1).all()
+
+
+def test_graph_metadata_buffers_keep_storage_across_batch_shrink():
+    spec = make_speculator(3)
+    full = BatchExecutionDescriptor(CUDAGraphMode.FULL, 18, 3)
+    first = spec._query_attention_state(full, 0, None)["draft.0"]
+    table = spec.query_block_tables[0]
+    indices = spec.query_indices[0]
+    table.fill_(7)
+    indices.fill_(9)
+
+    small = BatchExecutionDescriptor(CUDAGraphMode.FULL, 6, 1)
+    shrunk = spec._query_attention_state(small, 0, None)["draft.0"]
+    assert spec.query_block_tables[0] is table
+    assert spec.query_indices[0] is indices
+    assert shrunk.block_table.data_ptr() == first.block_table.data_ptr()
+    assert shrunk.indices.data_ptr() == first.indices.data_ptr()
+    assert shrunk.block_table.eq(0).all()
+    assert shrunk.indices.eq(-1).all()
+    assert table[1:].eq(7).all()
+    assert indices[1:].eq(9).all()
+
+
+def test_graph_metadata_preserves_distinct_target_sources():
+    spec = make_speculator(3)
+    spec.model.layers.append(SimpleNamespace(self_attn=SimpleNamespace(layer_name="draft.1")))
+    second = SimpleNamespace(layer_name="target.1", kv_cache=torch.zeros(1, 1, 8, 576))
+    spec.kv_layers += (second,)
+    spec.index_layers += (SimpleNamespace(topk_snapshot=spec.index_layers[0].topk_snapshot.clone()),)
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 18, 3)
+    metadata = spec._query_attention_state(desc, 0, None)
+    assert metadata["draft.0"].block_size == 16
+    assert metadata["draft.1"].block_size == 8
+    left, right = spec.query_block_tables
+    assert left.shape[1] == 16
+    assert right.shape[1] == 32
+    assert left.data_ptr() != right.data_ptr()
+    assert spec.query_indices[0].data_ptr() != spec.query_indices[1].data_ptr()

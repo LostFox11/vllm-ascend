@@ -1366,17 +1366,18 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         self._attend_decoded(query, selected, kv_selected, wv, out)
 
     def _fia_length_provider(self, selected, token_start, graph_queries=None):
-        from .fia_lengths import FIALengthProvider
+        """Describe this call's KV lengths without sharing provider identity."""
+        from .fia_lengths import DEFAULT_INDEXPOOL_BUDGET, DEFAULT_INDEXPOOL_RATIO, FIALengthProvider
 
         return FIALengthProvider(
-            self.layer_name,
-            token_start,
-            selected.shape[0],
-            selected.shape[1],
-            min(self.window, self.max_model_len) if self.indexer is None else None,
-            self.indexer.ratio if self.indexer is not None else 4,
-            self.indexer.budget if self.indexer is not None else 511,
-            graph_queries,
+            layer_name=self.layer_name,
+            row_start=token_start,
+            rows=selected.shape[0],
+            capacity=selected.shape[1],
+            window=min(self.window, self.max_model_len) if self.indexer is None else None,
+            ratio=self.indexer.ratio if self.indexer is not None else DEFAULT_INDEXPOOL_RATIO,
+            budget=self.indexer.budget if self.indexer is not None else DEFAULT_INDEXPOOL_BUDGET,
+            graph_queries=graph_queries,
         )
 
     def _decode_c8_reader(self):
@@ -1420,40 +1421,36 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
                 length_provider=self._fia_length_provider(selected, token_start, graph_queries),
                 metadata=get_flash_attention_metadata(self.layer_name),
             )
-            value = _head_bmm(context, wv)
-            if out is None:
-                return value
-            out.copy_(value.reshape_as(out))
-            return
-        attention_query = query if query_fp32 is None else query_fp32
-        if fuse_prefill_logits:
-            from .attention_ops import build_mla_logits
+        else:
+            attention_query = query if query_fp32 is None else query_fp32
+            if fuse_prefill_logits:
+                from .attention_ops import build_mla_logits
 
-            scores = torch.bmm(attention_query.float(), kv_selected.float().transpose(1, 2))
-            if torch_npu.get_npu_format(scores) != ACL_FORMAT_ND:
-                scores = torch_npu.npu_format_cast(scores, ACL_FORMAT_ND)
-            logits = build_mla_logits(scores, selected, self.learnable_sink_param, self.scale)
-            # Keep the same FP32 softmax and PV reductions as the eager path.
-            probs = logits.softmax(dim=-1)[..., :-1]
-        elif scores is not None:
-            logits = self.ops.build_mla_logits(scores, selected, self.learnable_sink_param, self.scale)
-            # Use the reference FP32 softmax reduction before discarding the sink.
-            probs = logits.softmax(dim=-1)[..., :-1]
-        else:
-            probs = mla_attention_probs(
-                attention_query,
-                kv_selected,
-                selected,
-                self.learnable_sink_param,
-                self.scale,
-            )
-        values = kv_selected[..., : self.latent_dim].float()
-        if split_pv:
-            # The batched FP32 PV kernel changes the 2048-wide reduction order.
-            context = torch.cat([torch.bmm(p, v) for p, v in zip(probs.split(1), values.split(1))])
-        else:
-            context = torch.bmm(probs, values)
-        context = context.to(query.dtype)
+                scores = torch.bmm(attention_query.float(), kv_selected.float().transpose(1, 2))
+                if torch_npu.get_npu_format(scores) != ACL_FORMAT_ND:
+                    scores = torch_npu.npu_format_cast(scores, ACL_FORMAT_ND)
+                logits = build_mla_logits(scores, selected, self.learnable_sink_param, self.scale)
+                # Keep the same FP32 softmax and PV reductions as the eager path.
+                probs = logits.softmax(dim=-1)[..., :-1]
+            elif scores is not None:
+                logits = self.ops.build_mla_logits(scores, selected, self.learnable_sink_param, self.scale)
+                # Use the reference FP32 softmax reduction before discarding the sink.
+                probs = logits.softmax(dim=-1)[..., :-1]
+            else:
+                probs = mla_attention_probs(
+                    attention_query,
+                    kv_selected,
+                    selected,
+                    self.learnable_sink_param,
+                    self.scale,
+                )
+            values = kv_selected[..., : self.latent_dim].float()
+            if split_pv:
+                # The batched FP32 PV kernel changes the 2048-wide reduction order.
+                context = torch.cat([torch.bmm(p, v) for p, v in zip(probs.split(1), values.split(1))])
+            else:
+                context = torch.bmm(probs, values)
+            context = context.to(query.dtype)
         value = _head_bmm(context, wv)
         if out is None:
             return value

@@ -36,9 +36,7 @@ def _engram_inverse_rms(value, weight, epsilon, use_cann, *, layer_name=None):
     from .attention import get_flash_attention_metadata
     from .attention_ops import is_decode_batch
 
-    if is_decode_batch(get_flash_attention_metadata(layer_name)):
-        return torch_npu.npu_rms_norm(value, weight, epsilon)[1]
-    if (
+    if is_decode_batch(get_flash_attention_metadata(layer_name)) or (
         use_cann
         and value.device.type == "npu"
         and value.dtype == weight.dtype == torch.float32

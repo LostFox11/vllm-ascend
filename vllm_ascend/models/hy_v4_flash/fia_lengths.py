@@ -3,21 +3,17 @@
 
 from bisect import bisect_right
 from dataclasses import dataclass
-from typing import NamedTuple
-
-import torch
 
 from .cache import CompactKV as CompactFIAKV
+from .cache import PackedC8KV
 from .cache import compact_kv_rows as compact_fia_rows
 
 __all__ = ["CompactFIAKV", "FIALengthProvider", "PackedC8KV", "compact_fia_rows"]
 
 
-class PackedC8KV(NamedTuple):
-    """Stable-packed BF16 [query, candidate, 576] KV with its invalid mask."""
-
-    values: torch.Tensor
-    mask: torch.Tensor
+# Default sparse-history contract: recalled compressed groups plus the causal tail.
+DEFAULT_INDEXPOOL_RATIO = 4
+DEFAULT_INDEXPOOL_BUDGET = 511
 
 
 @dataclass(frozen=True, eq=False)
@@ -28,8 +24,8 @@ class FIALengthProvider:
     rows: int
     capacity: int
     window: int | None
-    ratio: int = 4
-    budget: int = 511
+    ratio: int = DEFAULT_INDEXPOOL_RATIO
+    budget: int = DEFAULT_INDEXPOOL_BUDGET
     graph_queries: int | None = None
 
     def resolve(self, context):
