@@ -43,14 +43,51 @@ def test_explicit_metadata_ignores_dictionary_order(layer_context, first):
     assert attention.get_flash_attention_metadata("unrelated.attn") is None
 
 
-def test_native_decode_dispatch_uses_own_layer(layer_context):
+@pytest.mark.parametrize(
+    ("prefill_reqs", "graph", "expected_cast", "expected_quant"),
+    [
+        ((False, False), True, True, True),
+        ((False, False), False, False, False),
+        ((True, False), False, False, False),
+        ((), True, False, False),
+    ],
+    ids=["decode-graph", "decode-eager", "mixed", "graph-without-request-flags"],
+)
+def test_mixed_service_output_gate_uses_own_layer(
+    layer_context, monkeypatch, prefill_reqs, graph, expected_cast, expected_quant
+):
+    _, own, _ = layer_context
+    own.prefill_reqs = prefill_reqs
+    own.seq_lens = (1, 2)
+    own.query_start_loc = (0, 1, 2)
+    own.decode_seq_lens = torch.tensor(own.seq_lens) if graph else None
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = "layers.8.attn"
-    layer.native_decode_attention = True
-    layer._forward_native_decode = Mock(return_value="decode")
-    layer._forward_existing = Mock(side_effect=AssertionError("wrong layer selected Prefill"))
-    assert layer(torch.empty(2), torch.empty(2, 4)) == "decode"
+    layer.native_decode_attention = layer.fuse_attn_output_gate = True
+    layer.use_cann_prefill = layer.overlap_attn_output_gate = layer.sequence_parallel_output = False
+    layer.local_heads = 1
+    layer.latent_dim = layer.nope_dim = layer.rope_dim = layer.v_dim = 2
+    layer.post_proj_norm = None
+    layer._project_query = lambda hidden: (hidden, hidden)
+    layer.kv_a_proj_with_mqa = lambda hidden: (hidden,)
+    layer.kv_a_layernorm = lambda value: value
+    layer._rotate_qk = lambda positions, q, k: (q, k)
+    layer._can_fuse_output_gate = lambda value: True
+    layer.linear_gate = lambda hidden: (hidden[:, :2],)  # noncontiguous gate logits
+    layer._forward_paged = lambda *args, **kwargs: torch.full_like(args[-1], 3)
+    cast = Mock(side_effect=lambda logits, fmt: logits)
+    monkeypatch.setattr(attention.torch_npu, "npu_format_cast", cast)
+    quantize = Mock(side_effect=lambda value, logits: (value * logits.sigmoid(), None))
+    layer.ops = SimpleNamespace(gate_dynamic_mx_quant=quantize)
+    layer.o_proj = lambda value: (value.quantized if isinstance(value, attention.PreparedLinearInput) else value,)
+
+    hidden = torch.arange(8).reshape(2, 4).float()
+    torch.testing.assert_close(layer(torch.arange(2), hidden), 3 * hidden[:, :2].sigmoid())
+    assert cast.called == expected_cast
+    assert quantize.called == expected_quant
+    if expected_quant:
+        assert quantize.call_args.args[1].is_contiguous()
 
 
 def test_native_context_receives_own_cache_group_metadata(layer_context, monkeypatch):
@@ -147,3 +184,51 @@ def test_model_binds_each_module_to_owner_and_head_to_last_layer():
         assert layer.mlp.metadata_layer_name == layer.mlp.gate.metadata_layer_name == expected
         assert layer.engram_layer.metadata_layer_name == expected
     assert head.metadata_layer_name == layers[-1].self_attn.layer_name
+
+
+def test_moe_normalizes_runner_output_for_its_own_decode_batch(layer_context, monkeypatch):
+    layer = moe.AscendFlashMoE.__new__(moe.AscendFlashMoE)
+    torch.nn.Module.__init__(layer)
+    layer.metadata_layer_name = "layers.8.attn"
+    weight = torch.ones(4)
+    layer.combine_output_norm = SimpleNamespace(weight=weight, variance_epsilon=1e-5)
+    hidden = torch.arange(8).view(1, 2, 4).float()
+    flat = hidden.view(2, 4)
+    layer.gate = lambda x: (x, None)
+    combined = flat + 3
+    layer.experts = Mock(return_value=combined)
+    native_norm = Mock(return_value=(combined + 1, None))
+    monkeypatch.setattr(moe, "is_950", lambda: True)
+    monkeypatch.setattr(moe.torch_npu, "npu_rms_norm", native_norm)
+    torch.testing.assert_close(layer(hidden), hidden + 4)
+    assert set(layer.experts.call_args.kwargs) == {"hidden_states", "router_logits"}
+    native_norm.assert_called_once_with(combined, weight, 1e-5)
+
+
+def test_short_graph_checks_all_sparse_groups_and_ignores_other_layers():
+    from vllm_ascend.models.hy_v4_flash.model_state import FlashAclGraphManager
+
+    manager = object.__new__(FlashAclGraphManager)
+    manager._short_limits = {"sparse1": 8, "sparse2": 16}
+    groups = {"window": object(), "sparse2": metadata(starts=(0, 16)), "sparse1": metadata(starts=(0, 8))}
+    assert manager._can_replay_short_graph(groups)
+    groups["sparse2"] = metadata(starts=(0, 17))
+    assert not manager._can_replay_short_graph(groups)
+    del groups["sparse2"]
+    assert not manager._can_replay_short_graph(groups)
+
+
+@pytest.mark.parametrize(
+    ("flags", "prefill", "decode"),
+    [
+        (None, False, False),
+        ((), False, False),
+        ((True, True), True, False),
+        ((False, False), False, True),
+        ((False, True), False, False),
+    ],
+)
+def test_batch_classification_requires_known_uniform_request_flags(flags, prefill, decode):
+    batch = None if flags is None else SimpleNamespace(prefill_reqs=flags)
+    assert attention.is_prefill_batch(batch) is prefill
+    assert attention.is_decode_batch(batch) is decode

@@ -65,16 +65,15 @@ from .attention_ops import (
     MAX_FUSED_OUTPUT_GATE_ELEMENTS,
     POSITION_LANES,
     _head_bmm,
-    fused_output_gate,
     is_decode_batch,
+    is_prefill_batch,
     native_indexpool_rope,
     native_mla_context,
     native_rms_norm,
     reuse_prefill_metadata,
-    uses_decode_fusions,
 )
 from .cache_config import PACKED_CACHE_FORMAT
-from .config import uses_eager_prefill_fusions, uses_prefill_ops
+from .config import is_decode_consumer, uses_decode_fusions, uses_eager_prefill_fusions, uses_prefill_ops
 
 logger = init_logger_ascend(__name__)
 
@@ -472,8 +471,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
     def __init__(self, vllm_config, config, layer_idx, prefix, *, reuse_target=False):
         super().__init__()
         self.use_cann_prefill = uses_prefill_ops(vllm_config) and not reuse_target
-        transfer = vllm_config.kv_transfer_config
-        self.use_pd_decode = transfer is not None and transfer.kv_role == "kv_consumer"
+        self.use_pd_decode = is_decode_consumer(vllm_config)
         self._short_indexpool_capture = False
         self.native_decode_attention = not reuse_target and uses_decode_fusions(vllm_config)
         self.decode_data_fusions = self.native_decode_attention and HAS_TRITON
@@ -773,7 +771,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
             context = get_forward_context()
             metadata = context.attn_metadata
             batch = metadata.get(self.layer_name) if isinstance(metadata, dict) else None
-            if batch is not None and batch.prefill_reqs and all(batch.prefill_reqs):
+            if is_prefill_batch(batch):
                 stream = torch.npu.current_stream(q_pe.device)
                 cache = context.additional_kwargs.setdefault("hy4_prefill_rotary", {})
                 key = (rope, id(positions), q_pe.device, q_pe.dtype, stream.npu_stream)
@@ -812,96 +810,22 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         return rope(positions, q_pe, k_pe)
 
     def forward(self, positions, hidden_states):
-        if self.native_decode_attention and is_decode_batch(get_flash_attention_metadata(self.layer_name)):
-            return self._forward_native_decode(positions, hidden_states)
-        return self._forward_existing(positions, hidden_states)
-
-    def _forward_native_decode(self, positions, hidden_states):
-        q, q_c = self._project_query(hidden_states)
-        q = q.reshape(-1, self.local_heads, self.nope_dim + self.rope_dim)
-        kv_c, k_pe = self.kv_a_proj_with_mqa(hidden_states)[0].split((self.latent_dim, self.rope_dim), -1)
-        kv_c = self.kv_a_layernorm(kv_c)
-        q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
-        q_pe, k_pe = self._rotate_qk(positions, q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous())
-        q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
         needs_meta = self.use_cann_prefill or self.fuse_attn_output_gate or self.overlap_attn_output_gate
         meta = get_flash_attention_metadata(self.layer_name) if needs_meta else None
-        full_decode = meta is not None and meta.decode_seq_lens is not None
+        graph_decode = meta is not None and meta.decode_seq_lens is not None
+        q, q_c = self._project_query(hidden_states)
+        q = q.reshape(-1, self.local_heads, self.nope_dim + self.rope_dim)
         full_prefill = (
             self.use_cann_prefill
             and meta is not None
-            and not full_decode
-            and bool(meta.prefill_reqs)
-            and all(meta.prefill_reqs)
+            and not graph_decode
+            and is_prefill_batch(meta)
             and meta.query_start_loc[0] == 0
             and meta.query_start_loc[-1] == q.shape[0] > 0
         )
-        out_shape = (q.shape[0], self.local_heads * self.v_dim)
-        out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)
-        fuse_gate = self.fuse_attn_output_gate and full_decode and self._can_fuse_output_gate(out)
-        overlap_gate = self.overlap_attn_output_gate and full_decode and not self.sequence_parallel_output
-        if overlap_gate:
-            logger.info_once("HYV4 Flash overlaps the output gate projection with paged decode attention.")
-            main_stream = torch.npu.current_stream()
-            gate_stream = attention_calculation_stream()
-            gate_stream.wait_stream(main_stream)
-            with npu_stream_switch(gate_stream, enabled=True):
-                hidden_states.record_stream(gate_stream)
-                gate = self._project_output_gate(hidden_states, fuse_gate)
-
-        self._forward_paged(
-            hidden_states,
-            q_c,
-            q_nope,
-            q_pe,
-            kv_c,
-            k_pe,
-            positions,
-            out,
-        )
-        if overlap_gate:
-            main_stream.wait_stream(gate_stream)
-            gate.record_stream(main_stream)
-        else:
-            gate = self._project_output_gate(hidden_states, fuse_gate)
-
-        if fuse_gate:
-            gate = torch_npu.npu_format_cast(gate, ACL_FORMAT_ND).contiguous()
-            scheme = getattr(self.o_proj.quant_method, "quant_method", None)
-            if (
-                isinstance(scheme, AscendFp8BlockLinearMethod)
-                and scheme.use_mxfp8
-                and scheme.mxfp8_method.group_size == 32
-                and not any(getattr(self.o_proj, "mxfp8_tp_padding", (0, 0)))
-            ):
-                quantized, scale = triton_ops.gate_dynamic_mx_quant(out, gate)
-                output = self.o_proj(PreparedLinearInput(quantized, scale, out.dtype))[0]
-            else:
-                output = self.o_proj(fused_output_gate(out, gate))[0]
-        else:
-            output = self.o_proj(out * gate)[0]
-        if self.sequence_parallel_output:
-            output = sp_reduce_scatter(output)
-        return self.post_proj_norm(output) if self.post_proj_norm is not None else output
-
-    def _forward_existing(self, positions, hidden_states):
-        needs_meta = self.use_cann_prefill or self.fuse_attn_output_gate or self.overlap_attn_output_gate
-        meta = get_flash_attention_metadata(self.layer_name) if needs_meta else None
-        full_decode = meta is not None and meta.decode_seq_lens is not None
-        full_prefill = (
-            self.use_cann_prefill
-            and meta is not None
-            and not full_decode
-            and bool(meta.prefill_reqs)
-            and all(meta.prefill_reqs)
-            and meta.query_start_loc[0] == 0
-        )
-        q, q_c = self._project_query(hidden_states)
-        q = q.reshape(-1, self.local_heads, self.nope_dim + self.rope_dim)
         kv = self.kv_a_proj_with_mqa(hidden_states)[0]
         if (
             full_prefill
-            and meta.query_start_loc[-1] == q.shape[0] > 0
             and self.use_eager_prefill_rotary
             and HAS_TRITON
             and q.device.type == "npu"
@@ -921,11 +845,10 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         kv_c = self.kv_a_layernorm(kv_c)
         q_pe, k_pe = self._rotate_qk(positions, q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous())
         q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
-        full_prefill = full_prefill and meta.query_start_loc[-1] == q.shape[0] > 0
         out_shape = (q.shape[0], self.local_heads * self.v_dim)
         out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)
-        fuse_gate = self.fuse_attn_output_gate and full_decode and self._can_fuse_output_gate(out)
-        overlap_gate = self.overlap_attn_output_gate and full_decode and not self.sequence_parallel_output
+        fuse_gate = self.fuse_attn_output_gate and graph_decode and self._can_fuse_output_gate(out)
+        overlap_gate = self.overlap_attn_output_gate and graph_decode and not self.sequence_parallel_output
         if overlap_gate:
             logger.info_once("HYV4 Flash overlaps the output gate projection with paged decode attention.")
             main_stream = torch.npu.current_stream()
@@ -935,54 +858,41 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
                 hidden_states.record_stream(gate_stream)
                 gate = self._project_output_gate(hidden_states, fuse_gate)
 
-        if full_prefill:
-            out = self._forward_paged(
-                hidden_states,
-                q_c,
-                q_nope,
-                q_pe,
-                kv_c,
-                k_pe,
-                positions,
-                out,
-                reuse_prefill_output=True,
-            )
-        else:
-            self._forward_paged(
-                hidden_states,
-                q_c,
-                q_nope,
-                q_pe,
-                kv_c,
-                k_pe,
-                positions,
-                out,
-            )
+        out = self._forward_paged(
+            hidden_states, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, reuse_prefill_output=full_prefill
+        )
         if overlap_gate:
             main_stream.wait_stream(gate_stream)
             gate.record_stream(main_stream)
         else:
             gate = self._project_output_gate(hidden_states, fuse_gate)
 
-        if (
-            fuse_gate
-            and gate.dtype == out.dtype
-            and gate.is_contiguous()
-            and torch_npu.get_npu_format(gate) == ACL_FORMAT_ND
-        ):
-            if self.use_cann_prefill:
-                logger.info_once("HYV4 Flash uses CANN DynamicMXQuant after the output gate.")
-            else:
-                logger.info_once("HYV4 Flash fuses the output gate and MXFP8 input quantization.")
-            quantized, scale = self.ops.gate_dynamic_mx_quant(out, gate)
-            output = self.o_proj(PreparedLinearInput(quantized, scale, out.dtype))[0]
+        if fuse_gate:
+            native_decode = self.native_decode_attention and is_decode_batch(meta)
+            gated = self._gate_quantized_input(out, gate, native_decode=native_decode)
         else:
-            if fuse_gate:
-                gate = gate.sigmoid()
-            output = self.o_proj(out * gate)[0]
+            gated = out * gate
+        output = self.o_proj(gated)[0]
         if self.sequence_parallel_output:
             output = sp_reduce_scatter(output)
         return self.post_proj_norm(output) if self.post_proj_norm is not None else output
+
+    def _gate_quantized_input(self, value, logits, *, native_decode):
+        """Prepare input for an MXFP8 output projection after gate fusion was selected."""
+        if native_decode:
+            logits = torch_npu.npu_format_cast(logits, ACL_FORMAT_ND).contiguous()
+        elif (
+            logits.dtype != value.dtype
+            or not logits.is_contiguous()
+            or torch_npu.get_npu_format(logits) != ACL_FORMAT_ND
+        ):
+            return value * logits.sigmoid()
+        elif self.use_cann_prefill:
+            logger.info_once("HYV4 Flash uses CANN DynamicMXQuant after the output gate.")
+        else:
+            logger.info_once("HYV4 Flash fuses the output gate and MXFP8 input quantization.")
+        quantized, scale = self.ops.gate_dynamic_mx_quant(value, logits)
+        return PreparedLinearInput(quantized, scale, value.dtype)
 
     def _forward_paged(
         self,
@@ -1081,8 +991,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
                 and self.use_cann_prefill
                 and self.indexer.use_eager_fp8_encoding
                 and not full_graph
-                and meta.prefill_reqs
-                and all(meta.prefill_reqs)
+                and is_prefill_batch(meta)
                 and cache.is_contiguous()
                 and keys.dtype == norm.weight.dtype == torch.bfloat16
                 and keys.is_contiguous()
@@ -1195,7 +1104,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
     def _update_index_pool(self, cache, block_size, meta, keys, positions):
         ratio = self.indexer.ratio
         segments = []
-        eager_prefill = self.use_cann_prefill and bool(meta.prefill_reqs and all(meta.prefill_reqs))
+        eager_prefill = self.use_cann_prefill and is_prefill_batch(meta)
         for request, seq_len in enumerate(meta.seq_lens):
             start, stop = meta.query_start_loc[request : request + 2]
             if start == stop:

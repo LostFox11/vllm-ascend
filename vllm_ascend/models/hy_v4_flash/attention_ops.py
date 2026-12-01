@@ -10,8 +10,6 @@ from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
 
-from .config import uses_prefill_ops
-
 ACL_FORMAT_ND = 2
 BF16_QUERY_PROJECTION_LAYER = 1
 QUERY_CHUNK = 16
@@ -45,33 +43,6 @@ def _head_bmm(tokens: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     ):
         return torch_npu.npu_transpose_batchmatmul(tokens, weight, perm_x1=(1, 0, 2), perm_y=(1, 0, 2))
     return torch.bmm(tokens.transpose(0, 1).contiguous(), weight).transpose(0, 1)
-
-
-GATE_BLOCK_SIZE = 1024
-
-
-@triton.jit
-def _output_gate_kernel(value, logits, output, count: tl.constexpr, block: tl.constexpr):
-    index = tl.program_id(0) * block + tl.arange(0, block)
-    live = index < count
-    x = tl.load(value + index, live, 0).to(tl.float32)
-    gate = tl.load(logits + index, live, 0).to(tl.float32)
-    # Preserve the BF16 sigmoid intermediate used by unquantized projection.
-    probability = tl.sigmoid(gate).to(output.dtype.element_ty).to(tl.float32)
-    tl.store(output + index, x * probability, live)
-
-
-def fused_output_gate(value, logits):
-    output = torch.empty_like(value)
-    _output_gate_kernel[(triton.cdiv(value.numel(), GATE_BLOCK_SIZE),)](
-        value,
-        logits,
-        output,
-        value.numel(),
-        GATE_BLOCK_SIZE,
-        enable_fp_fusion=False,
-    )
-    return output
 
 
 _LOGIT_TILE = 512
@@ -340,9 +311,9 @@ def fused_fp32_mla_context(query, selected, kv, sink, scale, *, invalid_mask=Non
     return output
 
 
-def uses_decode_fusions(config):
-    """Decode fusion is part of the 950 runtime, independent of configuration."""
-    return not uses_prefill_ops(config) and is_950()
+def is_prefill_batch(batch):
+    """Pure prefill requires a known flag for every request in this batch."""
+    return batch is not None and bool(batch.prefill_reqs) and all(batch.prefill_reqs)
 
 
 def is_decode_batch(batch):

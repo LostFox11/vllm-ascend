@@ -25,8 +25,8 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
 
-from .attention_ops import uses_decode_fusions
-from .config import uses_prefill_ops
+from .attention_ops import is_prefill_batch
+from .config import is_decode_consumer, uses_decode_fusions, uses_prefill_ops
 
 _CANN_ENGRAM_MAX_TOKENS = 512
 _CANN_RMS_ALIGNMENT = 32
@@ -177,8 +177,7 @@ class FlashNgramHashState(nn.Module):
             and starts_device.device == input_ids.device
             and self.layout.lookup_table is not None
             and lookback is not None
-            and batch.prefill_reqs
-            and all(batch.prefill_reqs)
+            and is_prefill_batch(batch)
             and 128 <= starts[-1] <= input_ids.numel()
             and lookback.shape == (len(starts) - 1, self.lookback_depth)
             and self.lookback_depth == 2
@@ -476,13 +475,7 @@ class FlashEngram(nn.Module):
     def __init__(self, vllm_config, layout, layer_id, prefix):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
-        transfer = vllm_config.kv_transfer_config
-        self.use_cann_inverse_rms = (
-            is_950()
-            and hasattr(torch_npu, "npu_rms_norm")
-            and transfer is not None
-            and transfer.kv_role == "kv_consumer"
-        )
+        self.use_cann_inverse_rms = is_950() and hasattr(torch_npu, "npu_rms_norm") and is_decode_consumer(vllm_config)
         index = layout.layer_ids.index(layer_id)
         sizes = [p for order in layout.primes[index] for p in order]
         storage = vllm_config.engram_config

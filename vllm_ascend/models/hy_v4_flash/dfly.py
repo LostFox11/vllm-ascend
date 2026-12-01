@@ -28,6 +28,7 @@ from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinear
 
 from .attention import AscendHYV4FlashAttention
 from .attention_ops import _head_bmm
+from .config import is_decode_consumer
 from .dfly_ops import compact_draft_c8_rows, dual_rms_concat, gated_residual, rounded_add_rms_norm
 
 logger = init_logger_ascend(__name__)
@@ -110,9 +111,9 @@ class DFlyAttention(AscendHYV4FlashAttention):
         # part of draft weight traversal and post-processing.
         self.target_attention = ref(source)
 
-    def _forward_paged(self, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out):
+    def _forward_paged(self, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, *, reuse_prefill_output=False):
         if self.context is None:
-            return
+            return out
         block_size, block_table, indices, query_positions = self.context
         source = self.target_attention()
         assert source is not None
@@ -175,6 +176,7 @@ class DFlyAttention(AscendHYV4FlashAttention):
                 self.scale,
             )
             out[tokens].copy_(_head_bmm(context, wv).reshape_as(out[tokens]))
+        return out
 
 
 class DFlyFeedForward(HYV4FeedForward):
@@ -280,10 +282,7 @@ class FlashDFlyDraft(nn.Module):
         self.hidden_correction = DFlyHiddenCorrection(config)
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.logits_processor.use_all_gather = True
-        transfer = vllm_config.kv_transfer_config
-        self.logits_processor.use_npu_fp32_head = (
-            transfer is not None and transfer.kv_role == "kv_consumer" and is_950()
-        )
+        self.logits_processor.use_npu_fp32_head = is_decode_consumer(vllm_config) and is_950()
         self.ffn_width = None
 
     def forward(self, embeddings, positions):
