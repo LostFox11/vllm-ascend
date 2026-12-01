@@ -10,8 +10,6 @@ from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
 
-from .config import uses_prefill_ops
-
 ACL_FORMAT_ND = 2
 BF16_QUERY_PROJECTION_LAYER = 1
 QUERY_CHUNK = 16
@@ -311,11 +309,6 @@ def fused_fp32_mla_context(query, selected, kv, sink, scale, *, invalid_mask=Non
         enable_fp_fusion=False,
     )
     return output
-
-
-def uses_decode_fusions(config):
-    """Decode fusion is part of the 950 runtime, independent of configuration."""
-    return not uses_prefill_ops(config) and is_950()
 
 
 def is_decode_batch(batch):

@@ -70,10 +70,9 @@ from .attention_ops import (
     native_mla_context,
     native_rms_norm,
     reuse_prefill_metadata,
-    uses_decode_fusions,
 )
 from .cache_config import PACKED_CACHE_FORMAT
-from .config import uses_eager_prefill_fusions, uses_prefill_ops
+from .config import is_decode_consumer, uses_decode_fusions, uses_eager_prefill_fusions, uses_prefill_ops
 
 logger = init_logger_ascend(__name__)
 
@@ -471,8 +470,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
     def __init__(self, vllm_config, config, layer_idx, prefix, *, reuse_target=False):
         super().__init__()
         self.use_cann_prefill = uses_prefill_ops(vllm_config) and not reuse_target
-        transfer = vllm_config.kv_transfer_config
-        self.use_pd_decode = transfer is not None and transfer.kv_role == "kv_consumer"
+        self.use_pd_decode = is_decode_consumer(vllm_config)
         self._short_indexpool_capture = False
         self.native_decode_attention = not reuse_target and uses_decode_fusions(vllm_config)
         self.decode_data_fusions = self.native_decode_attention and HAS_TRITON

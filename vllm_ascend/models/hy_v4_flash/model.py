@@ -18,7 +18,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 
 from .attention import AscendHYV4FlashAttention, FlashAttentionBackend
-from .config import METHOD, uses_prefill_ops
+from .config import METHOD, is_decode_consumer, uses_prefill_ops
 from .engram import FlashEngram, FlashNgramHashState
 from .engram_ops import PrefetchedEngramRows
 from .ihc import FlashHCHeadLayer, FlashHCLayer
@@ -118,7 +118,7 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
         if self.self_attn.use_cann_prefill:
             self.hc_attn_layer.configure_prefill_post()
             self.hc_mlp_layer.configure_prefill_post()
-        if vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.kv_role == "kv_consumer":
+        if is_decode_consumer(vllm_config):
             self.hc_attn_layer.configure_decode_post()
             self.hc_mlp_layer.configure_decode_post()
         self.sequence_parallel = vllm_config.parallel_config.use_sequence_parallel_moe and self.block_type == "moe"
@@ -435,10 +435,7 @@ class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
         validate_runtime(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._pack_prefill_engram_weights = uses_prefill_ops(vllm_config)
-        transfer = vllm_config.kv_transfer_config
-        self.logits_processor.use_npu_fp32_head = (
-            is_950() and transfer is not None and transfer.kv_role == "kv_consumer"
-        )
+        self.logits_processor.use_npu_fp32_head = is_950() and is_decode_consumer(vllm_config)
 
     def forward(
         self,

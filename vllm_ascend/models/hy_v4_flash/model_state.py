@@ -16,8 +16,7 @@ from vllm_ascend.utils import lmhead_tp_enable
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
-from .attention_ops import uses_decode_fusions
-from .config import uses_eager_prefill_fusions, uses_prefill_ops
+from .config import uses_decode_fusions, uses_eager_prefill_fusions, uses_prefill_ops
 from .prefill_rope import Hy4PrefillRopeState
 
 
