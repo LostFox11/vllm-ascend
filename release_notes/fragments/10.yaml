@@ -3,4 +3,6 @@ entries:
   - category: documentation
     text: The HY4 Flash single-service launcher accepts a checkpoint path as its first argument and forwards subsequent vLLM options.
   - category: bugfix
-    text: HY4 Flash uses the owning attention layers when choosing the MoE decode path and short-context graph, including batches with multiple KV cache groups.
+    text: HY4 Flash checks each sparse attention layer before replaying a short-context graph and applies MoE output normalization after tensor-parallel reduction.
+  - category: bugfix
+    text: HY4 Flash handles empty requests and trailing padding when computing eager attention lengths for ragged batches.

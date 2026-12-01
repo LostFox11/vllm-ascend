@@ -53,6 +53,20 @@ The KV cache retains HY4's native packed FP8 C8 layout and Mooncake transfer
 contract. DFly loads the checkpoint's quantization description before mapping
 its layer names, so a model-wide W4 recipe does not quantize `FLOAT` draft layers.
 
+## Mixed serving
+
+The single-service launcher starts one scheduler and uses local KV for both
+phases. A new prompt can share a batch with requests that are already generating
+tokens. With the launcher's `FULL_DECODE_ONLY` setting, a batch containing
+prefill uses eager attention. A decode-only batch can replay a captured graph
+when its shape and attention layers satisfy the graph guards. Short-context
+replay checks the limits of every participating sparse layer.
+
+To exercise both phases through the same endpoint, start a streaming completion
+with a multi-token output, then submit a different prompt while it is generating.
+Check that both responses finish and inspect the scheduler trace to verify
+that a prefill and a decode ran in the same iteration.
+
 ## Optimization controls
 
 | Additional-config key | Default | Supported path |
