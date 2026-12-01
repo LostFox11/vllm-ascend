@@ -162,7 +162,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        *,
+        return_expert_outputs: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor | None, torch.Tensor]:
         """Mirror of upstream ``MoERunner.forward`` (this class is instantiated
         through the OOT PluggableLayer dispatch of ``MoERunner``).
 
@@ -265,15 +267,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # Apply output transform (e.g. latent -> full dim)
         fused_output = self.apply_routed_output_transform(fused_output)
 
-        pair_width = getattr(self, "hy4_decode_return_pair", 0)
-        if pair_width:
-            from vllm_ascend.models.hy_v4_flash.attention import get_flash_attention_metadata
-            from vllm_ascend.models.hy_v4_flash.attention_ops import is_decode_batch
-
-            if is_decode_batch(get_flash_attention_metadata()):
-                # HY4 consumes this pair with native AddRmsNorm. All routed
-                # and shared reductions/transforms have already completed.
-                return shared_output, fused_output
+        if return_expert_outputs:
+            # Let the caller combine and normalize the transformed expert outputs.
+            return shared_output, fused_output
 
         if shared_output is not None:
             result = torch._foreach_add([shared_output], [fused_output])[0]

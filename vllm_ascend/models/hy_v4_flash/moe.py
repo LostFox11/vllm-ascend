@@ -103,8 +103,6 @@ class AscendFlashMoE(HYV4FlashMoE):
             prefix,
             is_sequence_parallel=parallel_config.use_sequence_parallel_moe,
         )
-        if self.combine_output_norm is not None and is_950():
-            self.experts.hy4_decode_return_pair = self.combine_output_norm.weight.numel()
         if (
             uses_prefill_ops(vllm_config)
             and vllm_config.model_config.enforce_eager
@@ -123,6 +121,6 @@ class AscendFlashMoE(HYV4FlashMoE):
         original_shape = hidden_states.shape
         flat = hidden_states.reshape(-1, original_shape[-1])
         router_logits, _ = self.gate(flat)
-        shared, routed = self.experts(hidden_states=flat, router_logits=router_logits)
+        shared, routed = self.experts(hidden_states=flat, router_logits=router_logits, return_expert_outputs=True)
         result = rounded_moe_add_rms_norm(shared, routed, self.combine_output_norm)
         return result.view(original_shape)

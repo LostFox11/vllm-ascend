@@ -130,7 +130,7 @@ class FlashAclGraphManager(ModelAclGraphManager):
         ]
         if not layers:
             return
-        self._short_limit = min((layer.indexer.budget + 1) * layer.indexer.ratio for layer in layers)
+        self._short_limits = {layer.layer_name: (layer.indexer.budget + 1) * layer.indexer.ratio for layer in layers}
         long_graphs = self.graphs
         self.graphs = {}
         try:
@@ -169,25 +169,39 @@ class FlashAclGraphManager(ModelAclGraphManager):
         )
 
     def run_fullgraph(self, desc):
-        metadata = self.model_runner.model_state.attn_metadata
-        batch = next(iter(metadata.values()), None) if isinstance(metadata, dict) else None
         short_graph = getattr(self, "_short_graphs", {}).get(desc)
-        use_short = (
-            short_graph is not None and batch is not None and max(batch.seq_lens, default=0) <= self._short_limit
-        )
-        original = self.graphs[desc]
-        try:
-            if use_short:
-                self.graphs[desc] = short_graph
+        if short_graph is not None and self._can_replay_short_graph(self.model_runner.model_state.attn_metadata):
+            original = self.graphs[desc]
+            self.graphs[desc] = short_graph
+            try:
+                output = super().run_fullgraph(desc)
+            finally:
+                self.graphs[desc] = original
+        else:
             output = super().run_fullgraph(desc)
-        finally:
-            self.graphs[desc] = original
         graph_logger.info_once(
             "FULL ACLGraph replay is active for HYV4 Flash target (%d requests, %d query tokens).",
             desc.num_reqs,
             desc.num_tokens,
         )
         return output
+
+    def _can_replay_short_graph(self, metadata):
+        if not isinstance(metadata, dict):
+            return False
+        # KV groups can supply different sequence lengths. Check every captured
+        # sparse layer and reuse the maximum across layers sharing a group.
+        maxima = {}
+        for name, limit in self._short_limits.items():
+            batch = metadata.get(name)
+            if batch is None or not batch.seq_lens:
+                return False
+            key = id(batch)
+            if key not in maxima:
+                maxima[key] = max(batch.seq_lens)
+            if maxima[key] > limit:
+                return False
+        return True
 
 
 logger = init_logger_ascend(__name__)

@@ -184,3 +184,30 @@ def test_model_binds_each_module_to_owner_and_head_to_last_layer():
         assert layer.mlp.metadata_layer_name == layer.mlp.gate.metadata_layer_name == expected
         assert layer.engram_layer.metadata_layer_name == expected
     assert head.metadata_layer_name == layers[-1].self_attn.layer_name
+
+
+def test_moe_requests_separate_expert_outputs_for_its_own_decode_batch(layer_context, monkeypatch):
+    layer = moe.AscendFlashMoE.__new__(moe.AscendFlashMoE)
+    torch.nn.Module.__init__(layer)
+    layer.metadata_layer_name = "layers.8.attn"
+    layer.combine_output_norm = torch.nn.Identity()
+    hidden = torch.ones(2, 4)
+    layer.gate = lambda x: (x, None)
+    layer.experts = Mock(return_value=(hidden, hidden))
+    monkeypatch.setattr(moe, "is_950", lambda: True)
+    monkeypatch.setattr(moe, "rounded_moe_add_rms_norm", lambda shared, routed, norm: norm(shared + routed))
+    torch.testing.assert_close(layer(hidden), 2 * hidden)
+    assert layer.experts.call_args.kwargs["return_expert_outputs"] is True
+
+
+def test_short_graph_checks_all_sparse_groups_and_ignores_other_layers():
+    from vllm_ascend.models.hy_v4_flash.model_state import FlashAclGraphManager
+
+    manager = object.__new__(FlashAclGraphManager)
+    manager._short_limits = {"sparse1": 8, "sparse2": 16}
+    groups = {"window": object(), "sparse2": metadata(starts=(0, 16)), "sparse1": metadata(starts=(0, 8))}
+    assert manager._can_replay_short_graph(groups)
+    groups["sparse2"] = metadata(starts=(0, 17))
+    assert not manager._can_replay_short_graph(groups)
+    del groups["sparse2"]
+    assert not manager._can_replay_short_graph(groups)
