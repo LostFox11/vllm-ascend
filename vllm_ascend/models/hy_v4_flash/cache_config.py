@@ -5,7 +5,13 @@
 from collections.abc import Sequence
 from math import gcd
 
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec, KVCacheSpec, MLAAttentionSpec, SlidingWindowMLASpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    KVCacheSpec,
+    MLAAttentionSpec,
+    SlidingWindowMLASpec,
+)
 
 PACKED_CACHE_FORMAT = "hy4_packed"
 
@@ -52,3 +58,33 @@ def group_hy4_packed_cache(specs: dict[str, KVCacheSpec]) -> list[KVCacheGroupSp
                 raise ValueError("HY4 packed cache layers in a group must have identical specs.")
             groups.append(KVCacheGroupSpec(layers, spec))
     return groups
+
+
+def hy4_packed_cache_regions(
+    config: KVCacheConfig, specs: dict[str, KVCacheSpec]
+) -> tuple[int, dict[str, tuple[int, int]]]:
+    """Resolve per-layer byte views before the worker allocates the shared backing tensor."""
+    descriptors = config.kv_cache_tensors
+    sizes = {descriptor.size for descriptor in descriptors}
+    if len(sizes) != 1:
+        raise ValueError("HY4 packed KV cache requires one shared backing allocation.")
+    size = sizes.pop()
+    regions = {}
+    for descriptor in descriptors:
+        for index, name in enumerate(descriptor.layers):
+            if name not in specs or name in regions:
+                raise ValueError(f"Unexpected or duplicate HY4 packed KV cache layer: {name}.")
+            page_size = specs[name].page_size_bytes
+            length = config.num_blocks * page_size
+            start = descriptor.offset + index * descriptor.layer_stride
+            if (
+                descriptor.layer_stride != length
+                or descriptor.block_stride != page_size
+                or start < 0
+                or start + length > size
+            ):
+                raise ValueError(f"Invalid HY4 packed KV cache descriptor for {name}.")
+            regions[name] = (start, length)
+    if regions.keys() != specs.keys():
+        raise ValueError("HY4 packed KV cache descriptors must cover every layer.")
+    return size, regions

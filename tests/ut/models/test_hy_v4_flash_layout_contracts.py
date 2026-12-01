@@ -119,3 +119,19 @@ def test_rope_cpu_inputs_select_original_cat_path():
     value = torch.zeros(6, 16, 64)
     phase = torch.zeros(6, 1, 32)
     assert pack_rope_inputs(value[..., ::2], value[..., 1::2], phase, phase) is None
+
+
+def test_packed_kv_views_validate_layer_coverage_and_keep_group_aliases():
+    from types import SimpleNamespace
+
+    from vllm_ascend.models.hy_v4_flash.cache_config import hy4_packed_cache_regions
+
+    specs = dict.fromkeys(("a", "b", "c"), SimpleNamespace(page_size_bytes=4))
+    first = SimpleNamespace(layers=["a", "b"], size=16, offset=0, layer_stride=8, block_stride=4)
+    second = SimpleNamespace(layers=["c"], size=16, offset=0, layer_stride=8, block_stride=4)
+    config = SimpleNamespace(kv_cache_tensors=[first, second], num_blocks=2)
+    assert hy4_packed_cache_regions(config, specs) == (16, {"a": (0, 8), "b": (8, 8), "c": (0, 8)})
+    for layers, message in [(["a"], "duplicate"), (["unknown"], "Unexpected"), ([], "cover every layer")]:
+        second.layers = layers
+        with pytest.raises(ValueError, match=message):
+            hy4_packed_cache_regions(config, specs)
