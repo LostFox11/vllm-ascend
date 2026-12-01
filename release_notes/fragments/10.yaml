@@ -6,3 +6,5 @@ entries:
     text: HY4 Flash checks each sparse attention layer before replaying a short-context graph and applies MoE output normalization after tensor-parallel reduction.
   - category: bugfix
     text: HY4 Flash handles empty requests and trailing padding when computing eager attention lengths for ragged batches.
+  - category: bugfix
+    text: On Ascend 950, HY4 Flash uses BF16 router weights with FP32 output during mixed-service prefill when the weights are exactly representable in BF16. This fixes a long-context retrieval error that depended on the token's row in the batch.

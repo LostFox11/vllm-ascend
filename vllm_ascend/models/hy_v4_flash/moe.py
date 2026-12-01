@@ -41,8 +41,9 @@ class _AscendFlashRouterLinearMethod(_RouterWeightPreparation, AscendUnquantized
 
 class FlashGateLinear(GateLinear):
     metadata_layer_name: str | None = None
+    mixed_serving = False
 
-    def enable_prefill_router(self):
+    def enable_prefill_router(self, *, mixed_serving: bool = False):
         method = type(self.quant_method)
         if method is UnquantizedLinearMethod:
             self.quant_method = _FlashRouterLinearMethod()
@@ -50,6 +51,7 @@ class FlashGateLinear(GateLinear):
             self.quant_method = _AscendFlashRouterLinearMethod()
         else:
             return
+        self.mixed_serving = mixed_serving
         self.register_buffer("prefill_router_weight", None, persistent=False)
 
     def forward(self, x: torch.Tensor):
@@ -57,15 +59,21 @@ class FlashGateLinear(GateLinear):
         weight = getattr(self, "prefill_router_weight", None)
         if (
             weight is not None
-            and is_prefill_batch(batch)
             and x.ndim == 2
-            and x.shape[0] >= 128
+            and (
+                batch is not None and any(batch.prefill_reqs)
+                if self.mixed_serving
+                else is_prefill_batch(batch) and x.shape[0] >= 128
+            )
             and x.dtype == torch.bfloat16
             and x.device.type == "npu"
             and weight.device == x.device
             and self.bias is None
             and self.out_dtype == torch.float32
         ):
+            # The FP32 router GEMM on Ascend 950 can round the same input
+            # differently at different packed rows. BF16 checkpoint weights
+            # and activations can use the BF16 GEMM with FP32 output directly.
             return torch.mm(x, weight.t(), out_dtype=torch.float32), None
         if batch is None or len(batch.precise_decode_reqs) < 2 or not all(batch.precise_decode_reqs):
             return super().forward(x)
@@ -95,13 +103,10 @@ class AscendFlashMoE(HYV4FlashMoE):
             prefix,
             is_sequence_parallel=parallel_config.use_sequence_parallel_moe,
         )
-        if (
-            uses_prefill_ops(vllm_config)
-            and vllm_config.model_config.enforce_eager
-            and is_950()
-            and not envs.VLLM_BATCH_INVARIANT
-        ):
-            self.gate.enable_prefill_router()
+        mixed_serving = vllm_config.kv_transfer_config is None
+        eager_producer = uses_prefill_ops(vllm_config) and vllm_config.model_config.enforce_eager
+        if (mixed_serving or eager_producer) and is_950() and not envs.VLLM_BATCH_INVARIANT:
+            self.gate.enable_prefill_router(mixed_serving=mixed_serving)
 
     def forward(self, hidden_states):
         if (
