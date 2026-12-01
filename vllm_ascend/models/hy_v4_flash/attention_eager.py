@@ -26,6 +26,7 @@ from .attention_ops import (
     MAX_FUSED_C8_READ_ROWS,
     QUERY_CHUNK,
     _head_bmm,
+    is_prefill_batch,
     logical_positions,
     reuse_prefill_metadata,
 )
@@ -105,7 +106,7 @@ class EagerAttentionMixin:
                 parts.append((start, stop, value))
 
         snapshot = self.topk_snapshot
-        all_prefill = self.use_cann_prefill and bool(meta.prefill_reqs and all(meta.prefill_reqs))
+        all_prefill = self.use_cann_prefill and is_prefill_batch(meta)
         index_query, index_weight, can_store_bf16 = self._encode_eager_index_queries(
             meta, cache, hidden, q_c, positions, query, all_prefill
         )

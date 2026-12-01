@@ -66,6 +66,7 @@ from .attention_ops import (
     POSITION_LANES,
     _head_bmm,
     is_decode_batch,
+    is_prefill_batch,
     native_indexpool_rope,
     native_mla_context,
     native_rms_norm,
@@ -770,7 +771,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
             context = get_forward_context()
             metadata = context.attn_metadata
             batch = metadata.get(self.layer_name) if isinstance(metadata, dict) else None
-            if batch is not None and batch.prefill_reqs and all(batch.prefill_reqs):
+            if is_prefill_batch(batch):
                 stream = torch.npu.current_stream(q_pe.device)
                 cache = context.additional_kwargs.setdefault("hy4_prefill_rotary", {})
                 key = (rope, id(positions), q_pe.device, q_pe.dtype, stream.npu_stream)
@@ -818,8 +819,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
             self.use_cann_prefill
             and meta is not None
             and not graph_decode
-            and bool(meta.prefill_reqs)
-            and all(meta.prefill_reqs)
+            and is_prefill_batch(meta)
             and meta.query_start_loc[0] == 0
             and meta.query_start_loc[-1] == q.shape[0] > 0
         )
@@ -991,8 +991,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
                 and self.use_cann_prefill
                 and self.indexer.use_eager_fp8_encoding
                 and not full_graph
-                and meta.prefill_reqs
-                and all(meta.prefill_reqs)
+                and is_prefill_batch(meta)
                 and cache.is_contiguous()
                 and keys.dtype == norm.weight.dtype == torch.bfloat16
                 and keys.is_contiguous()
@@ -1105,7 +1104,7 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
     def _update_index_pool(self, cache, block_size, meta, keys, positions):
         ratio = self.indexer.ratio
         segments = []
-        eager_prefill = self.use_cann_prefill and bool(meta.prefill_reqs and all(meta.prefill_reqs))
+        eager_prefill = self.use_cann_prefill and is_prefill_batch(meta)
         for request, seq_len in enumerate(meta.seq_lens):
             start, stop = meta.query_start_loc[request : request + 2]
             if start == stop:

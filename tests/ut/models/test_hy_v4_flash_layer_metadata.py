@@ -211,3 +211,19 @@ def test_short_graph_checks_all_sparse_groups_and_ignores_other_layers():
     assert not manager._can_replay_short_graph(groups)
     del groups["sparse2"]
     assert not manager._can_replay_short_graph(groups)
+
+
+@pytest.mark.parametrize(
+    ("flags", "prefill", "decode"),
+    [
+        (None, False, False),
+        ((), False, False),
+        ((True, True), True, False),
+        ((False, False), False, True),
+        ((False, True), False, False),
+    ],
+)
+def test_batch_classification_requires_known_uniform_request_flags(flags, prefill, decode):
+    batch = None if flags is None else SimpleNamespace(prefill_reqs=flags)
+    assert attention.is_prefill_batch(batch) is prefill
+    assert attention.is_decode_batch(batch) is decode

@@ -311,6 +311,11 @@ def fused_fp32_mla_context(query, selected, kv, sink, scale, *, invalid_mask=Non
     return output
 
 
+def is_prefill_batch(batch):
+    """Pure prefill requires a known flag for every request in this batch."""
+    return batch is not None and bool(batch.prefill_reqs) and all(batch.prefill_reqs)
+
+
 def is_decode_batch(batch):
     return batch is not None and bool(batch.prefill_reqs) and not any(batch.prefill_reqs)
 

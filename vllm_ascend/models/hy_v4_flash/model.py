@@ -18,6 +18,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 
 from .attention import AscendHYV4FlashAttention, FlashAttentionBackend
+from .attention_ops import is_prefill_batch
 from .config import METHOD, is_decode_consumer, uses_prefill_ops
 from .engram import FlashEngram, FlashNgramHashState
 from .engram_ops import PrefetchedEngramRows
@@ -286,7 +287,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
             metadata = get_forward_context().attn_metadata
             layer_name = self.layers[self.start_layer].self_attn.layer_name
             batch = metadata.get(layer_name) if isinstance(metadata, dict) else None
-            if batch is not None and batch.prefill_reqs and all(batch.prefill_reqs):
+            if is_prefill_batch(batch):
                 embeddings = {
                     index: self.layers[layer].engram_layer.multi_head_embedding
                     for layer, index in self.engram_hash_indices.items()

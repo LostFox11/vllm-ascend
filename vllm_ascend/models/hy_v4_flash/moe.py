@@ -13,7 +13,7 @@ from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 
 from .attention import get_flash_attention_metadata
-from .attention_ops import is_decode_batch
+from .attention_ops import is_decode_batch, is_prefill_batch
 from .config import uses_prefill_ops
 
 ROUTER_TILE_ROWS = 64
@@ -63,9 +63,7 @@ class FlashGateLinear(GateLinear):
         weight = getattr(self, "prefill_router_weight", None)
         if (
             weight is not None
-            and batch is not None
-            and batch.prefill_reqs
-            and all(batch.prefill_reqs)
+            and is_prefill_batch(batch)
             and x.ndim == 2
             and x.shape[0] >= 128
             and x.dtype == torch.bfloat16

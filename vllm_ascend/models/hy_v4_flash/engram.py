@@ -25,6 +25,7 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
 
+from .attention_ops import is_prefill_batch
 from .config import is_decode_consumer, uses_decode_fusions, uses_prefill_ops
 
 _CANN_ENGRAM_MAX_TOKENS = 512
@@ -176,8 +177,7 @@ class FlashNgramHashState(nn.Module):
             and starts_device.device == input_ids.device
             and self.layout.lookup_table is not None
             and lookback is not None
-            and batch.prefill_reqs
-            and all(batch.prefill_reqs)
+            and is_prefill_batch(batch)
             and 128 <= starts[-1] <= input_ids.numel()
             and lookback.shape == (len(starts) - 1, self.lookback_depth)
             and self.lookback_depth == 2
