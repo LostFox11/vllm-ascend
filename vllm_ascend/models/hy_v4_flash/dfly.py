@@ -110,9 +110,9 @@ class DFlyAttention(AscendHYV4FlashAttention):
         # part of draft weight traversal and post-processing.
         self.target_attention = ref(source)
 
-    def _forward_paged(self, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out):
+    def _forward_paged(self, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, *, reuse_prefill_output=False):
         if self.context is None:
-            return
+            return out
         block_size, block_table, indices, query_positions = self.context
         source = self.target_attention()
         assert source is not None
@@ -175,6 +175,7 @@ class DFlyAttention(AscendHYV4FlashAttention):
                 self.scale,
             )
             out[tokens].copy_(_head_bmm(context, wv).reshape_as(out[tokens]))
+        return out
 
 
 class DFlyFeedForward(HYV4FeedForward):

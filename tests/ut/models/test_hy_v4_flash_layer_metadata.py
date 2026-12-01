@@ -43,14 +43,51 @@ def test_explicit_metadata_ignores_dictionary_order(layer_context, first):
     assert attention.get_flash_attention_metadata("unrelated.attn") is None
 
 
-def test_native_decode_dispatch_uses_own_layer(layer_context):
+@pytest.mark.parametrize(
+    ("prefill_reqs", "graph", "expected_cast", "expected_quant"),
+    [
+        ((False, False), True, True, True),
+        ((False, False), False, False, False),
+        ((True, False), False, False, False),
+        ((), True, False, False),
+    ],
+    ids=["decode-graph", "decode-eager", "mixed", "graph-without-request-flags"],
+)
+def test_mixed_service_output_gate_uses_own_layer(
+    layer_context, monkeypatch, prefill_reqs, graph, expected_cast, expected_quant
+):
+    _, own, _ = layer_context
+    own.prefill_reqs = prefill_reqs
+    own.seq_lens = (1, 2)
+    own.query_start_loc = (0, 1, 2)
+    own.decode_seq_lens = torch.tensor(own.seq_lens) if graph else None
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = "layers.8.attn"
-    layer.native_decode_attention = True
-    layer._forward_native_decode = Mock(return_value="decode")
-    layer._forward_existing = Mock(side_effect=AssertionError("wrong layer selected Prefill"))
-    assert layer(torch.empty(2), torch.empty(2, 4)) == "decode"
+    layer.native_decode_attention = layer.fuse_attn_output_gate = True
+    layer.use_cann_prefill = layer.overlap_attn_output_gate = layer.sequence_parallel_output = False
+    layer.local_heads = 1
+    layer.latent_dim = layer.nope_dim = layer.rope_dim = layer.v_dim = 2
+    layer.post_proj_norm = None
+    layer._project_query = lambda hidden: (hidden, hidden)
+    layer.kv_a_proj_with_mqa = lambda hidden: (hidden,)
+    layer.kv_a_layernorm = lambda value: value
+    layer._rotate_qk = lambda positions, q, k: (q, k)
+    layer._can_fuse_output_gate = lambda value: True
+    layer.linear_gate = lambda hidden: (hidden[:, :2],)  # noncontiguous gate logits
+    layer._forward_paged = lambda *args, **kwargs: torch.full_like(args[-1], 3)
+    cast = Mock(side_effect=lambda logits, fmt: logits)
+    monkeypatch.setattr(attention.torch_npu, "npu_format_cast", cast)
+    quantize = Mock(side_effect=lambda value, logits: (value * logits.sigmoid(), None))
+    layer.ops = SimpleNamespace(gate_dynamic_mx_quant=quantize)
+    layer.o_proj = lambda value: (value.quantized if isinstance(value, attention.PreparedLinearInput) else value,)
+
+    hidden = torch.arange(8).reshape(2, 4).float()
+    torch.testing.assert_close(layer(torch.arange(2), hidden), 3 * hidden[:, :2].sigmoid())
+    assert cast.called == expected_cast
+    assert quantize.called == expected_quant
+    if expected_quant:
+        assert quantize.call_args.args[1].is_contiguous()
 
 
 def test_native_context_receives_own_cache_group_metadata(layer_context, monkeypatch):
