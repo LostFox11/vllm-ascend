@@ -162,9 +162,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
-        *,
-        return_expert_outputs: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor | None, torch.Tensor]:
+    ) -> torch.Tensor:
         """Mirror of upstream ``MoERunner.forward`` (this class is instantiated
         through the OOT PluggableLayer dispatch of ``MoERunner``).
 
@@ -266,10 +264,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
         # Apply output transform (e.g. latent -> full dim)
         fused_output = self.apply_routed_output_transform(fused_output)
-
-        if return_expert_outputs:
-            # Let the caller combine and normalize the transformed expert outputs.
-            return shared_output, fused_output
 
         if shared_output is not None:
             result = torch._foreach_add([shared_output], [fused_output])[0]

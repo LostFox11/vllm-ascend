@@ -19,12 +19,6 @@ from .config import uses_prefill_ops
 ROUTER_TILE_ROWS = 64
 
 
-def rounded_moe_add_rms_norm(shared, routed, norm):
-    """Keep the BF16 expert-sum boundary before the native RMSNorm."""
-    combined = shared + routed
-    return torch_npu.npu_rms_norm(combined, norm.weight, norm.variance_epsilon)[0]
-
-
 class _RouterWeightPreparation:
     def process_weights_after_loading(self, layer):
         weight_fp32 = layer.weight.detach()
@@ -119,6 +113,9 @@ class AscendFlashMoE(HYV4FlashMoE):
         original_shape = hidden_states.shape
         flat = hidden_states.reshape(-1, original_shape[-1])
         router_logits, _ = self.gate(flat)
-        shared, routed = self.experts(hidden_states=flat, router_logits=router_logits, return_expert_outputs=True)
-        result = rounded_moe_add_rms_norm(shared, routed, self.combine_output_norm)
+        # The runner combines the expert branches and performs any required TP
+        # reduction before normalization. Keep the BF16 expert-sum boundary.
+        combined = self.experts(hidden_states=flat, router_logits=router_logits)
+        norm = self.combine_output_norm
+        result = torch_npu.npu_rms_norm(combined, norm.weight, norm.variance_epsilon)[0]
         return result.view(original_shape)
