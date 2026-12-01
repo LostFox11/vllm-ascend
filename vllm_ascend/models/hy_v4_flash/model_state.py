@@ -17,6 +17,7 @@ from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 from .config import uses_decode_fusions, uses_eager_prefill_fusions, uses_prefill_ops
+from .engram_hash import MAX_FUSED_QUERY_LEN
 from .prefill_rope import Hy4PrefillRopeState
 
 
@@ -39,6 +40,11 @@ def _target_embedding_prepare_kernel(
     token = tl.maximum(token, 0)
     values = tl.load(weight + token * WEIGHT_ROW + col * WEIGHT_COL, col < HIDDEN, other=0)
     tl.store(output + row * OUTPUT_ROW + col * OUTPUT_COL, values, col < HIDDEN)
+
+
+def _supports_fused_query_lengths(input_batch):
+    starts = input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
+    return all(0 <= int(end) - int(start) <= MAX_FUSED_QUERY_LEN for start, end in zip(starts, starts[1:]))
 
 
 def _embedding_eligible(embedding, ids, output):
@@ -391,17 +397,12 @@ class FlashModelState(AscendModelState):
             and self.model.token_lookback_depth > 0
             and input_batch.num_tokens_after_padding > 0
             and self.rope_state is not None
+            and getattr(input_batch, "hy4_lookback_token_ids", None) is None
             # Original RopeState launches once for every mapping entry, while
             # hash uses num_reqs. Fall back if those scopes differ (padding).
             and input_batch.idx_mapping.ndim == 1
             and input_batch.idx_mapping.shape[0] == input_batch.num_reqs
-            and all(
-                0 <= int(b) - int(a) <= 6
-                for a, b in zip(
-                    input_batch.query_start_loc_np[: input_batch.num_reqs],
-                    input_batch.query_start_loc_np[1 : input_batch.num_reqs + 1],
-                )
-            )
+            and _supports_fused_query_lengths(input_batch)
         )
 
     def prepare_inputs(self, input_batch, req_states):
@@ -425,14 +426,8 @@ class FlashModelState(AscendModelState):
         if (
             self._graph_decode
             and not input_batch.is_dummy
-            and all(
-                0 <= int(b) - int(a) <= 6
-                for a, b in zip(
-                    input_batch.query_start_loc_np[: input_batch.num_reqs],
-                    input_batch.query_start_loc_np[1 : input_batch.num_reqs + 1],
-                )
-            )
             and self._decode_optimizations
+            and (rope_state is not None or _supports_fused_query_lengths(input_batch))
         ):
             from .engram_hash import fused_engram_hashes
 
