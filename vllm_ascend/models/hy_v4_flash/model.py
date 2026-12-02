@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import nullcontext
 from copy import copy
 
 import torch
@@ -455,6 +456,12 @@ class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM, MixtureOfExperts):
         self.num_shared_experts = self.config.num_shared_experts
         self._pack_prefill_engram_weights = uses_prefill_ops(vllm_config)
         transfer = vllm_config.kv_transfer_config
+        self._batch_decode_load = (
+            is_950()
+            and transfer is not None
+            and transfer.kv_role == "kv_consumer"
+            and vllm_config.parallel_config.enable_eplb
+        )
         self.logits_processor.use_npu_fp32_head = (
             is_950() and transfer is not None and transfer.kv_role == "kv_consumer"
         )
@@ -471,16 +478,22 @@ class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM, MixtureOfExperts):
         defer_hc_head=False,
         first_ihc_vocab=False,
     ):
-        return self.model(
-            input_ids,
-            positions,
-            intermediate_tensors,
-            inputs_embeds,
-            lookback_token_ids,
-            prepared_engram,
-            defer_hc_head=defer_hc_head,
-            first_ihc_vocab=first_ihc_vocab,
-        )
+        load_context = nullcontext()
+        if self._batch_decode_load:
+            from vllm_ascend.distributed.eplb.eplb_state import batch_decode_load
+
+            load_context = batch_decode_load()
+        with load_context:
+            return self.model(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                lookback_token_ids,
+                prepared_engram,
+                defer_hc_head=defer_hc_head,
+                first_ihc_vocab=first_ihc_vocab,
+            )
 
     def load_weights(self, weights):
         loaded = super().load_weights(weights)

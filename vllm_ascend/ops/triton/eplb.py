@@ -69,6 +69,45 @@ def _record_expert_tokens_kernel(
         tl.store(expert_load_ptr + load_offsets, previous_load + local_load, mask=mask)
 
 
+@triton.jit
+def _add_layer(counts, loads, start, kind: tl.constexpr, n: tl.constexpr):
+    i = tl.arange(0, n)
+    value = tl.load(counts + i)
+    if kind == 0:
+        value -= tl.load(counts + tl.maximum(i - 1, 0), mask=i > 0, other=0)
+    target = loads + start + i
+    tl.store(target, tl.load(target) + value)
+
+
+@triton.jit
+def _record_layers_kernel(c0, d0, c1, d1, c2, d2, c3, d3, c4, d4, c5, d5, c6, d6, c7, d7, enabled, start,
+                          kind: tl.constexpr, n: tl.constexpr, layers: tl.constexpr):
+    if tl.load(enabled) != 0:
+        _add_layer(c0, d0, start, kind, n)
+        if layers > 1:
+            _add_layer(c1, d1, start, kind, n)
+        if layers > 2:
+            _add_layer(c2, d2, start, kind, n)
+        if layers > 3:
+            _add_layer(c3, d3, start, kind, n)
+        if layers > 4:
+            _add_layer(c4, d4, start, kind, n)
+        if layers > 5:
+            _add_layer(c5, d5, start, kind, n)
+        if layers > 6:
+            _add_layer(c6, d6, start, kind, n)
+        if layers > 7:
+            _add_layer(c7, d7, start, kind, n)
+
+
+def record_decode_layers(records):
+    count, load, enabled, kind, start = records[0]
+    pairs = [record[:2] for record in records]
+    pairs.extend([(count, load)] * (8 - len(pairs)))
+    pointers = [tensor for pair in pairs for tensor in pair]
+    _record_layers_kernel[(1,)](*pointers, enabled, start, kind, count.numel(), len(records))
+
+
 def map_to_physical_triton(
     topk_ids: torch.Tensor,
     expert_replica_routing_table: torch.Tensor,
