@@ -138,7 +138,9 @@ def _ascend_FusedMoE(
     # constructed. Propagate Ascend EPLB capacity into the upstream factory so
     # redundant expert slots are present when weights are created and loaded.
     eplb_config = get_ascend_config().eplb_config
-    if eplb_config.dynamic_eplb or eplb_config.expert_map_path is not None:
+    # MRV2 HY4 installs the static permutation while loading the checkpoint.
+    has_legacy_map = eplb_config.expert_map_path is not None and not get_current_vllm_config().use_v2_model_runner
+    if eplb_config.dynamic_eplb or has_legacy_map:
         configured_redundancy = eplb_config.num_redundant_experts
         upstream_redundancy = num_redundant_experts
         if configured_redundancy and upstream_redundancy not in (0, configured_redundancy):

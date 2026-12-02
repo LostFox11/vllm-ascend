@@ -9,6 +9,7 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_ep_group, get_pp_group, get_tp_group
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.model_executor.models.utils import copy_pp_buffers, is_pp_missing_parameter
 from vllm.models.hy_v4.nvidia.model import HYV4Model
@@ -26,8 +27,10 @@ from .engram import FlashEngram, FlashNgramHashState
 from .engram_ops import PrefetchedEngramRows
 from .ihc import FlashHCHeadLayer, FlashHCLayer
 from .moe import AscendFlashMoE
+from .static_eplb import read_static_maps, remap_checkpoint_experts
 
 FLASHCOMM_950_PEER_BYTES = 768 * 1024
+logger = init_logger(__name__)
 
 
 def validate_runtime(vllm_config: VllmConfig) -> None:
@@ -213,6 +216,31 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         else:
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.pipeline_parallel = pipeline_parallel
+        self.static_expert_maps = None
+        eplb = get_ascend_config().eplb_config
+        if eplb.expert_map_path:
+            parallel = vllm_config.parallel_config
+            if (
+                not parallel.enable_expert_parallel
+                or parallel.enable_elastic_ep
+                or parallel.expert_placement_strategy != "linear"
+                or parallel.eplb_config.num_redundant_experts
+            ):
+                raise ValueError("HY4 fixed placement requires linear, non-elastic expert parallelism and zero redundancy")
+            self.static_expert_maps = read_static_maps(
+                eplb.expert_map_path, self.config.mlp_layer_types, self.config.num_experts, get_ep_group().world_size
+            )
+            for index in range(self.start_layer, self.end_layer):
+                if index in self.static_expert_maps:
+                    routed = self.layers[index].mlp.experts.routed_experts
+                    routed.log2phy = torch.tensor(
+                        self.static_expert_maps[index], dtype=torch.int32, device=self.layers[index].mlp.gate.weight.device
+                    )
+                    routed._promote_attr_to_buffer("log2phy")
+            logger.info(
+                "HY4 static expert placement: EP rank %d, decoder layers [%d, %d), source %s",
+                get_ep_group().rank_in_group, self.start_layer, self.end_layer, eplb.expert_map_path,
+            )
         self.engram_hash_indices = {
             layer_id - 1: index
             for index, layer_id in enumerate(self.config.engram_layer_ids or ())
@@ -269,6 +297,8 @@ class AscendHYV4FlashModel(HYV4FlashModel):
     def load_weights(self, weights):
         if self.pipeline_parallel:
             weights = ((name, value) for name, value in weights if not is_pp_missing_parameter(name, self))
+        if self.static_expert_maps is not None:
+            weights = remap_checkpoint_experts(weights, self.static_expert_maps)
         return super().load_weights(weights)
 
     def forward(

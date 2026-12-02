@@ -1125,7 +1125,18 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
 
     use_v2_model_runner = bool(getattr(vllm_config, "use_v2_model_runner", False))
     if use_v2_model_runner:
-        unsupported_eplb_fields = sorted(set(eplb_config) - _V2_EPLB_CONFIG_FIELDS)
+        allowed_fields = _V2_EPLB_CONFIG_FIELDS
+        if eplb_config.get("expert_map_path"):
+            hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+            if getattr(hf_config, "model_type", None) == "hy_v4_flash":
+                allowed_fields = allowed_fields | {"expert_map_path"}
+                if (
+                    vllm_config.parallel_config.enable_eplb
+                    or eplb_config.get("dynamic_eplb")
+                    or eplb_config.get("num_redundant_experts")
+                ):
+                    raise ValueError("HY4 fixed expert placement is incompatible with dynamic EPLB or redundant experts")
+        unsupported_eplb_fields = sorted(set(eplb_config) - allowed_fields)
         stair_config = eplb_config.get("stair_config")
         unsupported_stair_fields = (
             sorted(set(stair_config) - _V2_STAIR_CONFIG_FIELDS) if isinstance(stair_config, dict) else []
@@ -1136,11 +1147,11 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
                 "Model Runner V2 EPLB currently supports only these parameters: "
                 "additional_config.eplb_config fields %s; stair_config fields %s. "
                 "The following parameters are unsupported and will be ignored: %s.",
-                sorted(_V2_EPLB_CONFIG_FIELDS),
+                sorted(allowed_fields),
                 sorted(_V2_STAIR_CONFIG_FIELDS),
                 ignored_fields,
             )
-            eplb_config = {key: value for key, value in eplb_config.items() if key in _V2_EPLB_CONFIG_FIELDS}
+            eplb_config = {key: value for key, value in eplb_config.items() if key in allowed_fields}
             if isinstance(stair_config, dict):
                 eplb_config["stair_config"] = {
                     key: value for key, value in stair_config.items() if key in _V2_STAIR_CONFIG_FIELDS
@@ -1155,7 +1166,7 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
                 "DYNAMIC_EPLB and EXPERT_MAP_RECORD are Model Runner V1 controls and are ignored by "
                 "Model Runner V2. Use --enable-eplb and --eplb-config for MRv2; "
                 "additional_config.eplb_config supports only %s.",
-                sorted(_V2_EPLB_CONFIG_FIELDS),
+                sorted(allowed_fields),
             )
         load_collection_phase = eplb_config.get("load_collection_phase", "all")
         # Disabled drafts inherit this target-only setting but never collect

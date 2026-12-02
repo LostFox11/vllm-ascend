@@ -611,6 +611,15 @@ class TestNPUPlatform(TestBase):
 
         self.assertIsNone(vllm_config.parallel_config.eplb_config.communicator)
 
+    def test_hy4_static_map_survives_mrv2_validation(self):
+        config = self.mock_vllm_config()
+        config.use_v2_model_runner = True
+        config.parallel_config.enable_eplb = False
+        config.model_config.hf_text_config.model_type = "hy_v4_flash"
+        config.additional_config = {"eplb_config": {"expert_map_path": "placement.json", "unused": True}}
+        _validate_eplb_config(config)
+        self.assertEqual(config.additional_config["eplb_config"], {"expert_map_path": "placement.json"})
+
     def test_validate_eplb_config_allows_v2_stair_config(self):
         vllm_config = self.mock_vllm_config()
         vllm_config.use_v2_model_runner = True

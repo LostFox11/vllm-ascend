@@ -647,7 +647,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             input_ids=input_ids,
         )
         if self.log2phy is not None:
-            topk_ids = self.log2phy[topk_ids]
+            if self._use_v2_model_runner:
+                topk_ids = torch.ops.vllm.ascend_eplb_map_to_physical(topk_ids, self.log2phy.view(1, -1))
+            else:
+                topk_ids = self.log2phy[topk_ids]
 
         num_shared_experts = self.n_shared_experts
         if num_shared_experts is None:
