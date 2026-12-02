@@ -127,6 +127,17 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
         """Record MRV2 load, constructing and gathering source eligibility when needed."""
         local_load = None
         if all_gather_mask is not None:
+            context = get_forward_context()
+            metadata = context.attn_metadata
+            batch = next(iter(metadata.values()), None) if isinstance(metadata, dict) else None
+            if topk_ids.shape[0] > 0 and getattr(batch, "eplb_valid_rows", 0) == topk_ids.shape[0]:
+                # Every routed row is real. The dispatcher has already counted
+                # the local physical experts, including repeated top-k choices.
+                if "_eplb_unpadded_record_set" not in context.additional_kwargs:
+                    self.allgather_record_tensor.copy_(self.should_record_tensor)
+                    context.additional_kwargs["_eplb_unpadded_record_set"] = True
+                all_gather_mask = None
+        if all_gather_mask is not None:
             assert self.num_unpadded_tokens_tensors is not None and self.should_record_tensor is not None
             num_unpadded_tokens = self.num_unpadded_tokens_tensors[dbo_current_ubatch_id()]
             # Every MoE layer of this model derives the same mask from the same
