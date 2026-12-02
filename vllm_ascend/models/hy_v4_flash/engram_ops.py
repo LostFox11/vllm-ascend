@@ -252,15 +252,73 @@ def _flash_engram_mapped_rows_kernel(
     tl.store(output + row * WIDTH + cols, tl.where(index >= 0, value, 0.0), cols < WIDTH)
 
 
+@triton.jit
+def _flash_engram_batched_bf16_kernel(
+    hashes,
+    weight_ptrs,
+    output,
+    vocab_start,
+    vocab_end,
+    count,
+    HASH_STRIDE: tl.constexpr,
+    HEAD_START: tl.constexpr,
+    HEADS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    COLS: tl.constexpr,
+    CORES: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    # The mapped UVA buffer is one allocation. Its first chunk is the base
+    # of the whole table. Keep large table offsets in 64-bit arithmetic.
+    weight = tl.load(weight_ptrs).to(tl.pointer_type(tl.bfloat16))
+    cols = tl.arange(0, COLS)
+    tiles = tl.cdiv(count, ROWS)
+    span = tl.cdiv(tiles, CORES)
+    first_tile = tl.program_id(0) * span
+    for tile in range(first_tile, tl.minimum(first_tile + span, tiles)):
+        for lane in tl.static_range(ROWS):
+            row = tile * ROWS + lane
+            hash_at = (row // HEADS) * HASH_STRIDE + HEAD_START + row % HEADS
+            index = tl.load(hashes + hash_at, row < count, other=-1).to(tl.int64)
+            local = tl.minimum(tl.maximum(index - vocab_start, 0), vocab_end - vocab_start - 1)
+            valid_col = cols < WIDTH
+            value = tl.load(weight + local * WIDTH + cols, (index >= 0) & valid_col, other=0)
+            tl.store(output + row * WIDTH + cols, value.to(tl.float32), (row < count) & valid_col)
+
+
 def gather_mapped_rows(hashes, weight, scale, head_start, head_end, vocab_start, vocab_end):
-    from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS
-    from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+    from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
+    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
     tokens, local_heads = hashes.size(0), head_end - head_start
     width = weight.tensor.size(1)
     output = torch.empty((tokens, local_heads, width), dtype=torch.float32, device=hashes.device)
     if output.numel():
         init_device_properties_triton()
+        if (
+            scale is None
+            and isinstance(weight, (HostUvaBuffer, SharedUvaBuffer))
+            and weight.tensor.dtype == torch.bfloat16
+        ):
+            count = tokens * local_heads
+            rows_per_tile = 4
+            cores = min(32, get_vectorcore_num(), triton.cdiv(count, rows_per_tile))
+            _flash_engram_batched_bf16_kernel[(cores,)](
+                hashes,
+                weight.ptrs,
+                output,
+                vocab_start,
+                vocab_end,
+                count,
+                hashes.stride(0),
+                head_start,
+                local_heads,
+                width,
+                triton.next_power_of_2(width),
+                cores,
+                rows_per_tile,
+            )
+            return output
         _flash_engram_mapped_rows_kernel[(tokens * local_heads,)](
             hashes,
             weight.ptrs,
