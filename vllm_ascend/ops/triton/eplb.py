@@ -82,7 +82,8 @@ def map_to_physical_triton(
     numel = topk_ids.numel()
     # HY4's 512-entry permutation fits in vector-local memory.
     if expert_replica_routing_table.shape == (1, 512):
-        block = 1024
+        # Decode graph buckets can contain only a few dozen routed IDs.
+        block = min(1024, max(32, triton.next_power_of_2(numel)))
         _map_single_replica_kernel[(triton.cdiv(numel, block),)](
             topk_ids, expert_replica_routing_table, physical_ids, numel, 512, block
         )
