@@ -84,7 +84,7 @@ class DFlyAclGraphManager(CudaGraphManager):
                 return None
         compilation = speculator.vllm_config.compilation_config
         width = speculator.num_query_per_req
-        max_reqs = min(speculator.max_num_reqs, speculator.max_num_tokens // width)
+        max_reqs = speculator.query_capacity
         graph_batches = sorted(
             {size for size in compilation.decode_cudagraph_capture_request_sizes or () if 0 < size <= max_reqs}
         )
@@ -106,26 +106,18 @@ class DFlyAclGraphManager(CudaGraphManager):
             )
         return manager
 
-    def _extra_capture_groups(self):
-        """Upstream covers TP/PP/DP; include the independent vocab groups once."""
+    def _needs_vocab_capture_stream(self):
+        """Independent vocab groups need a common native NPU capture stream."""
         speculator = self.speculator
         if not speculator._requires_dp_vocab_sync():
-            return []
+            return False
         defaults = {id(group) for group in (get_tp_group(), get_pp_group(), get_dp_group())}
-        candidates = []
         head = speculator.target.lm_head
         if getattr(head, "parallel_mode", None) is VocabParallelMode.FINE_GRAINED and head.tp_size > 1:
-            candidates.append(get_lmhead_tp_group())
+            if id(get_lmhead_tp_group()) not in defaults:
+                return True
         exchange = getattr(speculator.target.model.embed_tokens, "token_exchange_group", None)
-        if exchange is not None and exchange.world_size > 1:
-            candidates.append(exchange)
-        groups = []
-        seen = set(defaults)
-        for group in candidates:
-            if id(group) not in seen:
-                seen.add(id(group))
-                groups.append(group)
-        return groups
+        return exchange is not None and exchange.world_size > 1 and id(exchange) not in defaults
 
     @torch.inference_mode()
     def capture(self):
@@ -142,9 +134,8 @@ class DFlyAclGraphManager(CudaGraphManager):
             return lambda mode: speculator._run_query_model(desc.num_tokens, metadata, mode)
 
         with communicator_switch(), model_capture_wrapper(speculator, False):
-            groups = self._extra_capture_groups()
             kwargs = {}
-            if groups:
+            if self._needs_vocab_capture_stream():
                 # Native HCCL operations join NPUGraph on this common stream.
                 # GroupCoordinator.graph_capture is CUDA-communicator-specific.
                 kwargs["stream"] = torch.npu.Stream(device=self.device)

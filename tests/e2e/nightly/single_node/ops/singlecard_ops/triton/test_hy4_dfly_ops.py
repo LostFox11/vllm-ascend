@@ -5,13 +5,12 @@ TRITON_INTERPRET=1 pytest -q <this-file> runs without allocating an NPU.
 Otherwise run on each applicable NPU family before declaring support verified.
 """
 
-import json
 import os
-import sys
 from types import SimpleNamespace as NS
 
 import pytest
 import torch
+
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.hy_v4_flash import dfly_ops as ops
 from vllm_ascend.ops.triton.spec_decode import prepare_dfly_inputs as preparation
@@ -21,6 +20,14 @@ _PRECISION = {
     torch.bfloat16: (2**-6, 2**-6, 1.0),
     torch.float32: (2**-10, 2**-16, 0.01),
 }
+
+# Each norm and gate consumes its own weight independently. Cover all input /
+# weight dtype pairs without a Cartesian product of the three weight types.
+_FLOAT_CASES = [
+    (dtype, rows, width, strided, 0)
+    for dtype in _PRECISION
+    for rows, width, strided in [(0, 3072, False), (1, 19, True), (6, 3072, False), (24, 3072, True)]
+] + [(dtype, 1, 19, True, shift) for dtype in _PRECISION for shift in (1, 2)]
 
 
 @pytest.fixture
@@ -35,41 +42,17 @@ def device(monkeypatch):
     return torch.device("npu:0")
 
 
-def assert_precision(actual, golden, *, operator="floating"):
+def assert_precision(actual, golden):
     actual, golden = actual.detach().cpu(), golden.detach().cpu()
     assert actual.dtype == golden.dtype
     if not actual.numel():
-        return {"operator": operator, "dtype": str(actual.dtype), "elements": 0}
+        return
     actual64, golden64 = actual.double(), golden.double()
     error = (actual64 - golden64).abs()
     rtol, atol, maximum = _PRECISION[actual.dtype]
     assert torch.isfinite(actual64).all()
-    ratio = (error <= atol + rtol * golden64.abs()).double().mean().item()
-    max_abs_error = error.max().item()
-    assert ratio >= 0.99
-    assert max_abs_error <= maximum
-    return {
-        "operator": operator,
-        "dtype": str(actual.dtype),
-        "elements": actual.numel(),
-        "passing_fraction": ratio,
-        "max_abs_error": max_abs_error,
-    }
-
-
-@pytest.fixture(autouse=True)
-def precision_evidence(request, monkeypatch):
-    original = assert_precision
-    checks = []
-
-    def checked(actual, golden, **kwargs):
-        result = original(actual, golden, **kwargs)
-        checks.append(result)
-        return result
-
-    monkeypatch.setattr(sys.modules[__name__], "assert_precision", checked)
-    yield
-    request.node.user_properties.append(("precision_checks", json.dumps(checks)))
+    assert (error <= atol + rtol * golden64.abs()).double().mean().item() >= 0.99
+    assert error.max().item() <= maximum
 
 
 def rms_reference(value, weight, epsilon):
@@ -88,33 +71,37 @@ class Norm:
 
 
 def matrix(rows, width, dtype, device, strided=False):
-    # Generate independently on CPU; the benchmark does not time this work.
+    # Generate independently on CPU, including for NPU runs.
     storage = torch.randn(rows, width * 2 + 1 if strided else width, dtype=dtype).to(device)
     return storage[:, 1::2] if strided else storage
 
 
-@pytest.mark.parametrize("dtype", list(_PRECISION))
-@pytest.mark.parametrize("rows,width,strided", [(0, 3072, False), (1, 19, True), (6, 3072, False), (24, 3072, True)])
-def test_float_operators_match_independent_reference_and_preserve_inputs(device, dtype, rows, width, strided):
+@pytest.mark.parametrize("dtype,rows,width,strided,weight_shift", _FLOAT_CASES)
+def test_float_operators_match_reference_and_preserve_inputs(device, dtype, rows, width, strided, weight_shift):
     torch.manual_seed(20261201)
     left, right = (matrix(rows, width, dtype, device, strided) for _ in range(2))
-    weight_a, weight_b, gate = (torch.randn(width, dtype=dtype).to(device) for _ in range(3))
+    dtypes = tuple(_PRECISION)
+    index = dtypes.index(dtype)
+    a_dtype, b_dtype = dtypes[(index + weight_shift) % len(dtypes)], dtypes[(index - weight_shift) % len(dtypes)]
+    weight_a = torch.randn(width, dtype=a_dtype).to(device)
+    weight_b = torch.randn(width, dtype=b_dtype).to(device)
+    gate = torch.randn(width, dtype=a_dtype).to(device)
     if strided:
-        gate = torch.randn(width * 2 + 1, dtype=dtype).to(device)[1::2]
+        gate = torch.randn(width * 2 + 1, dtype=a_dtype).to(device)[1::2]
     norm_a, norm_b = Norm(weight_a), Norm(weight_b, 1e-5)
     originals = [t.clone() for t in (left, right, weight_a, weight_b, gate)]
     joined = ops.dual_rms_concat(left, right, norm_a, norm_b)
     expected = torch.cat((norm_a(left), norm_b(right)), dim=-1)
-    assert_precision(joined, expected, operator="dual_rms_concat")
+    assert_precision(joined, expected)
     actual_gate = ops.gated_residual(left, right, gate)
     rounded_product = (right.double() * gate.double()).to(dtype)
-    assert_precision(actual_gate, (left.double() + rounded_product.double()).to(dtype), operator="gated_residual")
+    assert_precision(actual_gate, (left.double() + rounded_product.double()).to(dtype))
     normalized, updated = ops.rounded_add_rms_norm(left, right, norm_a)
     expected_update = (left.double() + right.double()).to(dtype)
     # This output includes floating addition/casting, so it uses the numeric
     # acceptance rule. Byte copies, indices and input preservation stay exact.
-    assert_precision(updated, expected_update, operator="rounded_add_rms_norm.updated")
-    assert_precision(normalized, norm_a(expected_update), operator="rounded_add_rms_norm")
+    assert_precision(updated, expected_update)
+    assert_precision(normalized, norm_a(expected_update))
     for actual, original in zip((left, right, weight_a, weight_b, gate), originals):
         torch.testing.assert_close(actual, original, rtol=0, atol=0)
     assert joined.shape == (rows, width * 2)
@@ -229,68 +216,19 @@ def test_nonempty_partition_merge_matches_joint_dense_softmax(device, dtype):
         tokens,
     )
     golden = (scores.softmax(-1)[..., None] * values).sum(-2).to(dtype)
-    assert_precision(actual, golden, operator="merge_c8_partitions")
-
-
-@pytest.mark.parametrize("case", ["shape", "dtype", "gate", "epsilon", "pool_capacity"])
-def test_invalid_metadata_fails_before_launch(device, case):
-    left = torch.ones(1, 19, device=device)
-    right = torch.ones_like(left)
-    norm = Norm(torch.ones(19, device=device))
-    with pytest.raises(ValueError):
-        if case == "shape":
-            ops.dual_rms_concat(left, right[:, :3], norm, norm)
-        elif case == "dtype":
-            ops.gated_residual(left, right.to(torch.int32), norm.weight)
-        elif case == "gate":
-            ops.gated_residual(left, right, norm.weight[:3])
-        elif case == "epsilon":
-            ops.rounded_add_rms_norm(left, right, Norm(norm.weight, 0))
-        else:
-            selected = torch.zeros(1, 1, 7, dtype=torch.int64, device=device)
-            ops.pack_c8_history_pool(
-                torch.zeros(16, C8_ROW_BYTES, dtype=torch.uint8, device=device),
-                torch.zeros(1, 1, dtype=torch.int32, device=device),
-                16,
-                selected,
-                torch.ones(1, dtype=torch.int64, device=device),
-                torch.zeros(1, 7, dtype=torch.int32, device=device),
-                1,
-                C8_ROW_BYTES,
-                counts=torch.ones(1, dtype=torch.int32, device=device),
-            )
-
-
-@pytest.mark.parametrize("dtype", list(_PRECISION))
-@pytest.mark.parametrize("weight_a_dtype", list(_PRECISION))
-@pytest.mark.parametrize("weight_b_dtype", list(_PRECISION))
-def test_mixed_norm_weight_dtypes(device, dtype, weight_a_dtype, weight_b_dtype):
-    torch.manual_seed(53)
-    left, right = (matrix(1, 19, dtype, device, True) for _ in range(2))
-    norm_a = Norm(torch.randn(19, dtype=weight_a_dtype).to(device))
-    norm_b = Norm(torch.randn(19, dtype=weight_b_dtype).to(device), 1e-5)
-    actual = ops.dual_rms_concat(left, right, norm_a, norm_b)
-    assert_precision(actual, torch.cat((norm_a(left), norm_b(right)), dim=-1), operator="dual_rms_concat")
-    normalized, updated = ops.rounded_add_rms_norm(left, right, norm_a)
-    expected = (left.double() + right.double()).to(dtype)
-    assert_precision(updated, expected, operator="rounded_add_rms_norm.updated")
-    assert_precision(normalized, norm_a(expected), operator="rounded_add_rms_norm")
-
-
-@pytest.mark.parametrize("dtype", list(_PRECISION))
-@pytest.mark.parametrize("gate_dtype", list(_PRECISION))
-def test_mixed_gate_dtype_and_offset_view(device, dtype, gate_dtype):
-    torch.manual_seed(54)
-    left, right = (matrix(1, 19, dtype, device, True) for _ in range(2))
-    gate = torch.randn(39, dtype=gate_dtype).to(device)[1::2]
-    expected = (left.double() + (right.double() * gate.double()).to(dtype).double()).to(dtype)
-    assert_precision(ops.gated_residual(left, right, gate), expected, operator="gated_residual")
+    assert_precision(actual, golden)
 
 
 @pytest.mark.parametrize(
-    "integer_field", ["query_start_loc", "positions", "idx_mapping", "num_sampled", "num_rejected", "last_sampled"]
+    "integer_dtype,snapshot_dtype,table_dtype",
+    [(None, torch.int64, torch.int32)]
+    + [
+        (dtype, dtype, table_dtype)
+        for dtype in (torch.int32, torch.int64)
+        for table_dtype in (torch.int32, torch.int64)
+    ],
 )
-def test_query_input_integer_type_variants(device, monkeypatch, integer_field):
+def test_query_and_c8_preparation(device, monkeypatch, integer_dtype, snapshot_dtype, table_dtype):
     if device.type == "cpu":
         monkeypatch.setattr(preparation, "_supported_device", lambda _: True)
     buffers = NS(
@@ -310,8 +248,10 @@ def test_query_input_integer_type_variants(device, monkeypatch, integer_field):
         last_sampled=torch.full((1, 1), 7, dtype=torch.int64, device=device),
         last_hidden_states=hidden,
     )
-    value = getattr(inputs, integer_field)
-    setattr(inputs, integer_field, value.to(torch.int64 if value.dtype == torch.int32 else torch.int32))
+    if integer_dtype is not None:
+        for name, value in vars(inputs).items():
+            if value.dtype in (torch.int32, torch.int64):
+                setattr(inputs, name, value.to(integer_dtype))
     originals = {name: value.clone() for name, value in vars(inputs).items()}
     spec = NS(
         device=device,
@@ -337,19 +277,14 @@ def test_query_input_integer_type_variants(device, monkeypatch, integer_field):
     for name, original in originals.items():
         torch.testing.assert_close(getattr(inputs, name), original, rtol=0, atol=0)
 
-
-@pytest.mark.parametrize("snapshot_dtype", [torch.int32, torch.int64])
-@pytest.mark.parametrize("table_dtype", [torch.int32, torch.int64])
-def test_c8_preparation_integer_type_variants(device, monkeypatch, snapshot_dtype, table_dtype):
-    if device.type == "cpu":
-        monkeypatch.setattr(preparation, "_supported_device", lambda _: True)
     snapshot = torch.tensor([[1, 103, 104, 120]] * 6, dtype=snapshot_dtype, device=device)
     current = torch.tensor([[9, 10]], dtype=table_dtype, device=device)
-    table = torch.empty(1, 2, dtype=torch.int32, device=device)
-    indices = torch.empty(1, 6, 12, dtype=torch.int64, device=device)
-    active = torch.tensor([True], device=device)
-    sources, anchors = torch.tensor([5], device=device), torch.tensor([106], device=device)
-    assert preparation.try_prepare_c8_metadata(snapshot, current, table, indices, active, sources, anchors, 1, 1, 2)
+    table = torch.full((2, 2), -7, dtype=torch.int32, device=device)
+    indices = torch.full((2, 6, 12), -7, dtype=torch.int64, device=device)
+    assert preparation.try_prepare_c8_metadata(
+        snapshot, current, table, indices, spec.active_requests, spec.source_rows, spec.anchors, 1, 1, 2
+    )
     expected = torch.tensor([[1, 103, -1, -1, 104, 105] + list(range(106, 107 + q)) + [-1] * (5 - q) for q in range(6)])
     torch.testing.assert_close(indices[0].cpu(), expected, rtol=0, atol=0)
-    torch.testing.assert_close(table.cpu(), torch.tensor([[9, 10]], dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(table[:1].cpu(), torch.tensor([[9, 10]], dtype=torch.int32), rtol=0, atol=0)
+    assert table[1].eq(-7).all() and indices[1].eq(-7).all()

@@ -42,24 +42,6 @@ def _bool_env(name: str, default: bool) -> bool:
     raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected '0' or '1'.")
 
 
-def _int_env(name: str, default: int, minimum: int) -> int:
-    """Parse an integer environment variable with a lower bound.
-
-    Unset or empty values fall back to ``default``. Non-integer values and
-    values below ``minimum`` raise ValueError naming the variable.
-    """
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = int(raw.strip())
-    except ValueError:
-        raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected an integer.") from None
-    if value < minimum:
-        raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected >= {minimum}.")
-    return value
-
-
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
 
@@ -110,13 +92,6 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
-    # Number of requests processed per HY4 Flash DFly draft attention chunk.
-    # Bound for the temporary packed C8 candidate rows inside one attention
-    # call; the fused single-pass packing keeps the footprint small. Positive
-    # integer, not sensitive.
-    "VLLM_ASCEND_HY4_DFLY_ATTENTION_CHUNK": lambda: _int_env(
-        "VLLM_ASCEND_HY4_DFLY_ATTENTION_CHUNK", 8, 1
-    ),
 }
 
 # end-env-vars-definition

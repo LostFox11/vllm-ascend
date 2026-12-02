@@ -21,7 +21,6 @@ from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_default_torch_dtype
 
-from vllm_ascend import envs
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
@@ -47,7 +46,7 @@ CHECKPOINT_PREFIX = "model.dfly_layers."
 MODEL_PREFIX = "dfly"
 FP8 = torch.float8_e4m3fn
 # Bound the temporary packed C8 candidate rows for wide draft graphs.
-ATTENTION_BATCH_CHUNK = envs.VLLM_ASCEND_HY4_DFLY_ATTENTION_CHUNK
+ATTENTION_BATCH_CHUNK = 8
 
 
 def draft_swiglu_quant(gate_up, scale_alg):
@@ -60,10 +59,11 @@ def draft_swiglu_quant(gate_up, scale_alg):
     )
 
 
-def _c8_flash(query, packed_rows, indices, lengths, active, sink, scale):
-    """Run the fused C8 dequantization and sparse attention over packed rows."""
+def draft_c8_attention(query, rows, selected, sink, scale):
+    """Fuse packed C8 dequantization and attention on gathered draft candidates."""
     from cann_ops_transformer import kv_quant_sparse_flash_attention
 
+    packed_rows, indices, lengths, active = compact_draft_c8_rows(rows, selected)
     batch, width = packed_rows.shape[:2]
     packed = packed_rows.view(batch, width, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
     result, _, _ = kv_quant_sparse_flash_attention(
@@ -86,12 +86,6 @@ def _c8_flash(query, packed_rows, indices, lengths, active, sink, scale):
         sinks=sink.contiguous(),
     )
     return result[:, 0].masked_fill(~active[:, None, None], 0)
-
-
-def draft_c8_attention(query, rows, selected, sink, scale):
-    """Fuse packed C8 dequantization and attention on gathered draft candidates."""
-    packed, indices, lengths, active = compact_draft_c8_rows(rows, selected)
-    return _c8_flash(query, packed, indices, lengths, active, sink, scale)
 
 
 def _split_attention_tables(tables, batch, width, candidates, heads, device):

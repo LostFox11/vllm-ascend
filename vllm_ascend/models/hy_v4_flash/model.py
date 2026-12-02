@@ -41,8 +41,7 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         and vllm_config.speculative_config is None
     ):
         raise ValueError(
-            "HYV4 Flash Ascend pipeline parallelism requires eager iHC prefill "
-            "with speculative decoding disabled"
+            "HYV4 Flash Ascend pipeline parallelism requires eager iHC prefill with speculative decoding disabled"
         )
     for field in (
         "prefill_context_parallel_size",
@@ -201,7 +200,8 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                 # The dedicated TP2 x PP2 prefill path uses native two-rank
                 # collectives. Keep the payload cap on larger or unqualified groups.
                 group.device_communicator.max_sequence_collective_peer_bytes = (
-                    None if native_tp2 and group.world_size == 2 and uses_prefill_ops(vllm_config)
+                    None
+                    if native_tp2 and group.world_size == 2 and uses_prefill_ops(vllm_config)
                     else FLASHCOMM_950_PEER_BYTES
                 )
         pipeline_parallel = vllm_config.parallel_config.pipeline_parallel_size > 1

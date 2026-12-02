@@ -178,17 +178,16 @@ class FlashDFlySpeculator(DraftModelSpeculator):
             self.cudagraph_manager.capture()
 
     def _prepare_query(self, inputs, num_reqs, padded_batch):
-        if self.device.type == "npu":
-            if dfly_input_ops.try_prepare_query(self, inputs, num_reqs, padded_batch):
-                return
+        if dfly_input_ops.try_prepare_query(self, inputs, num_reqs, padded_batch):
+            return
         self._prepare_query_reference(inputs, num_reqs, padded_batch)
 
     def _prepare_query_reference(self, inputs, num_reqs, padded_batch):
         """Torch adaptation of upstream HYV4 DFly's input preparation reference.
 
         Source: vLLM 4fd24951, common/dfly_inputs.py and its preparation tests.
-        Preparation stays eager on NPU; the installed vLLM 0.33 lacks that
-        upstream module. Greedy drafting needs no copied sampling distribution.
+        Used when fused preparation is unavailable. Greedy drafting needs no
+        copied sampling distribution.
         """
         width = self.num_query_per_req
         count = padded_batch * width
@@ -281,8 +280,8 @@ class FlashDFlySpeculator(DraftModelSpeculator):
             prepared = already_empty
             if num_reqs and self.device.type == "npu":
                 prepared = dfly_input_ops.try_prepare_c8_metadata(
-                    index.topk_snapshot if num_reqs else None,
-                    target_metadata[source.layer_name].block_table if num_reqs else None,
+                    index.topk_snapshot,
+                    target_metadata[source.layer_name].block_table,
                     table[:batch],
                     indices[:batch],
                     self.active_requests,
