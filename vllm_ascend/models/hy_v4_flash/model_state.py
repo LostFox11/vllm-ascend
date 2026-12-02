@@ -336,7 +336,9 @@ class FlashModelState(AscendModelState):
             and input_batch.num_tokens == input_batch.num_tokens_after_padding
         ):
             # The AllGather dispatcher sees these same real rows on each TP rank.
-            next(iter(metadata.values())).eplb_valid_rows = input_batch.num_tokens
+            batch = next(iter(metadata.values()))
+            batch.eplb_valid_rows = input_batch.num_tokens
+            batch.eplb_skip_load = input_batch.eplb_skip_load
         return metadata
 
     def prefill_vocab_parameters(self):

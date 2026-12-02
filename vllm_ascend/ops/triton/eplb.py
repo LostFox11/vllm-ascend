@@ -35,6 +35,16 @@ def _map_to_physical_kernel(
 
 
 @triton.jit
+def _map_single_replica_kernel(ids, table, output, numel, EXPERTS: tl.constexpr, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    logical = tl.load(ids + offsets, mask=offsets < numel, other=-1)
+    valid = (logical >= 0) & (logical < EXPERTS)
+    permutation = tl.load(table + tl.arange(0, EXPERTS))
+    physical = tl.gather(permutation, tl.where(valid, logical, 0).to(tl.int32), axis=0)
+    tl.store(output + offsets, tl.where(valid, physical, -1), mask=offsets < numel)
+
+
+@triton.jit
 def _record_expert_tokens_kernel(
     expert_tokens_ptr,
     expert_load_ptr,
@@ -67,8 +77,16 @@ def map_to_physical_triton(
     if topk_ids.numel() == 0:
         return topk_ids
 
+    topk_ids = topk_ids.contiguous()
     physical_ids = torch.empty_like(topk_ids)
     numel = topk_ids.numel()
+    # HY4's 512-entry permutation fits in vector-local memory.
+    if expert_replica_routing_table.shape == (1, 512):
+        block = 1024
+        _map_single_replica_kernel[(triton.cdiv(numel, block),)](
+            topk_ids, expert_replica_routing_table, physical_ids, numel, 512, block
+        )
+        return physical_ids
     grid = lambda meta: (triton.cdiv(numel, meta["BLOCK_SIZE"]),)
     _map_to_physical_kernel[grid](
         topk_ids,

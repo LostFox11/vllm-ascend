@@ -5,7 +5,6 @@ import torch
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
-from vllm_ascend.distributed.eplb.tensor_ops import EXPERT_REPLICA_ROUTING_TABLE_NUM_ROWS
 
 
 def use_allgather_eplb() -> bool:
@@ -30,22 +29,25 @@ def map_to_physical(
 
     logical_ids = topk_ids.to(torch.int64) if topk_ids.device.type == "cpu" else topk_ids
     num_rows, topk = topk_ids.shape
+    table_rows = expert_replica_routing_table.shape[0]
+    if table_rows == 1:
+        return torch.gather(expert_replica_routing_table.expand(num_rows, -1), 1, logical_ids).to(topk_ids.dtype)
     num_full_blocks, tail_rows = divmod(
         num_rows,
-        EXPERT_REPLICA_ROUTING_TABLE_NUM_ROWS,
+        table_rows,
     )
     mapped_blocks = []
 
     if num_full_blocks:
-        full_rows = num_full_blocks * EXPERT_REPLICA_ROUTING_TABLE_NUM_ROWS
+        full_rows = num_full_blocks * table_rows
         routing_table_blocks = expert_replica_routing_table.view(
             1,
-            EXPERT_REPLICA_ROUTING_TABLE_NUM_ROWS,
+            table_rows,
             expert_replica_routing_table.shape[1],
         ).expand(num_full_blocks, -1, -1)
         logical_id_blocks = logical_ids[:full_rows].view(
             num_full_blocks,
-            EXPERT_REPLICA_ROUTING_TABLE_NUM_ROWS,
+            table_rows,
             topk,
         )
         mapped_blocks.append(
@@ -60,7 +62,7 @@ def map_to_physical(
             torch.gather(
                 expert_replica_routing_table[:tail_rows],
                 1,
-                logical_ids[num_full_blocks * EXPERT_REPLICA_ROUTING_TABLE_NUM_ROWS :],
+                logical_ids[num_full_blocks * table_rows :],
             )
         )
 

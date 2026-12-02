@@ -71,6 +71,16 @@ def test_map_to_physical_uses_periodic_rows():
     assert physical_ids[EXPERT_REPLICA_ROUTING_TABLE_NUM_ROWS, 1] == physical_ids[0, 1]
 
 
+def test_single_replica_uses_one_row_after_permutation():
+    logical_map = torch.tensor([[2], [0], [1]], dtype=torch.int32)
+    ids = torch.arange(3).repeat(1025, 1).to(torch.int32)
+    for rank in (0, 1):
+        table = build_expert_replica_routing_table(logical_map, torch.ones(3), rank)
+        assert table.shape == (1, 3)
+        assert table.data_ptr() != logical_map.data_ptr()
+        torch.testing.assert_close(map_to_physical(ids, table), logical_map.flatten()[ids.long()].to(ids.dtype))
+
+
 def test_map_and_record_operator_counts():
     routing_table = torch.tensor(
         [[0, 3], [2, 1], [0, 3], [2, 1]],

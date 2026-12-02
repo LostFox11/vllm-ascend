@@ -84,6 +84,9 @@ class AscendEPLBController(EPLBController):
             return False
         return super().maybe_register_speculator(speculator, speculative_config, load_dummy_weights)
 
+    def is_load_sampling_step(self) -> bool:
+        return self.state._should_record_current_step(log_stats=self.parallel_config.eplb_config.log_balancedness)
+
     def prepare_forward(
         self,
         model_config: Any,
@@ -104,7 +107,7 @@ class AscendEPLBController(EPLBController):
                 state.allgather_record_tensor.fill_(-1)
         # AllGather needs source validity; other paths use operator counts.
         if state.should_record_tensor is not None:
-            is_sampling = state._should_record_current_step(log_stats=self.parallel_config.eplb_config.log_balancedness)
+            is_sampling = self.is_load_sampling_step()
             should_record = is_sampling and self._load_collection_phase_matched
             state.should_record_tensor.fill_(should_record)
             state._is_load_sampling_step = is_sampling

@@ -128,9 +128,11 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
         local_load = None
         if all_gather_mask is not None:
             context = get_forward_context()
-            metadata = context.attn_metadata
+            metadata = getattr(context, "attn_metadata", None)
             batch = next(iter(metadata.values()), None) if isinstance(metadata, dict) else None
             if topk_ids.shape[0] > 0 and getattr(batch, "eplb_valid_rows", 0) == topk_ids.shape[0]:
+                if getattr(batch, "eplb_skip_load", False):
+                    return
                 # Every routed row is real. The dispatcher has already counted
                 # the local physical experts, including repeated top-k choices.
                 if "_eplb_unpadded_record_set" not in context.additional_kwargs:

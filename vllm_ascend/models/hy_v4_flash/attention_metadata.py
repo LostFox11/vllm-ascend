@@ -19,6 +19,7 @@ class FlashAttentionMetadata:
     prefill_reqs: tuple[bool, ...] = ()
     query_start_loc_device: torch.Tensor | None = None
     eplb_valid_rows: int = 0
+    eplb_skip_load: bool = False
 
 
 def get_flash_attention_metadata(layer_name: str | None = None) -> FlashAttentionMetadata | None:

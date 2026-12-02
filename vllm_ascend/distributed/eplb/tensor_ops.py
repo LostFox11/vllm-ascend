@@ -44,6 +44,10 @@ def build_expert_replica_routing_table(
     if logical_to_physical_map.shape[0] != logical_replica_count.shape[0]:
         raise ValueError("Logical expert dimensions must match.")
 
+    if logical_to_physical_map.shape[1] == 1:
+        # Without replica slots the same permutation serves every token and EP rank.
+        return logical_to_physical_map.T.to(torch.int32, copy=True).contiguous()
+
     num_logical_experts = logical_replica_count.shape[0]
     device = logical_to_physical_map.device
     table_rows = torch.arange(
