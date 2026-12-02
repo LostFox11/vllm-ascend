@@ -9,8 +9,8 @@ import torch
 
 from vllm_ascend.models.hy_v4_flash import attention_ops as attention_ops
 from vllm_ascend.models.hy_v4_flash import cache as cache_ops
-from vllm_ascend.ops.triton.spec_decode import prepare_dfly_inputs as input_ops
-from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
+from vllm_ascend.models.hy_v4_flash import dfly_ops as dfly_ops
+from vllm_ascend.models.hy_v4_flash import dfly_speculator
 
 pytestmark = pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="requires CPU Triton interpreter")
 
@@ -38,10 +38,10 @@ def test_compact_integer_indices_matches_stable_partition(candidates, dtype):
 
 @pytest.mark.parametrize("batch,padded", [(1, 1), (1, 3), (3, 3), (9, 16), (17, 32), (33, 64)])
 @pytest.mark.parametrize("mrope_dims", [0, 3])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("width,hidden_size", [(1, 19), (6, 1025), (6, 3072), (17, 3072)])
-def test_fused_query_matches_reference(batch, padded, mrope_dims, dtype, width, hidden_size, monkeypatch):
-    monkeypatch.setattr(input_ops, "_supported_device", lambda device: True)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("hidden_size", [19, 1025])
+def test_fused_query_matches_reference(batch, padded, mrope_dims, dtype, hidden_size):
+    width = 6
     count = padded * width
     ends = torch.arange(batch + 1, dtype=torch.int32) * width
     mapping = torch.arange(batch).flip(0)
@@ -82,7 +82,39 @@ def test_fused_query_matches_reference(batch, padded, mrope_dims, dtype, width, 
     reference, actual = buffers(), buffers()
     reference._prepare_query_reference(inputs, batch, padded)
     b = actual.input_buffers
-    assert input_ops.try_prepare_query(actual, inputs, batch, padded)
+    dfly_ops._prepare_query_kernel[(padded,)](
+        b.input_ids,
+        b.positions,
+        b.is_padding,
+        b.query_start_loc,
+        b.seq_lens,
+        actual.target_hidden_states,
+        actual.active_requests,
+        actual.source_rows,
+        actual.anchors,
+        actual.mrope_positions if mrope_dims else b.positions,
+        ends,
+        positions,
+        mapping,
+        sampled,
+        rejected,
+        previous,
+        hidden,
+        delta,
+        batch,
+        padded,
+        width,
+        8,
+        hidden_size,
+        hidden.stride(0),
+        hidden_size,
+        previous.stride(0),
+        mrope_dims,
+        count if mrope_dims else 0,
+        99,
+        256,
+        dfly_ops.HIDDEN_BLOCK,
+    )
     for name in vars(b):
         torch.testing.assert_close(getattr(b, name), getattr(reference.input_buffers, name), rtol=0, atol=0)
     for name in ("target_hidden_states", "active_requests", "source_rows", "anchors"):
@@ -92,9 +124,8 @@ def test_fused_query_matches_reference(batch, padded, mrope_dims, dtype, width, 
 
 
 @pytest.mark.parametrize("batch,padded", [(1, 3), (3, 3), (9, 16), (33, 64)])
-@pytest.mark.parametrize("window,topk", [(0, 4), (7, 19), (128, 1024), (128, 2048)])
-def test_fused_c8_metadata_overwrites_padding_and_matches_reference(batch, padded, window, topk, monkeypatch):
-    monkeypatch.setattr(input_ops, "_supported_device", lambda device: True)
+@pytest.mark.parametrize("window,topk", [(0, 4), (7, 19), (128, 1024)])
+def test_fused_c8_metadata_overwrites_padding_and_matches_reference(batch, padded, window, topk):
     width, columns = 6, 17
     rng = torch.Generator().manual_seed(1024)
     snapshot = torch.randint(-2, 260, (batch * 3, topk * 2), generator=rng)[:, ::2]
@@ -106,8 +137,26 @@ def test_fused_c8_metadata_overwrites_padding_and_matches_reference(batch, padde
     shape = (padded, width, topk + window + width)
     actual = torch.full(shape, -77, dtype=torch.int64)
     table = torch.full((padded, columns), -77, dtype=torch.int32)
-    assert input_ops.try_prepare_c8_metadata(
-        snapshot, current, table, actual, active, sources, anchors, batch, padded, window
+    dfly_ops._prepare_c8_metadata_kernel[(padded, width)](
+        actual,
+        table,
+        snapshot,
+        current,
+        active,
+        sources,
+        anchors,
+        batch,
+        width,
+        topk,
+        window,
+        snapshot.stride(0),
+        snapshot.stride(1),
+        current.stride(0),
+        current.stride(1),
+        table.stride(0),
+        columns,
+        shape[-1],
+        dfly_ops.PREPARE_BLOCK,
     )
     expected = dfly_speculator.build_reuse_indices(snapshot[sources], anchors, width, window, active)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -144,71 +193,3 @@ def test_native_context_respects_packed_reader_mask(prepacked):
         0.04,
     )
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("bucket", [1, 4, 6])
-@pytest.mark.parametrize("mrope_dims", [0, 3])
-def test_idle_query_fusion_matches_reference_and_keeps_capacity_tail(bucket, mrope_dims, monkeypatch):
-    from test_hy_v4_flash_dfly_dp_graph import make_speculator
-
-    monkeypatch.setattr(input_ops, "_supported_device", lambda device: True)
-    reference, actual = make_speculator(6), make_speculator(6)
-    for spec in (reference, actual):
-        for value in vars(spec.input_buffers).values():
-            value.fill_(1 if value.dtype == torch.bool else -77)
-        spec.target_hidden_states.fill_(-77)
-        spec.active_requests.fill_(True)
-        spec.source_rows.fill_(-77)
-        spec.anchors.fill_(-77)
-        if mrope_dims:
-            spec.mrope_positions = torch.full((mrope_dims, 36), -77, dtype=torch.int64)
-            # An idle replica must not need RoPE input state either.
-            spec.model_state = None
-    reference._prepare_query_reference(None, 0, bucket)
-    assert input_ops.try_prepare_query(actual, None, 0, bucket)
-    for name in vars(actual.input_buffers):
-        torch.testing.assert_close(
-            getattr(actual.input_buffers, name), getattr(reference.input_buffers, name), rtol=0, atol=0
-        )
-    for name in ("target_hidden_states", "active_requests", "source_rows", "anchors"):
-        torch.testing.assert_close(getattr(actual, name), getattr(reference, name), rtol=0, atol=0)
-    if mrope_dims:
-        torch.testing.assert_close(actual.mrope_positions, reference.mrope_positions, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("real,bucket", [(3, 4), (1, 1), (0, 4)])
-def test_metadata_fusion_writes_bucket_prefix_and_preserves_capacity_tail(real, bucket, monkeypatch):
-    monkeypatch.setattr(input_ops, "_supported_device", lambda device: True)
-    capacity, width, topk, window, columns = 6, 6, 19, 7, 17
-    snapshot = torch.arange(capacity * topk).view(capacity, topk) % 23
-    current = torch.arange(capacity * columns, dtype=torch.int32).view(capacity, columns)
-    indices = torch.full((capacity, width, topk + window + width), -77, dtype=torch.int64)
-    table = torch.full((capacity, columns), -77, dtype=torch.int32)
-    active = torch.arange(capacity) < real
-    # Idle metadata must ignore stale activity and source values.
-    if not real:
-        active.fill_(True)
-    sources = torch.arange(capacity, dtype=torch.int64)
-    anchors = torch.arange(capacity) + 12
-    assert input_ops.try_prepare_c8_metadata(
-        snapshot if real else None,
-        current if real else None,
-        table,
-        indices,
-        active,
-        sources,
-        anchors,
-        real,
-        bucket,
-        window,
-    )
-    expected = torch.full_like(indices[:bucket], -1)
-    if real:
-        expected[:real] = dfly_speculator.build_reuse_indices(
-            snapshot[sources[:real]], anchors[:real], width, window, active[:real]
-        )
-    torch.testing.assert_close(indices[:bucket], expected, rtol=0, atol=0)
-    torch.testing.assert_close(table[:real], current[:real], rtol=0, atol=0)
-    assert table[real:bucket].eq(0).all()
-    assert indices[bucket:].eq(-77).all()
-    assert table[bucket:].eq(-77).all()

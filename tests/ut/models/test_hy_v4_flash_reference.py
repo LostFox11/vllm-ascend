@@ -18,8 +18,8 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows, pack_c8_components
 from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention, FlashMetadataBuilder
+from vllm_ascend.models.hy_v4_flash.dfly_speculator import build_reuse_indices
 from vllm_ascend.models.hy_v4_flash.model_state import FlashAclGraphManager
-from vllm_ascend.worker.v2.spec_decode.dfly.speculator import build_reuse_indices
 
 
 def test_flat_vl_config_resolves_architecture_and_per_layer_geometry():
