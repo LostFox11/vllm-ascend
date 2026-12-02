@@ -18,8 +18,10 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.models.hy_v4.nvidia.model import HYV4DecoderLayer
 from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from vllm_ascend import envs
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
@@ -28,15 +30,24 @@ from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinear
 
 from .attention import AscendHYV4FlashAttention
 from .attention_ops import _head_bmm
-from .dfly_ops import compact_draft_c8_rows, dual_rms_concat, gated_residual, rounded_add_rms_norm
+from .dfly_ops import (
+    SPLIT_PAGE,
+    compact_draft_c8_rows,
+    count_history_candidates,
+    dual_rms_concat,
+    gated_residual,
+    merge_c8_partitions,
+    pack_c8_history_pool,
+    rounded_add_rms_norm,
+)
 
 logger = init_logger_ascend(__name__)
 
 CHECKPOINT_PREFIX = "model.dfly_layers."
 MODEL_PREFIX = "dfly"
 FP8 = torch.float8_e4m3fn
-# Bound the temporary gathered KV and FP32 value tensors for wide draft graphs.
-ATTENTION_BATCH_CHUNK = 8
+# Bound the temporary packed C8 candidate rows for wide draft graphs.
+ATTENTION_BATCH_CHUNK = envs.VLLM_ASCEND_HY4_DFLY_ATTENTION_CHUNK
 
 
 def draft_swiglu_quant(gate_up, scale_alg):
@@ -49,13 +60,12 @@ def draft_swiglu_quant(gate_up, scale_alg):
     )
 
 
-def draft_c8_attention(query, rows, selected, sink, scale):
-    """Fuse packed C8 dequantization and attention on gathered draft candidates."""
+def _c8_flash(query, packed_rows, indices, lengths, active, sink, scale):
+    """Run the fused C8 dequantization and sparse attention over packed rows."""
     from cann_ops_transformer import kv_quant_sparse_flash_attention
 
-    rows, indices, lengths, active = compact_draft_c8_rows(rows, selected)
-    batch, width = rows.shape[:2]
-    packed = rows.view(batch, width, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
+    batch, width = packed_rows.shape[:2]
+    packed = packed_rows.view(batch, width, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
     result, _, _ = kv_quant_sparse_flash_attention(
         query[:, None].contiguous(),
         packed,
@@ -76,6 +86,122 @@ def draft_c8_attention(query, rows, selected, sink, scale):
         sinks=sink.contiguous(),
     )
     return result[:, 0].masked_fill(~active[:, None, None], 0)
+
+
+def draft_c8_attention(query, rows, selected, sink, scale):
+    """Fuse packed C8 dequantization and attention on gathered draft candidates."""
+    packed, indices, lengths, active = compact_draft_c8_rows(rows, selected)
+    return _c8_flash(query, packed, indices, lengths, active, sink, scale)
+
+
+def _split_attention_tables(tables, batch, width, candidates, heads, device):
+    """Static per-bucket paged-attention tables for the two draft partitions."""
+    key = (batch, width, candidates, heads, device)
+    static = tables.get(key)
+    if static is not None:
+        return static
+    tokens = batch * width
+    pages_per_request = -(-candidates // SPLIT_PAGE)
+    rows_per_request = pages_per_request * SPLIT_PAGE
+    local_rows = -(-width // SPLIT_PAGE) * SPLIT_PAGE
+    request = torch.arange(tokens, device=device)
+    static = {
+        "rows_per_request": rows_per_request,
+        "local_rows": local_rows,
+        # History: one compacted candidate pool per request, shared by its queries.
+        "history_table": torch.arange(batch * pages_per_request, dtype=torch.int32, device=device).view(
+            batch, pages_per_request
+        ),
+        "history_ends": torch.arange(1, batch + 1, dtype=torch.int32, device=device) * width,
+        "history_indices": torch.arange(candidates, dtype=torch.int32, device=device)
+        .view(1, 1, candidates)
+        .expand(tokens, 1, candidates)
+        .contiguous(),
+        "history_sinks": torch.full((heads,), -torch.inf, dtype=torch.float32, device=device),
+        # Local: each query addresses its request's padded draft rows causally.
+        "local_table": (request // width).to(torch.int32).view(tokens, 1),
+        "local_ends": torch.arange(1, tokens + 1, dtype=torch.int32, device=device),
+        "local_lengths": (request % width + 1).to(torch.int32),
+        "local_indices": torch.arange(width, dtype=torch.int32, device=device)
+        .view(1, 1, width)
+        .expand(tokens, 1, width)
+        .contiguous(),
+    }
+    tables[key] = static
+    return static
+
+
+def draft_c8_attention_split(query, cache, block_table, block_size, selected, anchors, query_kv, sink, scale, tables):
+    """Attend over a shared paged history pool and a causal local draft block.
+
+    The history candidates of a request are gathered once into a compacted
+    pool and attended through the paged sparse API by all its queries, the
+    temporary draft rows form a small causal local partition, and the softmax
+    statistics of both partitions merge into the exact joint attention.
+    """
+    from cann_ops_transformer import kv_quant_sparse_flash_attention
+
+    batch, width, candidates = selected.shape
+    heads = query.shape[1]
+    static = _split_attention_tables(tables, batch, width, candidates, heads, query.device)
+
+    ranks, counts, lengths, active = count_history_candidates(selected, anchors)
+    pool = pack_c8_history_pool(
+        cache,
+        block_table,
+        block_size,
+        selected,
+        anchors,
+        ranks,
+        static["rows_per_request"],
+        C8_ROW_BYTES,
+        counts=counts,
+    )
+    pool_key = pool.view(-1, SPLIT_PAGE, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
+
+    local_pool = torch.empty((batch, static["local_rows"], C8_ROW_BYTES), device=query.device, dtype=torch.uint8)
+    local_pool[:, :width] = query_kv
+    local_key = local_pool.view(batch, static["local_rows"], 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
+
+    common = dict(
+        scale_value=scale,
+        key_quant_mode=2,
+        value_quant_mode=2,
+        sparse_block_size=1,
+        layout_query="TND",
+        layout_kv="PA_BSND",
+        sparse_mode=0,
+        attention_mode=2,
+        quant_scale_repo_mode=1,
+        tile_size=128,
+        rope_head_dim=64,
+        return_softmax_lse=True,
+    )
+    history, history_max, history_sum = kv_quant_sparse_flash_attention(
+        query,
+        pool_key,
+        pool_key,
+        static["history_indices"],
+        block_table=static["history_table"],
+        actual_seq_lengths_query=static["history_ends"],
+        actual_seq_lengths_kv=lengths,
+        sinks=static["history_sinks"],
+        **common,
+    )
+    local, local_max, local_sum = kv_quant_sparse_flash_attention(
+        query,
+        local_key,
+        local_key,
+        static["local_indices"],
+        block_table=static["local_table"],
+        actual_seq_lengths_query=static["local_ends"],
+        actual_seq_lengths_kv=static["local_lengths"],
+        sinks=sink.contiguous(),
+        **common,
+    )
+    return merge_c8_partitions(
+        history, local, (history_max, history_sum), (local_max, local_sum), counts, active, width
+    )
 
 
 def draft_add_rms_norm(hidden, residual, norm):
@@ -100,6 +226,7 @@ class DFlyAttention(AscendHYV4FlashAttention):
         self.target_attention = None
         self.context = None
         self._decode_index_constants = {}
+        self._split_tables = {}
         self.post_proj_norm = (
             RMSNorm(config.hidden_size, config.rms_norm_eps) if config.dfly_attn_post_proj_norm is not False else None
         )
@@ -131,6 +258,19 @@ class DFlyAttention(AscendHYV4FlashAttention):
             and source.kv_storage_width == query_kv.shape[-1] == C8_ROW_BYTES
             and 1 < width < indices.shape[-1]
         )
+        # Two-partition draft attention: the shared paged history pool removes
+        # the per-query candidate duplication of the external gather chain,
+        # and the causal local block plus softmax-statistics merge keep the
+        # exact joint attention semantics.
+        split_native = (
+            HAS_TRITON
+            and is_950()
+            and query.device.type == "npu"
+            and cache.dtype == torch.uint8
+            and source.kv_storage_width == C8_ROW_BYTES
+            and query_kv.shape[-1] == C8_ROW_BYTES
+            and block_table.ndim == 2
+        )
         for first in range(0, batch, ATTENTION_BATCH_CHUNK):
             last = min(first + ATTENTION_BATCH_CHUNK, batch)
             selected = indices[first:last]
@@ -142,6 +282,21 @@ class DFlyAttention(AscendHYV4FlashAttention):
                 history_rows = self._gather(cache, block_table[first:last], block_size, history, slice(C8_ROW_BYTES))
                 rows = torch.cat((history_rows, query_kv[first:last]), dim=1)
                 context = draft_c8_attention(query[tokens], rows, selected, self.learnable_sink_param, self.scale)
+                out[tokens].copy_(_head_bmm(context, wv).reshape_as(out[tokens]))
+                continue
+            if split_native:
+                context = draft_c8_attention_split(
+                    query[tokens],
+                    cache,
+                    block_table[first:last],
+                    block_size,
+                    selected,
+                    query_positions[first:last, 0].contiguous(),
+                    query_kv[first:last],
+                    self.learnable_sink_param,
+                    self.scale,
+                    self._split_tables,
+                )
                 out[tokens].copy_(_head_bmm(context, wv).reshape_as(out[tokens]))
                 continue
             start = query_positions[first:last, :1, None]

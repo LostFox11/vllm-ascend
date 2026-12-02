@@ -17,9 +17,10 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm_ascend.worker.v2.spec_decode.dfly.config import METHOD
 
 from .attention import AscendHYV4FlashAttention, FlashAttentionBackend
-from .config import METHOD, uses_prefill_ops
+from .config import uses_prefill_ops
 from .engram import FlashEngram, FlashNgramHashState
 from .engram_ops import PrefetchedEngramRows
 from .ihc import FlashHCHeadLayer, FlashHCLayer

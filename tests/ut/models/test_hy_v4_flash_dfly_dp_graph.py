@@ -1,17 +1,62 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import copy
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.spec_decode.speculator_config import get_custom_speculator_config_class
 
-from vllm_ascend.models.hy_v4_flash import dfly_ops as dfly_ops
-from vllm_ascend.models.hy_v4_flash import dfly_speculator
+from vllm_ascend import envs
+from vllm_ascend.models import register_model
+from vllm_ascend.models.hy_v4_flash import dfly as dfly_module
+from vllm_ascend.ops.triton.spec_decode import prepare_dfly_inputs as input_ops
+from vllm_ascend.worker.v2.spec_decode import init_speculator
+from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
+from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
+
+try:
+    import torch_npu  # noqa: F401
+
+    NPU_AVAILABLE = torch.npu.is_available()
+except Exception:
+    NPU_AVAILABLE = False
+
+requires_npu = pytest.mark.skipif(not (NPU_AVAILABLE and HAS_TRITON), reason="requires NPU and Triton")
+
+
+def test_registered_dfly_loads_through_worker_factory(monkeypatch):
+    register_model()
+    spec = SimpleNamespace(
+        method="draft_model",
+        custom_method="dfly",
+        enforce_eager=False,
+        use_dspark=lambda: False,
+        use_dflash=lambda: False,
+        use_gemma4_mtp=lambda: False,
+        use_multi_module_mtp=lambda: False,
+        use_eagle=lambda: False,
+        uses_draft_model=lambda: True,
+    )
+    config_class = get_custom_speculator_config_class(spec.custom_method)
+    spec.speculator_config = config_class(spec)
+    config = SimpleNamespace(speculative_config=spec)
+    device = torch.device("cpu")
+
+    def initialize(self, vllm_config, device):
+        self.vllm_config = vllm_config
+        self.device = device
+
+    monkeypatch.setattr(dfly_speculator.FlashDFlySpeculator, "__init__", initialize)
+    loaded = init_speculator(config, device)
+    assert isinstance(loaded, dfly_speculator.FlashDFlySpeculator)
+    assert loaded.vllm_config is config
+    assert loaded.device == device
 
 
 @pytest.mark.parametrize("supported", [False, True])
@@ -20,7 +65,7 @@ def test_query_preparation_selects_fusion_by_capability(monkeypatch, supported):
     spec.device = SimpleNamespace(type="npu")
     spec._prepare_query_reference = Mock()
     prepare = Mock(return_value=supported)
-    monkeypatch.setattr(dfly_ops, "try_prepare_query", prepare)
+    monkeypatch.setattr(input_ops, "try_prepare_query", prepare)
     inputs = object()
     spec._prepare_query(inputs, 2, 3)
     prepare.assert_called_once_with(spec, inputs, 2, 3)
@@ -84,7 +129,7 @@ def make_speculator(capacity=3):
 
 def test_local_tp1_draft_can_capture_without_changing_target(monkeypatch):
     spec = make_speculator()
-    monkeypatch.setattr(dfly_speculator, "CudaGraphManager", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "__init__", lambda *a, **kw: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: "private-pool")
     spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
     assert spec.cudagraph_manager is not None
@@ -134,7 +179,7 @@ def test_parallel_draft_stays_eager(field, draft):
     spec = make_speculator()
     parallel = spec.speculative_config.draft_parallel_config if draft else spec.vllm_config.parallel_config
     setattr(parallel, field, 2)
-    assert not spec._dp_graph_is_local()
+    assert not dfly_aclgraph.DFlyAclGraphManager.dp_graph_supported(spec)
     spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
     assert spec.cudagraph_manager is None
 
@@ -152,7 +197,7 @@ def test_dp_axis_collectives_stay_eager(case):
         spec.target.model.embed_tokens.output_reduce_group = SimpleNamespace(world_size=4)
     else:
         spec.model.tp_size = 2
-    assert not spec._dp_graph_is_local()
+    assert not dfly_aclgraph.DFlyAclGraphManager.dp_graph_supported(spec)
     spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
     assert spec.cudagraph_manager is None
 
@@ -185,7 +230,7 @@ def test_single_dp_replica_retains_existing_tp_graph_support(monkeypatch):
     spec.dp_size = spec.vllm_config.parallel_config.data_parallel_size = 1
     spec.vllm_config.parallel_config.tensor_parallel_size = 4
     spec.vllm_config.additional_config.clear()
-    monkeypatch.setattr(dfly_speculator, "CudaGraphManager", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "__init__", lambda *a, **kw: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: "private-pool")
     spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
     assert spec.cudagraph_manager is not None
@@ -340,18 +385,23 @@ def test_capture_prepares_metadata_outside_model_graph(monkeypatch):
         assert spec.input_buffers.is_padding[:count].all()
         calls.append("model")
 
-    def capture(factory, **kwargs):
+    def capture(manager, factory, **kwargs):
         assert state["switched"]
         forward = factory(desc, False)
         state["in_graph"] = True
         forward(CUDAGraphMode.FULL)
         state["in_graph"] = False
 
-    monkeypatch.setattr(dfly_speculator, "communicator_switch", switch)
+    monkeypatch.setattr(dfly_aclgraph, "communicator_switch", switch)
+    monkeypatch.setattr(dfly_aclgraph, "model_capture_wrapper", lambda *args: nullcontext())
+    monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "capture", capture)
     spec._prepare_query = checked_prepare
     spec._query_attention_state = checked_metadata
     spec._run_query_model = model
-    spec.cudagraph_manager = SimpleNamespace(needs_capture=lambda: True, capture=capture)
+    manager = object.__new__(dfly_aclgraph.DFlyAclGraphManager)
+    manager.speculator = spec
+    manager.needs_capture = lambda: True
+    spec.cudagraph_manager = manager
     spec.capture()
     assert calls == ["prepare", "metadata", "model"]
 
@@ -474,3 +524,179 @@ def test_memory_profile_keeps_mrope_shape_before_attention_binding():
     )
     assert observed == [torch.Size([3, 12])]
     assert result.eq(-1).all()
+
+
+class _DraftStub(torch.nn.Module):
+    def __init__(self, hidden_dim):
+        super().__init__()
+        self.mtp_fusion = Mock(side_effect=lambda anchor, target: anchor.clone())
+        self.hidden_correction = Mock(side_effect=lambda hidden, embed: hidden)
+        self.logits_processor = Mock()
+        self.hidden_dim = hidden_dim
+
+    def forward(self, embeddings, positions):
+        return torch.zeros(embeddings.shape[0], self.hidden_dim)
+
+
+def _logits_speculator(logits):
+    spec = make_speculator(4)
+    spec.model = _DraftStub(8)
+    spec.model.logits_processor.return_value = logits
+    spec.target = SimpleNamespace(
+        embed_input_ids=Mock(side_effect=lambda ids: torch.randn(ids.numel(), 8)),
+        lm_head=object(),
+    )
+    return spec
+
+
+def test_draft_tokens_selects_argmax_from_full_logits():
+    batch = 4
+    logits = torch.randn(batch, 32)
+    spec = _logits_speculator(logits)
+    ids = torch.zeros(batch, 6, dtype=torch.int32)
+    result = torch.full((batch, 5), -9, dtype=torch.int64)
+    active = torch.tensor([True, True, False, True])
+    spec._draft_tokens(ids, torch.arange(batch * 6), torch.randn(batch, 8), active, result)
+    processor = spec.model.logits_processor
+    assert processor.call_count == 5
+    processor.get_top_tokens.assert_not_called()
+    expected = logits.argmax(dim=-1).unsqueeze(1).expand_as(result).clone()
+    expected[~active] = -1
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+def _draft_attention(source, query, out):
+    attention = object.__new__(dfly_module.DFlyAttention)
+    attention.context = source["context"]
+    attention.target_attention = lambda: SimpleNamespace(**source)
+    attention.use_fp8_cache = True
+    attention.learnable_sink_param = object()
+    attention.scale = 0.25
+    attention._decode_index_constants = {}
+    attention._split_tables = {}
+    attention._absorb_query = Mock(return_value=(query, object()))
+    attention._pack_kv = Mock(return_value=source["query_kv"].flatten(0, 1))
+    attention._gather = Mock(return_value=source["gathered"])
+    attention._attend = Mock()
+    return attention
+
+
+def _paged_source():
+    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+
+    batch, width, candidates = 3, 6, 9
+    query_positions = torch.arange(batch * width).view(batch, width) + 20
+    indices = torch.randint(0, 26, (batch, width, candidates))
+    return {
+        "use_pd_decode": False,
+        "kv_cache": torch.zeros(64, 16, 1, C8_ROW_BYTES + 8, dtype=torch.uint8),
+        "cache_width": C8_ROW_BYTES + 8,
+        "kv_storage_width": C8_ROW_BYTES,
+        "context": (16, torch.ones(batch, 8, dtype=torch.int32), indices, query_positions),
+        "query_kv": torch.arange(batch * width * C8_ROW_BYTES, dtype=torch.uint8).view(batch, width, C8_ROW_BYTES),
+        "gathered": torch.zeros(batch, width, candidates, C8_ROW_BYTES, dtype=torch.uint8),
+    }
+
+
+def test_forward_paged_native_packing_skips_row_chain(monkeypatch):
+    source = _paged_source()
+    query_positions = source["context"][3]
+    query = MagicMock()
+    query.device = SimpleNamespace(type="npu")
+    attention = _draft_attention(source, query, MagicMock())
+    split = Mock(return_value=torch.zeros(3, 6, 8))
+    monkeypatch.setattr(dfly_module, "draft_c8_attention_split", split)
+    monkeypatch.setattr(dfly_module, "_head_bmm", Mock(return_value=MagicMock()))
+    monkeypatch.setattr(dfly_module, "HAS_TRITON", True)
+    monkeypatch.setattr(dfly_module, "is_950", lambda: True)
+
+    attention._forward_paged(*[object()] * 7, MagicMock())
+    assert split.call_count == 1
+    attention._gather.assert_not_called()
+    attention._attend.assert_not_called()
+    args = split.call_args.args
+    assert args[4].shape == source["context"][2].shape  # selected matrix
+    assert torch.equal(args[5], query_positions[:, 0].contiguous())
+    assert torch.equal(args[6], source["query_kv"])
+    assert args[9] is attention._split_tables
+
+
+def test_forward_paged_falls_back_without_native_support(monkeypatch):
+    source = _paged_source()
+    attention = _draft_attention(source, MagicMock(), MagicMock())
+    split = Mock()
+    monkeypatch.setattr(dfly_module, "draft_c8_attention_split", split)
+    monkeypatch.setattr(dfly_module, "is_950", lambda: False)
+
+    attention._forward_paged(*[object()] * 7, MagicMock())
+    split.assert_not_called()
+    attention._gather.assert_called_once()
+    attention._attend.assert_called_once()
+
+
+def _reference_rows(cache, block_table, block_size, selected, anchors, query_kv, storage_width):
+    """The gather / substitute row chain the two-partition split replaces."""
+    start = anchors[:, None, None]
+    is_query = selected >= start
+    histories = selected.masked_fill(is_query, 0).clamp_min(0)
+    pages = histories.flatten(1) // block_size
+    blocks = block_table.gather(1, pages)
+    slots = blocks.long() * block_size + histories.flatten(1) % block_size
+    rows = cache.index_select(0, slots.flatten())[:, :storage_width].contiguous()
+    rows = rows.view(*selected.shape, storage_width)
+    offsets = (selected - start).clamp(0, selected.shape[1] - 1)
+    row_offsets = torch.arange(selected.shape[0], device=selected.device)[:, None, None] * selected.shape[1]
+    local = (row_offsets + offsets).flatten()
+    draft_rows = query_kv.flatten(0, 1).index_select(0, local).reshape_as(rows)
+    return torch.where(is_query[..., None], draft_rows, rows)
+
+
+@requires_npu
+def test_draft_c8_split_matches_gathered_attention():
+    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
+
+    device = torch.device("npu")
+    storage_width = C8_ROW_BYTES
+    cache_width = storage_width + 8
+    torch.manual_seed(0)
+    chunk, width, heads, candidates, block_size = 5, 6, 2, 8 + 6, 16
+    anchors = torch.tensor([20, 25, 31, 28, 22], device=device)
+    cache_rows = 8 * block_size
+    latent = torch.randn(cache_rows, 512, device=device).clamp(-2, 2).to(torch.float8_e4m3fn)
+    rope = torch.randn(cache_rows, 64, device=device, dtype=torch.bfloat16)
+    scales = torch.ones(cache_rows, 4, device=device, dtype=torch.float32)
+    cache = torch.randint(0, 256, (cache_rows, cache_width), dtype=torch.uint8, device=device)
+    cache[:, :storage_width] = pack_c8_components(latent, rope, scales)
+    block_table = torch.randint(0, 8, (chunk, 2), dtype=torch.int32, device=device)
+    selected = torch.full((chunk, width, candidates), -1, dtype=torch.int64, device=device)
+    for request in range(chunk):
+        selected[request, :, :8] = torch.randperm(anchors[request].cpu())[:8]
+        for slot in range(width):
+            for key in range(width):
+                if key <= slot:
+                    selected[request, slot, 8 + key] = anchors[request] + key
+    query_kv = pack_c8_components(
+        torch.randn(chunk * width, 512, device=device).clamp(-2, 2).to(torch.float8_e4m3fn),
+        torch.randn(chunk * width, 64, device=device, dtype=torch.bfloat16),
+        torch.ones(chunk * width, 4, device=device, dtype=torch.float32),
+    ).view(chunk, width, storage_width)
+
+    tokens = chunk * width
+    query = torch.randn(tokens, heads, 576, device=device, dtype=torch.bfloat16)
+    sink = torch.randn(heads, device=device, dtype=torch.float32)
+    scale = 0.0625
+
+    rows = _reference_rows(cache, block_table, block_size, selected, anchors, query_kv, storage_width)
+    gathered = dfly_module.draft_c8_attention(query, rows.flatten(0, 1), selected.flatten(0, 1), sink, scale)
+    split = dfly_module.draft_c8_attention_split(
+        query, cache, block_table, block_size, selected, anchors, query_kv, sink, scale, {}
+    )
+    torch.npu.synchronize()
+    assert split.shape == gathered.shape
+    assert torch.allclose(split.float(), gathered.float(), atol=0.02, rtol=0.02)
+
+
+def test_dfly_attention_chunk_env_guard(monkeypatch):
+    monkeypatch.setenv("VLLM_ASCEND_HY4_DFLY_ATTENTION_CHUNK", "0")
+    with pytest.raises(ValueError, match="VLLM_ASCEND_HY4_DFLY_ATTENTION_CHUNK"):
+        _ = envs.VLLM_ASCEND_HY4_DFLY_ATTENTION_CHUNK
