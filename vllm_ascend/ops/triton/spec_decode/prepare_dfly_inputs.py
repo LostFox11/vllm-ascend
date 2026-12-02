@@ -4,7 +4,6 @@
 
 from types import SimpleNamespace
 
-import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 # Preserve the baseline launch geometry: metadata uses bounded 256-element
@@ -166,11 +165,10 @@ def _prepare_c8_metadata_kernel(
 
 
 def try_prepare_query(spec, inputs, num_reqs, padded_batch):
-    """Write the declared output prefixes, or return False without writes.
+    """Prepare speculator-owned buffers; use Torch for unsupported input layouts.
 
-    Integer values and hidden rows are copied exactly. The caller owns the
-    device-side mapping/rejection bounds; validation reads metadata only.
-    Unsupported dtypes, layouts and capacities use the caller's reference.
+    The speculator allocates output buffers and bounds the request count.
+    Target indices and hidden rows are copied without dtype conversion.
     """
     if not HAS_TRITON or not _supported_device(spec.device):
         return False
@@ -187,98 +185,24 @@ def try_prepare_query(spec, inputs, num_reqs, padded_batch):
             last_sampled=spec.source_rows[:, None],
             last_hidden_states=spec.target_hidden_states,
         )
-    elif inputs is None:
-        return False
-    if buffers.input_ids.device != spec.device:
-        return False
     width = spec.num_query_per_req
-    tokens = padded_batch * width
-    if not (0 <= num_reqs <= padded_batch and padded_batch > 0 and width > 0):
-        return False
-    vectors = (
-        inputs.query_start_loc,
-        inputs.positions,
-        inputs.idx_mapping,
-        inputs.num_sampled,
-        inputs.num_rejected,
-        buffers.input_ids,
-        buffers.positions,
-        buffers.is_padding,
-        buffers.query_start_loc,
-        buffers.seq_lens,
-        spec.active_requests,
-        spec.source_rows,
-        spec.anchors,
-    )
-    if any(t.ndim != 1 or not t.is_contiguous() or t.device != buffers.input_ids.device for t in vectors):
-        return False
-    integer_inputs = (
+    target_vectors = (
         inputs.query_start_loc,
         inputs.positions,
         inputs.idx_mapping,
         inputs.num_sampled,
         inputs.num_rejected,
     )
-    if any(t.dtype not in (torch.int32, torch.int64) for t in integer_inputs):
-        return False
-    if (
-        buffers.input_ids.dtype != torch.int32
-        or buffers.positions.dtype != torch.int64
-        or buffers.query_start_loc.dtype != torch.int32
-        or buffers.seq_lens.dtype != torch.int32
-        or buffers.is_padding.dtype != torch.bool
-        or spec.active_requests.dtype != torch.bool
-        or spec.source_rows.dtype != torch.int64
-        or spec.anchors.dtype != torch.int64
-    ):
-        return False
-    if (
-        inputs.query_start_loc.numel() < num_reqs + 1
-        or any(t.numel() < num_reqs for t in integer_inputs[2:])
-        or any(t.numel() < tokens for t in (buffers.input_ids, buffers.positions, buffers.is_padding))
-        or buffers.query_start_loc.numel() < padded_batch + 1
-        or any(
-            t.numel() < padded_batch for t in (buffers.seq_lens, spec.active_requests, spec.source_rows, spec.anchors)
-        )
-    ):
+    if any(not t.is_contiguous() for t in target_vectors):
         return False
     hidden = inputs.last_hidden_states
     previous = inputs.last_sampled
     output = spec.target_hidden_states
-    if (
-        hidden.ndim != 2
-        or output.ndim != 2
-        or previous.ndim != 2
-        or hidden.shape[1] != output.shape[1]
-        or hidden.stride(1) != 1
-        or output.stride(1) != 1
-        or hidden.dtype != output.dtype
-        or hidden.dtype not in (torch.float16, torch.bfloat16, torch.float32)
-        or hidden.shape[0] < inputs.positions.numel()
-        or output.shape[0] < padded_batch
-        or output.shape[1] == 0
-        or previous.shape[0] < num_reqs
-        or previous.shape[1] == 0
-        or previous.dtype not in (torch.int32, torch.int64)
-        or output.device != buffers.input_ids.device
-        or any(t.device != output.device for t in (hidden, previous))
-    ):
+    if hidden.stride(1) != 1:
         return False
     mrope = spec.mrope_positions
     delta = spec.model_state.rope_state.prefill_delta.gpu if mrope is not None and num_reqs else buffers.positions
-    if mrope is not None and (
-        mrope.ndim != 2
-        or mrope.stride(1) != 1
-        or delta.ndim != 1
-        or not delta.is_contiguous()
-        or delta.device != output.device
-        or mrope.device != output.device
-        or mrope.dtype != torch.int64
-        or delta.dtype not in (torch.int32, torch.int64)
-        or mrope.shape[0] == 0
-        or mrope.shape[1] < tokens
-        or delta.numel() < num_reqs
-    ):
+    if mrope is not None and not delta.is_contiguous():
         return False
     _prepare_query_kernel[(padded_batch,)](
         buffers.input_ids,
@@ -319,49 +243,14 @@ def try_prepare_query(spec, inputs, num_reqs, padded_batch):
 
 
 def try_prepare_c8_metadata(snapshot, current, table, indices, active, sources, anchors, num_reqs, batch, window):
-    """Fill indices/table output prefixes; unsupported metadata leaves them untouched."""
+    """Fill speculator-owned index/table prefixes from the target's C8 metadata."""
     if not HAS_TRITON or not _supported_device(indices.device):
         return False
     if num_reqs == 0:
-        if indices.ndim != 3 or not indices.is_contiguous() or window < 0:
-            return False
         topk = indices.shape[-1] - window - indices.shape[1]
-        if topk <= 0:
-            return False
         # Input reads are masked by num_reqs=0, even with stale activity flags.
         snapshot = indices.view(-1, indices.shape[-1])[:, :topk]
         current = table
-    elif snapshot is None or current is None:
-        return False
-    if (
-        indices.ndim != 3
-        or not 0 <= num_reqs <= batch
-        or batch <= 0
-        or window < 0
-        or not indices.is_contiguous()
-        or snapshot.ndim != 2
-        or current.ndim != 2
-        or table.ndim != 2
-        or not table.is_contiguous()
-        or indices.shape[0] < batch
-        or indices.shape[1] == 0
-        or table.shape[0] < batch
-        or snapshot.shape[1] == 0
-        or indices.dtype != torch.int64
-        or table.dtype != torch.int32
-        or snapshot.dtype not in (torch.int32, torch.int64)
-        or current.dtype not in (torch.int32, torch.int64)
-        or active.dtype != torch.bool
-        or sources.dtype != torch.int64
-        or anchors.dtype != torch.int64
-        or current.shape[0] < num_reqs
-        or current.shape[1] < table.shape[1]
-        or any(t.device != indices.device for t in (snapshot, current, table, active, sources, anchors))
-        or any(t.ndim != 1 or not t.is_contiguous() for t in (active, sources, anchors))
-        or any(t.numel() < batch for t in (active, sources, anchors))
-        or indices.shape[-1] != snapshot.shape[1] + window + indices.shape[1]
-    ):
-        return False
     _prepare_c8_metadata_kernel[(batch, indices.shape[1])](
         indices,
         table,

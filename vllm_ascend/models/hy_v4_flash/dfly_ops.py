@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""HY4 Flash draft model operators."""
+"""HY4 Flash draft operators for model-owned tensors on a shared device."""
 
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
@@ -9,37 +9,10 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 # spans three tiles, while request-count changes affect only the launch grid.
 RESIDUAL_BLOCK = 1024
 
-_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-_INDEX_DTYPES = (torch.int32, torch.int64)
 
-
-def _use_triton(*tensors):
-    """Select the portable NPU kernels; CPU/unsupported layouts use Torch."""
-    return HAS_TRITON and tensors[0].device.type == "npu"
-
-
-def _check_float_pair(left, right):
-    if left.ndim != 2 or left.shape != right.shape or left.shape[1] == 0:
-        raise ValueError("DFly inputs must be two matrices with the same positive hidden width")
-    if left.dtype not in _FLOAT_DTYPES or right.dtype != left.dtype or right.device != left.device:
-        raise ValueError("DFly matrices must share an FP16/BF16/FP32 dtype and device")
-
-
-def _check_norm(norm, tensor):
-    weight = norm.weight
-    if weight.ndim != 1 or weight.numel() != tensor.shape[1] or weight.device != tensor.device:
-        raise ValueError("RMSNorm weight must match the hidden width and device")
-    if weight.dtype not in _FLOAT_DTYPES or not 0 < norm.variance_epsilon < float("inf"):
-        raise ValueError("RMSNorm requires floating weights and finite positive epsilon")
-
-
-def _check_history(selected, anchors):
-    if selected.ndim != 3 or min(selected.shape[1:]) <= 0 or selected.dtype not in _INDEX_DTYPES:
-        raise ValueError("selected must be INT32/INT64 [batch, queries, candidates] with positive trailing dimensions")
-    if anchors.ndim != 1 or anchors.numel() != selected.shape[0] or anchors.dtype not in _INDEX_DTYPES:
-        raise ValueError("anchors must be an INT32/INT64 vector with one entry per request")
-    if anchors.device != selected.device:
-        raise ValueError("selected and anchors must share a device")
+def _use_triton(tensor):
+    """Use Triton on NPU and Torch on CPU."""
+    return HAS_TRITON and tensor.device.type == "npu"
 
 
 @triton.jit(do_not_specialize=["num_candidates"])
@@ -70,16 +43,8 @@ def compact_draft_c8_rows(rows, selected):
     query axis. Negative indices are padding. Empty queries get a zero
     placeholder row, length one, and active=False for the native API.
     """
-    if rows.ndim != 3 or rows.dtype != torch.uint8 or min(rows.shape[1:]) <= 0:
-        raise ValueError("rows must be UINT8 [batch, candidates, row_bytes]")
-    if selected.ndim not in (2, 3) or selected.dtype not in _INDEX_DTYPES:
-        raise ValueError("selected must be an INT32/INT64 matrix or three-dimensional tensor")
     batch, candidates, row_bytes = rows.shape
-    if selected.shape[0] != batch or selected.shape[-1] != candidates or selected.device != rows.device:
-        raise ValueError("selected must match the C8 row batch, candidate count, and device")
     queries = selected.shape[1] if selected.ndim == 3 else 1
-    if queries == 0:
-        raise ValueError("selected must contain at least one query per request")
     count = batch * queries
     order = torch.empty((count, candidates), device=rows.device, dtype=torch.int64)
     indices = torch.empty((count, candidates), device=rows.device, dtype=torch.int32)
@@ -254,24 +219,9 @@ def merge_c8_partitions(history, local, history_stats, local_stats, counts, acti
     Empty history and inactive requests are masked before arithmetic,
     including NaN/Inf payloads in those unused partitions. Inputs are read-only.
     """
-    if history.ndim != 3 or history.shape != local.shape or history.dtype not in _FLOAT_DTYPES:
-        raise ValueError("attention outputs must have the same floating [tokens, heads, value_dim] shape")
     tokens, heads, value_dim = history.shape
-    if width <= 0 or tokens % width or heads <= 0 or value_dim <= 0 or local.dtype != history.dtype:
-        raise ValueError("invalid attention geometry or mismatched output dtype")
     stats = (*history_stats, *local_stats)
-    if len(stats) != 4 or any(t.numel() != tokens * heads or t.dtype != torch.float32 for t in stats):
-        raise ValueError("softmax maxima and sums must be FP32 with one element per token/head")
-    if (
-        counts.shape != (tokens // width,)
-        or counts.dtype != torch.int32
-        or active.shape != counts.shape
-        or active.dtype != torch.bool
-    ):
-        raise ValueError("counts/active must be INT32/BOOL vectors with one entry per request")
     tensors = (local, *stats, counts, active)
-    if any(t.device != history.device for t in tensors):
-        raise ValueError("attention partitions and metadata must share a device")
     output = torch.empty_like(history, memory_format=torch.contiguous_format)
     if tokens and _use_triton(history) and all(t.is_contiguous() for t in (history, *tensors)):
         _merge_partitions_kernel[(tokens, heads)](
@@ -312,7 +262,6 @@ def count_history_candidates(selected, anchors):
     queries. A history slot is in [0, anchor); all invalid ranks are -1.
     Activity also includes local candidates at/after the anchor.
     """
-    _check_history(selected, anchors)
     batch, _, candidates = selected.shape
     ranks = torch.empty((batch, candidates), device=selected.device, dtype=torch.int32)
     counts = torch.empty(batch, device=selected.device, dtype=torch.int32)
@@ -349,28 +298,7 @@ def pack_c8_history_pool(
     when counts=0; the native lengths exclude all other scratch rows.
     Source slot/page values must address the supplied cache and table.
     """
-    _check_history(selected, anchors)
     batch, _, candidates = selected.shape
-    if (
-        cache.ndim != 2
-        or cache.dtype != torch.uint8
-        or block_size <= 0
-        or not 0 < row_bytes <= cache.shape[1]
-        or rows_per_request < candidates
-    ):
-        raise ValueError("invalid byte-cache geometry or insufficient pool capacity")
-    if (
-        block_table.ndim != 2
-        or block_table.shape[0] != batch
-        or block_table.dtype not in _INDEX_DTYPES
-        or ranks.shape != (batch, candidates)
-        or ranks.dtype != torch.int32
-        or counts.shape != (batch,)
-        or counts.dtype != torch.int32
-    ):
-        raise ValueError("table, ranks, and counts must match the request/candidate dimensions")
-    if any(t.device != selected.device for t in (cache, block_table, ranks, counts)):
-        raise ValueError("C8 pool inputs must share a device")
     pool = torch.empty((batch * rows_per_request, row_bytes), device=selected.device, dtype=torch.uint8)
     layout_ok = (
         cache.is_contiguous()
@@ -470,9 +398,6 @@ def _gated_residual_kernel(
 
 def dual_rms_concat(a, b, norm_a, norm_b):
     """Return concatenated weighted RMS norms in the inputs' dtype."""
-    _check_float_pair(a, b)
-    _check_norm(norm_a, a)
-    _check_norm(norm_b, b)
     rows, width = a.shape
     if not _use_triton(a) or not norm_a.weight.is_contiguous() or not norm_b.weight.is_contiguous():
         return torch.cat((norm_a(a), norm_b(b)), dim=-1)
@@ -499,14 +424,6 @@ def dual_rms_concat(a, b, norm_a, norm_b):
 
 def gated_residual(anchor, branch, gate):
     """Return anchor + cast(gate * branch), preserving branch rounding."""
-    _check_float_pair(anchor, branch)
-    if (
-        gate.ndim != 1
-        or gate.numel() != anchor.shape[1]
-        or gate.device != anchor.device
-        or gate.dtype not in _FLOAT_DTYPES
-    ):
-        raise ValueError("gate must be a floating vector on the input device with one entry per hidden column")
     if not _use_triton(anchor):
         update = (branch.float() * gate.float()).to(branch.dtype)
         return (anchor.float() + update.float()).to(anchor.dtype)
@@ -563,8 +480,6 @@ def rounded_add_rms_norm(hidden, residual, norm):
 
     Addition is rounded to the input dtype before the FP32 reduction.
     """
-    _check_float_pair(hidden, residual)
-    _check_norm(norm, hidden)
     rows, width = hidden.shape
     if not _use_triton(hidden) or not norm.weight.is_contiguous():
         updated = hidden + residual
