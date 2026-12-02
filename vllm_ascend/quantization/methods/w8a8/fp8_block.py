@@ -335,6 +335,7 @@ class AscendFp8BlockFusedMoEMethod(AscendMoEScheme):
     to a single expert rather than to the whole expert stack.
     """
 
+    supports_eplb = True
     quant_type: QuantType = QuantType.NONE
 
     def __init__(self, weight_block_size: tuple[int, int], moe_config):

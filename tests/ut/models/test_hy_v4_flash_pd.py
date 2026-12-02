@@ -130,3 +130,38 @@ def test_nonfirst_stage_uses_global_engram_index_and_its_own_layers(monkeypatch)
     torch.testing.assert_close(result, (received + 3) * 2 - 1)
     assert len(captured) == 1 and captured[0][1] == "stage rows"
     torch.testing.assert_close(captured[0][0], hashes[1])
+
+
+@pytest.mark.parametrize("packed", [True, False])
+def test_flash_loads_and_audits_every_local_expert_replica(packed):
+    backbone = model.HYV4FlashModel.__new__(model.HYV4FlashModel)
+    torch.nn.Module.__init__(backbone)
+    backbone.config = SimpleNamespace(num_experts=2, engram_layer_ids=[])
+    backbone.num_redundant_experts = 2
+    backbone.loaded_parts = {}
+    backbone.get_expert_mapping = lambda: [
+        ("experts.routed_experts.w2_", f"experts.{logical}.down_proj.", slot, "w2")
+        for slot, logical in enumerate([0, 1, 1, 0])
+    ]
+    backbone.mlp = torch.nn.Module()
+    backbone.mlp.experts = torch.nn.Module()
+    routed = torch.nn.Module()
+    backbone.mlp.experts.routed_experts = routed
+    routed.w2_weight = torch.nn.Parameter(torch.zeros(2, 1, 1))
+    routed.expert_map_manager = SimpleNamespace(expert_map=torch.tensor([-1, -1, 0, 1]))
+
+    def load(parameter, piece, name, *, shard_id, expert_id, return_success):
+        local = routed.expert_map_manager.expert_map[expert_id].item()
+        if local < 0:
+            return False
+        parameter.data[local].copy_(piece)
+        return True
+
+    routed.w2_weight.weight_loader = load
+    values = torch.tensor([[[10.0]], [[20.0]]])
+    weights = [("mlp.experts.down_proj.weight", values)] if packed else [
+        (f"mlp.experts.{index}.down_proj.weight", value) for index, value in enumerate(values)
+    ]
+    assert backbone.load_weights(weights) == {"mlp.experts.routed_experts.w2_weight"}
+    backbone.verify_loaded_parts()
+    assert routed.w2_weight.flatten().tolist() == [20.0, 10.0]

@@ -8,6 +8,7 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_ep_group, get_pp_group, get_tp_group
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.model_executor.models.utils import copy_pp_buffers, is_pp_missing_parameter
 from vllm.models.hy_v4.nvidia.model import HYV4Model
 from vllm.models.hy_v4_flash.model import HYV4FlashDecoderLayer, HYV4FlashForCausalLM, HYV4FlashModel
@@ -49,8 +50,8 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     ):
         if getattr(parallel, field) != 1:
             raise ValueError(f"HYV4 Flash Ascend requires {field}=1")
-    if parallel.enable_eplb or parallel.enable_dbo:
-        raise ValueError("HYV4 Flash Ascend does not support EPLB or dual batch overlap")
+    if parallel.enable_dbo:
+        raise ValueError("HYV4 Flash Ascend does not support dual batch overlap")
     if not vllm_config.use_v2_model_runner:
         raise ValueError("HYV4 Flash Ascend requires MRV2")
     if vllm_config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
@@ -435,13 +436,23 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         return super().embed_input_ids(input_ids.clamp_min(0) if self.uses_dfly else input_ids)
 
 
-class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
+class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM, MixtureOfExperts):
     supports_pp = True
     model_cls = AscendHYV4FlashModel
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         validate_runtime(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        # The backbone counts only MoE layers owned by this pipeline stage.
+        self.moe_layers = self.model.moe_layers
+        self.expert_weights = []
+        self.num_moe_layers = self.model.num_moe_layers
+        self.num_expert_groups = self.model.num_expert_groups
+        self.num_logical_experts = self.model.num_logical_experts
+        self.num_physical_experts = self.model.num_physical_experts
+        self.num_local_physical_experts = self.model.num_local_physical_experts
+        self.num_routed_experts = self.model.num_routed_experts
+        self.num_shared_experts = self.config.num_shared_experts
         self._pack_prefill_engram_weights = uses_prefill_ops(vllm_config)
         transfer = vllm_config.kv_transfer_config
         self.logits_processor.use_npu_fp32_head = (
@@ -479,6 +490,12 @@ class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
                     module.pack_prefill_weights()
                 module.pack_decode_weights()
         return loaded
+
+    def update_physical_experts_metadata(self, num_physical_experts, num_local_physical_experts):
+        self.model.update_physical_experts_metadata(num_physical_experts, num_local_physical_experts)
+        self.num_physical_experts = self.model.num_physical_experts
+        self.num_local_physical_experts = self.model.num_local_physical_experts
+        self.num_redundant_experts = self.model.num_redundant_experts
 
     @staticmethod
     def get_model_state_cls():

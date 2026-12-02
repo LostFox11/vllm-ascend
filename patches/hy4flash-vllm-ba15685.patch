@@ -1648,16 +1648,17 @@ index 0000000000000000000000000000000000000000..45963cea38ce4f2d6e135307cfa52c9f
 +        text_kwargs["rope_parameters"] = rope
 diff --git a/vllm/models/hy_v4_flash/model.py b/vllm/models/hy_v4_flash/model.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..022aac8e52d180850c67156042cb66c319025847
+index 0000000000000000000000000000000000000000..55f3cb0fbf4253aaee0e2add86f6fad625e0dbae
 --- /dev/null
 +++ b/vllm/models/hy_v4_flash/model.py
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,462 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""HYV4 Flash backbone using the public HYV4 checkpoint contract."""
 +
 +from collections.abc import Iterable
 +from contextlib import contextmanager
++from functools import cached_property
 +from typing import Any
 +
 +import regex as re
@@ -1819,6 +1820,18 @@ index 0000000000000000000000000000000000000000..022aac8e52d180850c67156042cb66c3
 +            hidden, _ = layer(positions, hidden, None)
 +        return self.norm(self.hc_head(hidden))
 +
++    @cached_property
++    def _expert_slots(self) -> dict[int, list[int]]:
++        slots: dict[int, list[int]] = {}
++        if self.num_redundant_experts:
++            # The shared FusedMoE mapping includes every physical replica and
++            # the platform's initial placement. One down shard identifies a slot.
++            for _, weight_name, slot, shard in self.get_expert_mapping():
++                if shard == "w2":
++                    logical = int(weight_name.split("experts.", 1)[1].split(".", 1)[0])
++                    slots.setdefault(logical, []).append(slot)
++        return slots
++
 +    def _record_part(self, name: str, part: Any) -> None:
 +        parts = self.loaded_parts.setdefault(name, set())
 +        if part in parts or (None in parts) or (part is None and parts):
@@ -1879,18 +1892,19 @@ index 0000000000000000000000000000000000000000..022aac8e52d180850c67156042cb66c3
 +                        raise ValueError(f"Expert index out of range: {name}")
 +                    tensor = value[index] if expert_id is None else value
 +                    pieces = tensor.chunk(len(shards), dim=-2)
-+                    for shard, piece in zip(shards, pieces):
-+                        success = parameter.weight_loader(
-+                            parameter,
-+                            piece,
-+                            target,
-+                            shard_id=shard,
-+                            expert_id=index,
-+                            return_success=True,
-+                        )
-+                        if success:
-+                            self._record_part(target, (index, shard))
-+                            loaded.add(target)
++                    for slot in self._expert_slots.get(index, (index,)):
++                        for shard, piece in zip(shards, pieces):
++                            success = parameter.weight_loader(
++                                parameter,
++                                piece,
++                                target,
++                                shard_id=shard,
++                                expert_id=slot,
++                                return_success=True,
++                            )
++                            if success:
++                                self._record_part(target, (slot, shard))
++                                loaded.add(target)
 +                continue
 +            if name.endswith((".hc_fn", ".hc_head_fn")):
 +                name += ".weight"
@@ -2102,10 +2116,10 @@ index 0000000000000000000000000000000000000000..022aac8e52d180850c67156042cb66c3
 +            return loaded
 diff --git a/vllm/models/hy_v4_flash/moe.py b/vllm/models/hy_v4_flash/moe.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..eccbe8d9e54258fc7c842771fe33df56c6c6516d
+index 0000000000000000000000000000000000000000..286e6fb9daa6aa39517895821a5d1bf0236ec267
 --- /dev/null
 +++ b/vllm/models/hy_v4_flash/moe.py
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,92 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Flash latent experts with HYV4's routing, shared experts and weight format."""
@@ -2153,6 +2167,7 @@ index 0000000000000000000000000000000000000000..eccbe8d9e54258fc7c842771fe33df56
 +        prefix: str,
 +        *,
 +        is_sequence_parallel: bool = False,
++        enable_eplb: bool = False,
 +    ) -> None:
 +        latent = config.routed_expert_hidden_size
 +        down: nn.Module | None = None
@@ -2180,6 +2195,7 @@ index 0000000000000000000000000000000000000000..eccbe8d9e54258fc7c842771fe33df56
 +            routed_input_transform=down,
 +            routed_output_transform=up,
 +            is_sequence_parallel=is_sequence_parallel,
++            enable_eplb=enable_eplb,
 +        )
 +        self.routed_expert_down_proj = down
 +        self.routed_expert_up_proj = up
