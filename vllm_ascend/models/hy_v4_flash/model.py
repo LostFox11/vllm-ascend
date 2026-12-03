@@ -17,9 +17,10 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm_ascend.worker.v2.spec_decode.dfly.config import METHOD
 
 from .attention import AscendHYV4FlashAttention, FlashAttentionBackend
-from .config import METHOD, uses_prefill_ops
+from .config import uses_prefill_ops
 from .engram import FlashEngram, FlashNgramHashState
 from .engram_ops import PrefetchedEngramRows
 from .ihc import FlashHCHeadLayer, FlashHCLayer
@@ -40,8 +41,7 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         and vllm_config.speculative_config is None
     ):
         raise ValueError(
-            "HYV4 Flash Ascend pipeline parallelism requires eager iHC prefill "
-            "with speculative decoding disabled"
+            "HYV4 Flash Ascend pipeline parallelism requires eager iHC prefill with speculative decoding disabled"
         )
     for field in (
         "prefill_context_parallel_size",
@@ -200,7 +200,8 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                 # The dedicated TP2 x PP2 prefill path uses native two-rank
                 # collectives. Keep the payload cap on larger or unqualified groups.
                 group.device_communicator.max_sequence_collective_peer_bytes = (
-                    None if native_tp2 and group.world_size == 2 and uses_prefill_ops(vllm_config)
+                    None
+                    if native_tp2 and group.world_size == 2 and uses_prefill_ops(vllm_config)
                     else FLASHCOMM_950_PEER_BYTES
                 )
         pipeline_parallel = vllm_config.parallel_config.pipeline_parallel_size > 1
