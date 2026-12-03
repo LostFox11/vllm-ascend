@@ -238,6 +238,22 @@ def _record(state, gather):
     )
 
 
+@pytest.mark.parametrize("skip", [True, False])
+def test_unpadded_hy4_observes_sampling_window(monkeypatch, skip):
+    state = _mask_layer_state()
+    state.should_record_tensor.fill_(not skip)
+    context = _forward_context()
+    context.attn_metadata = {"layer": SimpleNamespace(eplb_valid_rows=2, eplb_skip_load=skip)}
+    monkeypatch.setattr(state_module, "get_forward_context", lambda: context)
+    record = MagicMock(wraps=record_expert_tokens)
+    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", record)
+    gather = MagicMock()
+    _record(state, gather)
+    gather.assert_not_called()
+    assert record.call_count == int(not skip)
+    assert state.expert_load_view.item() == (0 if skip else 2)
+
+
 def test_source_mask_is_gathered_once_for_all_layers_of_a_model(monkeypatch):
     """Every MoE layer of a model derives the same mask, so one gather is enough.
 
@@ -344,6 +360,7 @@ def test_eplb_recording_preserves_order_and_source_eligibility(
         num_local_experts=1,
         dp_group=SimpleNamespace(all_gather=lambda rows, dim: torch.cat([rows, torch.zeros_like(rows)])),
     )
+    monkeypatch.setattr("vllm_ascend.ops.fused_moe.prepare_finalize.get_dynamic_mx_quant_scale_alg", lambda: 0)
     prepare = PrepareAndFinalizeWithAllGather(config)
     gather_mask = prepare.all_gather_eplb_mask
 
@@ -386,6 +403,7 @@ def test_eplb_recording_preserves_order_and_source_eligibility(
     )
     layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
     layer.router = SimpleNamespace(eplb_state=state)
+    layer._can_pack_dp_topk = False
     layer._use_v2_model_runner = True
     layer.enable_npugraph_ex_static_kernel = False
     layer.moe_config = config

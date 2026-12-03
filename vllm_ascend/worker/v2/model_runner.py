@@ -1210,6 +1210,9 @@ class NPUModelRunner(GPUModelRunner):
         # Pass the current batch's request state through the existing model-state
         # hook; no companion vLLM change or previous-batch state is required.
         input_batch.hy4_engram_req_states = self.req_states
+        if hy4_inputs is not None and self.eplb.state is not None:
+            # prepare_forward uses this same schedule before executing the batch.
+            input_batch.eplb_skip_load = not self.eplb.is_load_sampling_step()
         input_batch.hy4_prefill = hy4_inputs
         return input_batch
 

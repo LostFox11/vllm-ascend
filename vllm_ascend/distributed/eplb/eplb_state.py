@@ -45,6 +45,27 @@ EXPERT_MAPPING_EP_SIZE: ContextVar[int] = ContextVar("vllm_ascend_expert_mapping
 # mask per micro-batch. Read directly rather than through _EXTRA_CTX: the
 # proxy cannot create the list atomically, which DBO needs.
 _ALLGATHER_SOURCE_MASK_SLOTS = "eplb_allgather_source_mask_slots"
+_DECODE_LOAD_RECORDS = ContextVar("hy4_decode_load_records", default=None)
+
+
+def _flush_decode_load(records):
+    if records:
+        from vllm_ascend.ops.triton.eplb import record_decode_layers
+
+        record_decode_layers(records)
+        records.clear()
+
+
+@contextmanager
+def batch_decode_load():
+    """Hold MC2 output tensors until their load updates are captured together."""
+    records = []
+    token = _DECODE_LOAD_RECORDS.set(records)
+    try:
+        yield
+        _flush_decode_load(records)
+    finally:
+        _DECODE_LOAD_RECORDS.reset(token)
 
 
 @contextmanager
@@ -127,6 +148,19 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
         """Record MRV2 load, constructing and gathering source eligibility when needed."""
         local_load = None
         if all_gather_mask is not None:
+            context = get_forward_context()
+            metadata = getattr(context, "attn_metadata", None)
+            batch = next(iter(metadata.values()), None) if isinstance(metadata, dict) else None
+            if topk_ids.shape[0] > 0 and getattr(batch, "eplb_valid_rows", 0) == topk_ids.shape[0]:
+                if getattr(batch, "eplb_skip_load", False):
+                    return
+                # Every routed row is real. The dispatcher has already counted
+                # the local physical experts, including repeated top-k choices.
+                if "_eplb_unpadded_record_set" not in context.additional_kwargs:
+                    self.allgather_record_tensor.copy_(self.should_record_tensor)
+                    context.additional_kwargs["_eplb_unpadded_record_set"] = True
+                all_gather_mask = None
+        if all_gather_mask is not None:
             assert self.num_unpadded_tokens_tensors is not None and self.should_record_tensor is not None
             num_unpadded_tokens = self.num_unpadded_tokens_tensors[dbo_current_ubatch_id()]
             # Every MoE layer of this model derives the same mask from the same
@@ -182,6 +216,24 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
                 "MoE expert count does not match local EPLB experts: "
                 f"{expert_tokens.numel()} != {self.local_expert_count}"
             )
+        records = _DECODE_LOAD_RECORDS.get()
+        if (
+            records is not None
+            and all_gather_mask is None
+            and expert_tokens.numel() == 128
+            and expert_tokens.ndim == 1
+            and expert_tokens.is_contiguous()
+            and expert_load_view.is_contiguous()
+            and group_list_type in (0, 1)
+        ):
+            if records and (
+                record_enabled is not records[0][2] or (group_list_type, self.local_expert_start) != records[0][3:]
+            ):
+                _flush_decode_load(records)
+            records.append((expert_tokens, expert_load_view, record_enabled, group_list_type, self.local_expert_start))
+            if len(records) == 8:
+                _flush_decode_load(records)
+            return
         torch.ops.vllm.ascend_eplb_record_expert_tokens(
             expert_tokens,
             expert_load_view,

@@ -31,7 +31,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
-from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, EplbExpertTensorList  # noqa: F401
 from vllm_ascend.quantization.nz import mxfp8_nz
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import (
@@ -378,6 +378,18 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         model_config = getattr(vllm_config, "model_config", None)
         text_config = getattr(model_config, "hf_text_config", None)
         self.fused_clamped_silu = getattr(text_config, "model_type", None) == "hy_v4_flash"
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        self.batched_eplb = (
+            self.fused_clamped_silu
+            and vllm_config.use_v2_model_runner
+            and vllm_config.parallel_config.enable_eplb
+            and transfer is not None
+            and transfer.kv_role == "kv_producer"
+            and hasattr(torch_npu._C, "_construct_storage_from_data_pointer")
+            and not use_cann_megamoe(vllm_config)
+        )
+        if self.batched_eplb:
+            self.use_expert_weight_list = False
 
     def supports_fused_activation(self, activation: MoEActivation) -> bool:
         # Only MiniMax's A5 CEIL-scale MXFP8 path has been validated with the
@@ -487,6 +499,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
                 layer.cann_mega_moe_w13_weight_scale_list,
                 layer.cann_mega_moe_w2_weight_scale_list,
             ]
+        if hasattr(layer, "_mxfp8_eplb_slots"):
+            return layer._mxfp8_eplb_slots
         if not hasattr(layer, "w13_weight_list"):
             return [
                 layer.w13_weight.transpose(1, 2),
@@ -495,8 +509,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
                 layer.w2_weight_scale.transpose(1, 2),
             ]
         return [
-            layer.w13_weight_list,
-            layer.w2_weight_list,
+            EplbExpertTensorList(layer.w13_weight_list, mxfp8_nz()),
+            EplbExpertTensorList(layer.w2_weight_list, mxfp8_nz()),
             layer.w13_weight_scale_list,
             layer.w2_weight_scale_list,
         ]
@@ -533,6 +547,28 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         use_mega_moe = use_cann_megamoe(get_current_vllm_config())
         if not use_mega_moe and not self.use_expert_weight_list:
             self._process_batched_weights(layer)
+            if self.batched_eplb:
+                slots = []
+                for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+                    tensor = getattr(layer, name)
+                    groups = tensor.shape[0]
+                    storage = tensor.untyped_storage()
+                    if (
+                        tensor.storage_offset()
+                        or storage.nbytes() != tensor.nbytes
+                        or tensor.stride(0) != tensor.numel() // groups
+                    ):
+                        raise ValueError(f"HY4 EPLB requires complete contiguous expert slots for {name}")
+                    # Expert is the outer dimension in ND and batched FRACTAL_NZ.
+                    # Migrate the exact packed bytes consumed by GMM, including scales.
+                    # Sharing NPUStorageImpl would retain its NZ descriptor and reject row copies.
+                    # The layer owns the backing allocation in _mxfp8_moe_buffers across reloads.
+                    byte_storage = torch_npu._C._construct_storage_from_data_pointer(
+                        tensor.data_ptr(), tensor.device, storage.nbytes()
+                    )
+                    raw = torch.empty(0, device=tensor.device, dtype=torch.uint8).set_(byte_storage)
+                    slots.append(raw.view(groups, -1))
+                layer._mxfp8_eplb_slots = slots
             layer._mxfp8_transformed = True
             return
 

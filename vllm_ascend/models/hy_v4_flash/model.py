@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import nullcontext
 from copy import copy
 
 import torch
@@ -8,6 +9,8 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_ep_group, get_pp_group, get_tp_group
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
+from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.model_executor.models.utils import copy_pp_buffers, is_pp_missing_parameter
 from vllm.models.hy_v4.nvidia.model import HYV4Model
 from vllm.models.hy_v4_flash.model import HYV4FlashDecoderLayer, HYV4FlashForCausalLM, HYV4FlashModel
@@ -24,8 +27,10 @@ from .engram import FlashEngram, FlashNgramHashState
 from .engram_ops import PrefetchedEngramRows
 from .ihc import FlashHCHeadLayer, FlashHCLayer
 from .moe import AscendFlashMoE
+from .static_eplb import read_static_maps, remap_checkpoint_experts
 
 FLASHCOMM_950_PEER_BYTES = 768 * 1024
+logger = init_logger(__name__)
 
 
 def validate_runtime(vllm_config: VllmConfig) -> None:
@@ -40,8 +45,7 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         and vllm_config.speculative_config is None
     ):
         raise ValueError(
-            "HYV4 Flash Ascend pipeline parallelism requires eager iHC prefill "
-            "with speculative decoding disabled"
+            "HYV4 Flash Ascend pipeline parallelism requires eager iHC prefill with speculative decoding disabled"
         )
     for field in (
         "prefill_context_parallel_size",
@@ -49,8 +53,8 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     ):
         if getattr(parallel, field) != 1:
             raise ValueError(f"HYV4 Flash Ascend requires {field}=1")
-    if parallel.enable_eplb or parallel.enable_dbo:
-        raise ValueError("HYV4 Flash Ascend does not support EPLB or dual batch overlap")
+    if parallel.enable_dbo:
+        raise ValueError("HYV4 Flash Ascend does not support dual batch overlap")
     if not vllm_config.use_v2_model_runner:
         raise ValueError("HYV4 Flash Ascend requires MRV2")
     if vllm_config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
@@ -200,7 +204,8 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                 # The dedicated TP2 x PP2 prefill path uses native two-rank
                 # collectives. Keep the payload cap on larger or unqualified groups.
                 group.device_communicator.max_sequence_collective_peer_bytes = (
-                    None if native_tp2 and group.world_size == 2 and uses_prefill_ops(vllm_config)
+                    None
+                    if native_tp2 and group.world_size == 2 and uses_prefill_ops(vllm_config)
                     else FLASHCOMM_950_PEER_BYTES
                 )
         pipeline_parallel = vllm_config.parallel_config.pipeline_parallel_size > 1
@@ -211,6 +216,38 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         else:
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.pipeline_parallel = pipeline_parallel
+        self.static_expert_maps = None
+        eplb = get_ascend_config().eplb_config
+        if eplb.expert_map_path:
+            parallel = vllm_config.parallel_config
+            if (
+                not parallel.enable_expert_parallel
+                or parallel.enable_elastic_ep
+                or parallel.expert_placement_strategy != "linear"
+                or parallel.eplb_config.num_redundant_experts
+            ):
+                raise ValueError(
+                    "HY4 fixed placement requires linear, non-elastic expert parallelism and zero redundancy"
+                )
+            self.static_expert_maps = read_static_maps(
+                eplb.expert_map_path, self.config.mlp_layer_types, self.config.num_experts, get_ep_group().world_size
+            )
+            for index in range(self.start_layer, self.end_layer):
+                if index in self.static_expert_maps:
+                    routed = self.layers[index].mlp.experts.routed_experts
+                    routed.log2phy = torch.tensor(
+                        self.static_expert_maps[index],
+                        dtype=torch.int32,
+                        device=self.layers[index].mlp.gate.weight.device,
+                    )
+                    routed._promote_attr_to_buffer("log2phy")
+            logger.info(
+                "HY4 static expert placement: EP rank %d, decoder layers [%d, %d), source %s",
+                get_ep_group().rank_in_group,
+                self.start_layer,
+                self.end_layer,
+                eplb.expert_map_path,
+            )
         self.engram_hash_indices = {
             layer_id - 1: index
             for index, layer_id in enumerate(self.config.engram_layer_ids or ())
@@ -267,6 +304,8 @@ class AscendHYV4FlashModel(HYV4FlashModel):
     def load_weights(self, weights):
         if self.pipeline_parallel:
             weights = ((name, value) for name, value in weights if not is_pp_missing_parameter(name, self))
+        if self.static_expert_maps is not None:
+            weights = remap_checkpoint_experts(weights, self.static_expert_maps)
         return super().load_weights(weights)
 
     def forward(
@@ -435,15 +474,31 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         return super().embed_input_ids(input_ids.clamp_min(0) if self.uses_dfly else input_ids)
 
 
-class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
+class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM, MixtureOfExperts):
     supports_pp = True
     model_cls = AscendHYV4FlashModel
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         validate_runtime(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        # The backbone counts only MoE layers owned by this pipeline stage.
+        self.moe_layers = self.model.moe_layers
+        self.expert_weights = []
+        self.num_moe_layers = self.model.num_moe_layers
+        self.num_expert_groups = self.model.num_expert_groups
+        self.num_logical_experts = self.model.num_logical_experts
+        self.num_physical_experts = self.model.num_physical_experts
+        self.num_local_physical_experts = self.model.num_local_physical_experts
+        self.num_routed_experts = self.model.num_routed_experts
+        self.num_shared_experts = self.config.num_shared_experts
         self._pack_prefill_engram_weights = uses_prefill_ops(vllm_config)
         transfer = vllm_config.kv_transfer_config
+        self._batch_decode_load = (
+            is_950()
+            and transfer is not None
+            and transfer.kv_role == "kv_consumer"
+            and vllm_config.parallel_config.enable_eplb
+        )
         self.logits_processor.use_npu_fp32_head = (
             is_950() and transfer is not None and transfer.kv_role == "kv_consumer"
         )
@@ -460,16 +515,22 @@ class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
         defer_hc_head=False,
         first_ihc_vocab=False,
     ):
-        return self.model(
-            input_ids,
-            positions,
-            intermediate_tensors,
-            inputs_embeds,
-            lookback_token_ids,
-            prepared_engram,
-            defer_hc_head=defer_hc_head,
-            first_ihc_vocab=first_ihc_vocab,
-        )
+        load_context = nullcontext()
+        if self._batch_decode_load:
+            from vllm_ascend.distributed.eplb.eplb_state import batch_decode_load
+
+            load_context = batch_decode_load()
+        with load_context:
+            return self.model(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                lookback_token_ids,
+                prepared_engram,
+                defer_hc_head=defer_hc_head,
+                first_ihc_vocab=first_ihc_vocab,
+            )
 
     def load_weights(self, weights):
         loaded = super().load_weights(weights)
@@ -479,6 +540,12 @@ class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
                     module.pack_prefill_weights()
                 module.pack_decode_weights()
         return loaded
+
+    def update_physical_experts_metadata(self, num_physical_experts, num_local_physical_experts):
+        self.model.update_physical_experts_metadata(num_physical_experts, num_local_physical_experts)
+        self.num_physical_experts = self.model.num_physical_experts
+        self.num_local_physical_experts = self.model.num_local_physical_experts
+        self.num_redundant_experts = self.model.num_redundant_experts
 
     @staticmethod
     def get_model_state_cls():

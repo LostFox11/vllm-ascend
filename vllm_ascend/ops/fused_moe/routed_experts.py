@@ -54,7 +54,6 @@ from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz
 
-
 _MIN_GENERIC_DP_LOCAL_TOPK_TOKENS = 8192
 _MIN_GENERIC_DP_LOCAL_TOPK_EXPERTS_PER_RESULT = 16
 
@@ -671,7 +670,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             input_ids=input_ids,
         )
         if self.log2phy is not None:
-            topk_ids = self.log2phy[topk_ids]
+            if self._use_v2_model_runner:
+                topk_ids = torch.ops.vllm.ascend_eplb_map_to_physical(topk_ids, self.log2phy.view(1, -1))
+            else:
+                topk_ids = self.log2phy[topk_ids]
 
         num_shared_experts = self.n_shared_experts
         if num_shared_experts is None:
@@ -766,11 +768,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and self.moe_config.pcp_size == 1
             and not self.moe_config.is_sequence_parallel
             and not prepare._use_ep_sequence_parallel()
-            and (
-                self._use_hy4_dp_local_topk
-                or self._supports_generic_dp_local_topk(hidden_states, router_logits)
-            )
+            and (self._use_hy4_dp_local_topk or self._supports_generic_dp_local_topk(hidden_states, router_logits))
         ):
+
             def select_local(input_: torch.Tensor, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
                 return self._select_experts(input_, logits, enable_force_load_balance=False, input_ids=input_ids)
 

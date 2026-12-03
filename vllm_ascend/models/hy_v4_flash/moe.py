@@ -102,6 +102,7 @@ class AscendFlashMoE(HYV4FlashMoE):
             quant_config,
             prefix,
             is_sequence_parallel=parallel_config.use_sequence_parallel_moe,
+            **({"enable_eplb": True} if parallel_config.enable_eplb else {}),
         )
         if self.combine_output_norm is not None and is_950():
             self.experts.hy4_decode_return_pair = self.combine_output_norm.weight.numel()

@@ -219,6 +219,13 @@ class FlashModelState(AscendModelState):
         self._decode_optimizations = uses_decode_fusions(vllm_config) and device.type == "npu"
         self._graph_decode = False
         self._skip_decode_cpu_length_wait = False
+        self._eplb_local_prefill = (
+            uses_prefill_ops(vllm_config)
+            and vllm_config.parallel_config.enable_eplb
+            and vllm_config.model_config.enforce_eager
+            and vllm_config.parallel_config.data_parallel_size == 1
+            and vllm_config.speculative_config is None
+        )
         self._reuse_eager_embeddings = (
             uses_prefill_ops(vllm_config)
             and vllm_config.model_config.enforce_eager
@@ -368,7 +375,20 @@ class FlashModelState(AscendModelState):
 
             with flash_metadata_batch():
                 return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
-        return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+        metadata = super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+        if (
+            self._eplb_local_prefill
+            and metadata
+            and cudagraph_mode == CUDAGraphMode.NONE
+            and not input_batch.is_dummy
+            and not self.kvpp_is_dummy_run
+            and input_batch.num_tokens == input_batch.num_tokens_after_padding
+        ):
+            # The AllGather dispatcher sees these same real rows on each TP rank.
+            batch = next(iter(metadata.values()))
+            batch.eplb_valid_rows = input_batch.num_tokens
+            batch.eplb_skip_load = input_batch.eplb_skip_load
+        return metadata
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
         req_states = getattr(input_batch, "hy4_engram_req_states", None)
