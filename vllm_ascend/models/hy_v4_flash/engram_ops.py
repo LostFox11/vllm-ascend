@@ -15,6 +15,10 @@ from vllm.logger import logger
 from vllm.triton_utils import tl, triton
 
 _RESIDUAL_BLOCK = 1024
+_ENGRAM_REUSE_TOKEN_THRESHOLD = 4096
+_ENGRAM_REUSE_MIN_HOST_READS = 64 * 1024
+_ENGRAM_REUSE_HEAD_TILE = 32
+_ENGRAM_REUSE_COLUMN_TILE = 512
 
 
 @triton.jit
@@ -286,6 +290,78 @@ def _flash_engram_batched_bf16_kernel(
             tl.store(output + row * WIDTH + cols, value.to(tl.float32), (row < count) & valid_col)
 
 
+@triton.jit
+def _read_representative_tokens(
+    hashes,
+    representatives,
+    weight_ptrs,
+    output,
+    vocab_start,
+    vocab_end,
+    tokens,
+    HASH_STRIDE: tl.constexpr,
+    HEADS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    HEAD_TILE: tl.constexpr,
+    COLUMN_TILE: tl.constexpr,
+    CORES: tl.constexpr,
+):
+    weight = tl.load(weight_ptrs).to(tl.pointer_type(tl.bfloat16))
+    columns = tl.arange(0, COLUMN_TILE)
+    span = tl.cdiv(tokens, CORES)
+    start = tl.program_id(0) * span
+    for token in range(start, tl.minimum(start + span, tokens)):
+        representative = tl.load(representatives + token)
+        if representative == token:
+            for first_head in range(0, HEADS, HEAD_TILE):
+                for head_offset in tl.static_range(HEAD_TILE):
+                    head = first_head + head_offset
+                    if head < HEADS:
+                        hash_id = tl.load(hashes + token * HASH_STRIDE + head)
+                        local = tl.minimum(
+                            tl.maximum(hash_id.to(tl.int64) - vocab_start, 0), vocab_end - vocab_start - 1
+                        )
+                        for first_column in range(0, WIDTH, COLUMN_TILE):
+                            column = first_column + columns
+                            values = tl.load(
+                                weight + local * WIDTH + column,
+                                (hash_id >= 0) & (column < WIDTH),
+                                other=0,
+                            )
+                            offset = (token * HEADS + head) * WIDTH + column
+                            tl.store(output + offset, values, column < WIDTH)
+
+
+def _gather_repeated_mapped_tokens(hashes, weight_ptrs, output, vocab_start, vocab_end, cores):
+    tokens, local_heads = hashes.shape
+    width = output.size(-1)
+    key = hashes[:, -1].contiguous()
+    ordered, order = torch.sort(key)
+    first = torch.searchsorted(ordered, key, out_int32=True)
+    proposed = order.index_select(0, first)
+    # One head only proposes a representative. Match every local head before
+    # sharing its result, since distinct n-grams can collide in one head.
+    matches = torch.eq(hashes, hashes.index_select(0, proposed)).all(dim=1)
+    token_ids = torch.arange(tokens, dtype=proposed.dtype, device=hashes.device)
+    representatives = torch.where(matches, proposed, token_ids)
+    _read_representative_tokens[(cores,)](
+        hashes,
+        representatives,
+        weight_ptrs,
+        output,
+        vocab_start,
+        vocab_end,
+        tokens,
+        hashes.stride(0),
+        local_heads,
+        width,
+        min(local_heads, _ENGRAM_REUSE_HEAD_TILE),
+        triton.next_power_of_2(min(width, _ENGRAM_REUSE_COLUMN_TILE)),
+        cores,
+    )
+    return output.index_select(0, representatives)
+
+
 def gather_mapped_rows(hashes, weight, scale, head_start, head_end, vocab_start, vocab_end):
     from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
     from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
@@ -295,6 +371,9 @@ def gather_mapped_rows(hashes, weight, scale, head_start, head_end, vocab_start,
     output = torch.empty((tokens, local_heads, width), dtype=torch.float32, device=hashes.device)
     if output.numel():
         init_device_properties_triton()
+        # Mapped gather kernels address adjacent hash columns with unit stride.
+        if hashes.stride(-1) != 1:
+            hashes = hashes.contiguous()
         if (
             scale is None
             and isinstance(weight, (HostUvaBuffer, SharedUvaBuffer))
@@ -303,6 +382,14 @@ def gather_mapped_rows(hashes, weight, scale, head_start, head_end, vocab_start,
             count = tokens * local_heads
             rows_per_tile = 4
             cores = min(32, get_vectorcore_num(), triton.cdiv(count, rows_per_tile))
+            from vllm_ascend.device.device_config import is_950
+
+            # Enough host lookups can amortize grouping even in a shorter
+            # batch. Preserve the existing route for long, sharded batches.
+            if (tokens > _ENGRAM_REUSE_TOKEN_THRESHOLD or count >= _ENGRAM_REUSE_MIN_HOST_READS) and is_950():
+                return _gather_repeated_mapped_tokens(
+                    hashes[:, head_start:head_end], weight.ptrs, output, vocab_start, vocab_end, cores
+                )
             _flash_engram_batched_bf16_kernel[(cores,)](
                 hashes,
                 weight.ptrs,
