@@ -98,15 +98,105 @@ def _write_window_output(context, row_max, row_sum, sink, output, first_head):
     )
 
 
-def attend_compact_c8(query, packed, selected, sink, scale):
+@triton.jit
+def _compact_c8_metadata(
+    selected,
+    lengths,
+    used_lengths,
+    indices,
+    WIDTH: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    COLUMN_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    lane = tl.arange(0, BLOCK)
+    position = tl.load(selected + row * ROW_STRIDE + lane * COLUMN_STRIDE, lane < WIDTH, other=-1)
+    length = tl.sum((position >= 0).to(tl.int32), 0)
+    tl.store(lengths + row, length)
+    tl.store(used_lengths + row, tl.maximum(length, 1))
+    tl.store(indices + row * WIDTH + lane, lane, lane < WIDTH)
+
+
+def compact_c8_metadata(selected):
+    queries, width = selected.shape
+    lengths = torch.empty((queries,), dtype=torch.int32, device=selected.device)
+    used_lengths = torch.empty_like(lengths)
+    indices = torch.empty((queries, 1, 1, width), dtype=torch.int32, device=selected.device)
+    _compact_c8_metadata[(queries,)](
+        selected,
+        lengths,
+        used_lengths,
+        indices,
+        width,
+        *selected.stride(),
+        triton.next_power_of_2(width),
+        num_warps=4,
+    )
+    return lengths, used_lengths, indices
+
+
+@triton.jit
+def _window_c8_selection(
+    logical,
+    selected,
+    lengths,
+    used_lengths,
+    indices,
+    QUERIES: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    COLUMN_STRIDE: tl.constexpr,
+    WINDOW: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    lane = tl.arange(0, BLOCK)
+    position = tl.load(logical + row // QUERIES * ROW_STRIDE + row % QUERIES * COLUMN_STRIDE).to(tl.int64)
+    length = tl.minimum(tl.maximum(position + 1, 0), WINDOW).to(tl.int32)
+    start = tl.maximum(position + 1 - WINDOW, 0)
+    value = tl.where(lane < length, start + lane, -1)
+    tl.store(selected + row * WINDOW + lane, value, lane < WINDOW)
+    tl.store(indices + row * WINDOW + lane, lane, lane < WINDOW)
+    tl.store(lengths + row, length)
+    tl.store(used_lengths + row, tl.maximum(length, 1))
+
+
+def window_c8_selection(logical, window):
+    batch, queries = logical.shape
+    selected = torch.empty((batch, queries, window), dtype=torch.int64, device=logical.device)
+    lengths = torch.empty((batch * queries,), dtype=torch.int32, device=logical.device)
+    used_lengths = torch.empty_like(lengths)
+    indices = torch.empty((batch * queries, 1, 1, window), dtype=torch.int32, device=logical.device)
+    _window_c8_selection[(batch * queries,)](
+        logical,
+        selected,
+        lengths,
+        used_lengths,
+        indices,
+        queries,
+        *logical.stride(),
+        window,
+        triton.next_power_of_2(window),
+        num_warps=4,
+    )
+    return selected, (lengths, used_lengths, indices)
+
+
+def attend_compact_c8(query, packed, selected, sink, scale, *, fuse_metadata=False, prepared_metadata=None):
     """Treat each verification slot as one independent sparse-attention batch."""
     from cann_ops_transformer import kv_quant_sparse_flash_attention
 
     queries, heads, _ = query.shape
     width = selected.shape[-1]
-    lengths = (selected >= 0).sum(dim=-1, dtype=torch.int32)
-    indices = torch.arange(width, device=query.device, dtype=torch.int32)
-    indices = indices.view(1, 1, 1, width).expand(queries, 1, 1, width).contiguous()
+    if prepared_metadata is not None:
+        lengths, used_lengths, indices = prepared_metadata
+    elif fuse_metadata:
+        lengths, used_lengths, indices = compact_c8_metadata(selected)
+    else:
+        lengths = (selected >= 0).sum(dim=-1, dtype=torch.int32)
+        used_lengths = lengths.clamp_min(1)
+        indices = torch.arange(width, device=query.device, dtype=torch.int32)
+        indices = indices.view(1, 1, 1, width).expand(queries, 1, 1, width).contiguous()
     # Valid candidates precede padding in both the sorted sparse history and
     # current partial group. Explicit lengths exclude padded tail positions.
     kv = packed.view(queries, width, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
@@ -118,7 +208,7 @@ def attend_compact_c8(query, packed, selected, sink, scale):
         scale,
         2,
         2,
-        actual_seq_lengths_kv=lengths.clamp_min(1),
+        actual_seq_lengths_kv=used_lengths,
         layout_query="BSND",
         layout_kv="BSND",
         sparse_mode=0,

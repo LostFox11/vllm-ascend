@@ -20,6 +20,78 @@ class CompactKV(NamedTuple):
     mask: torch.Tensor
 
 
+@triton.jit
+def _gather_packed_c8_rows(
+    cache,
+    table,
+    positions,
+    output,
+    ROWS: tl.constexpr,
+    ROWS_PER_REQUEST: tl.constexpr,
+    CACHE_ROW_STRIDE: tl.constexpr,
+    CACHE_COLUMN_STRIDE: tl.constexpr,
+    TABLE_ROW_STRIDE: tl.constexpr,
+    TABLE_COLUMN_STRIDE: tl.constexpr,
+    POSITION_ROW_STRIDE: tl.constexpr,
+    POSITION_COLUMN_STRIDE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    FIELD_BYTES: tl.constexpr,
+    ROW_TILE: tl.constexpr,
+    COLUMN_TILE: tl.constexpr,
+):
+    row = tl.program_id(0) * ROW_TILE + tl.arange(0, ROW_TILE)
+    column = tl.arange(0, COLUMN_TILE)
+    request = row // ROWS_PER_REQUEST
+    offset = row % ROWS_PER_REQUEST
+    position = tl.load(
+        positions + request * POSITION_ROW_STRIDE + offset * POSITION_COLUMN_STRIDE,
+        row < ROWS,
+        other=0,
+    )
+    # Match the caller's clamp before page lookup, including padded candidates.
+    position = tl.maximum(position, 0).to(tl.int64)
+    page = position // BLOCK_SIZE
+    block = tl.load(
+        table + request * TABLE_ROW_STRIDE + page * TABLE_COLUMN_STRIDE,
+        row < ROWS,
+        other=0,
+    ).to(tl.int64)
+    slot = block * BLOCK_SIZE + position % BLOCK_SIZE
+    live = (row[:, None] < ROWS) & (column[None, :] < FIELD_BYTES)
+    value = tl.load(
+        cache + slot[:, None] * CACHE_ROW_STRIDE + column[None, :] * CACHE_COLUMN_STRIDE,
+        live,
+        other=0,
+    )
+    tl.store(output + row[:, None] * FIELD_BYTES + column[None, :], value, live)
+
+
+def gather_packed_c8_rows(cache, table, block_size, positions):
+    """Copy CANN's raw C8 field directly from paged rows into its final layout."""
+    batch = 1 if table.ndim == 1 else positions.shape[0]
+    selected = positions.reshape(batch, -1)
+    output = torch.empty((*positions.shape, C8_ROW_BYTES), device=cache.device, dtype=cache.dtype)
+    row_tile = 64
+    _gather_packed_c8_rows[(triton.cdiv(selected.numel(), row_tile),)](
+        cache,
+        table,
+        selected,
+        output,
+        selected.numel(),
+        selected.shape[1],
+        *cache.stride(),
+        0 if table.ndim == 1 else table.stride(0),
+        table.stride(-1),
+        *selected.stride(),
+        block_size,
+        C8_ROW_BYTES,
+        row_tile,
+        triton.next_power_of_2(C8_ROW_BYTES),
+        num_warps=4,
+    )
+    return output
+
+
 def compact_kv_rows(selected, nope, rope):
     """Stable-pack valid KV rows and zero padding for attention readers.
 
@@ -214,12 +286,19 @@ def _read_c8_split_rows(
     ROPE: tl.constexpr,
     SCALE_TILE: tl.constexpr,
     ROWS: tl.constexpr,
+    TABLE_ROW_STRIDE: tl.constexpr = 0,
+    TABLE_COLUMN_STRIDE: tl.constexpr = 1,
+    POSITIONS_PER_REQUEST: tl.constexpr = 1,
+    PACKED_OUTPUT: tl.constexpr = False,
 ):
     index = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     in_bounds = index < count
     position = tl.load(positions + index, in_bounds, -1)
     live = in_bounds & (position >= 0)
-    page = tl.load(block_table + position // PAGE_SIZE, live, 0).to(tl.int64)
+    table_offset = (position // PAGE_SIZE) * TABLE_COLUMN_STRIDE
+    if TABLE_ROW_STRIDE:
+        table_offset += (index // POSITIONS_PER_REQUEST) * TABLE_ROW_STRIDE
+    page = tl.load(block_table + table_offset, live, 0).to(tl.int64)
     slot = page * PAGE_SIZE + position % PAGE_SIZE
     lane = tl.arange(0, LATENT)
     bits = tl.load(cache + slot[:, None] * ROW_BYTES + lane[None, :], live[:, None], 0)
@@ -231,14 +310,21 @@ def _read_c8_split_rows(
     )
     decoded = _decode_e4m3fn(bits).reshape((ROWS, LATENT // SCALE_TILE, SCALE_TILE))
     latent = (decoded * scales[:, :, None]).reshape((ROWS, LATENT))
-    tl.store(latent_output + index[:, None] * LATENT + lane[None, :], latent, in_bounds[:, None])
+    output_width = LATENT + ROPE if PACKED_OUTPUT else LATENT
+    tl.store(latent_output + index[:, None] * output_width + lane[None, :], latent, in_bounds[:, None])
     rope_lane = tl.arange(0, ROPE)
     rope = tl.load(
         rope_cache + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + rope_lane[None, :],
         live[:, None],
         0.0,
     )
-    tl.store(rope_output + index[:, None] * ROPE + rope_lane[None, :], rope, in_bounds[:, None])
+    if PACKED_OUTPUT:
+        # Match _read_c8_rows' FP32 conversion before the packed BF16 store.
+        rope = rope.to(tl.float32)
+        rope_offset = index[:, None] * output_width + LATENT + rope_lane[None, :]
+    else:
+        rope_offset = index[:, None] * ROPE + rope_lane[None, :]
+    tl.store(rope_output + rope_offset, rope, in_bounds[:, None])
     tl.store(mask_output + index, position < 0, in_bounds)
 
 
@@ -322,6 +408,50 @@ def gather_c8_split_rows(cache, block_table, block_size, positions, *, output=No
             _ROPE,
             SFA_QSFA_TILE_SIZE,
             _ROWS_PER_PROGRAM,
+            num_warps=1,
+            enable_fp_fusion=False,
+            enable_graph_optimize=False,
+        )
+    return output
+
+
+def gather_compact_c8_batch(cache, block_table, block_size, positions, queries_per_request, *, output):
+    """Compact each query independently and read every request in two launches.
+
+    The rank-wide caller owns the output layout and equal query count. Page
+    lookup uses each row's request table; dequantization stays in the existing
+    reader, including the packed layout's FP32-to-BF16 store boundary.
+    """
+    from .fia_lengths import PackedC8KV
+
+    packed = compact_kv_positions(positions.contiguous())
+    packed_output = isinstance(output, PackedC8KV)
+    if packed_output:
+        latent, mask = output
+        rope = latent
+    else:
+        latent, rope, mask = output
+    if packed.numel():
+        _read_c8_split_rows[(triton.cdiv(packed.numel(), _ROWS_PER_PROGRAM),)](
+            cache,
+            cache.view(torch.bfloat16),
+            cache.view(torch.float32),
+            block_table,
+            packed,
+            latent,
+            rope,
+            mask,
+            packed.numel(),
+            cache.shape[-1],
+            block_size,
+            _LATENT,
+            _ROPE,
+            SFA_QSFA_TILE_SIZE,
+            _ROWS_PER_PROGRAM,
+            block_table.stride(0),
+            block_table.stride(1),
+            queries_per_request * positions.shape[1],
+            packed_output,
             num_warps=1,
             enable_fp_fusion=False,
             enable_graph_optimize=False,

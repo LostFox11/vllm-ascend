@@ -501,13 +501,152 @@ def write_pages(keys, pages, table, first, end, block_size):
     _write_pages[(1,)](keys, pages, table, first, end, keys.shape[0], block_size, num_warps=1)
 
 
-def select_pages(query, weights, pages, table, visible, max_groups):
+@triton.jit
+def _paged_indexer_lengths(
+    visible,
+    lengths,
+    residual,
+    BATCH: tl.constexpr,
+    QUERIES: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    COLUMN_STRIDE: tl.constexpr,
+    RATIO: tl.constexpr,
+    LOG2_RATIO: tl.constexpr,
+    MIN_USED: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    position = tl.load(visible + row * ROW_STRIDE + (QUERIES - 1) * COLUMN_STRIDE, row < BATCH, other=0)
+    position = tl.maximum(position, 0)
+    # Preserve conversion to int32 before the used-length clamp.
+    used = (position >> LOG2_RATIO).to(tl.int32)
+    tl.store(lengths + row, tl.maximum(used, MIN_USED), row < BATCH)
+    tl.store(residual + row, (position & (RATIO - 1)).to(tl.int32), row < BATCH)
+
+
+@triton.jit
+def _mask_paged_indexer_groups(
+    groups,
+    visible,
+    output,
+    ROWS: tl.constexpr,
+    QUERIES: tl.constexpr,
+    VISIBLE_ROW_STRIDE: tl.constexpr,
+    VISIBLE_COLUMN_STRIDE: tl.constexpr,
+    BUDGET: tl.constexpr,
+    LOG2_RATIO: tl.constexpr,
+    SENTINEL: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    lane = tl.arange(0, BLOCK)
+    group = tl.load(groups + row * BUDGET + lane, lane < BUDGET, other=0)
+    position = tl.load(visible + row // QUERIES * VISIBLE_ROW_STRIDE + row % QUERIES * VISIBLE_COLUMN_STRIDE)
+    # Arithmetic shift preserves floor division for negative padding positions.
+    cutoff = position >> LOG2_RATIO
+    value = tl.where((group < 0) | (group >= cutoff), SENTINEL, group)
+    tl.store(output + row * BUDGET + lane, value, lane < BUDGET)
+
+
+@triton.jit
+def _expand_paged_indexer_groups(
+    ordered,
+    visible,
+    output,
+    QUERIES: tl.constexpr,
+    VISIBLE_ROW_STRIDE: tl.constexpr,
+    VISIBLE_COLUMN_STRIDE: tl.constexpr,
+    BUDGET: tl.constexpr,
+    RATIO: tl.constexpr,
+    LOG2_RATIO: tl.constexpr,
+    SENTINEL: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    lane = tl.arange(0, BLOCK)
+    position = tl.load(visible + row // QUERIES * VISIBLE_ROW_STRIDE + row % QUERIES * VISIBLE_COLUMN_STRIDE)
+    cutoff = position >> LOG2_RATIO
+    group_lane = lane // RATIO
+    group = tl.load(ordered + row * BUDGET + group_lane, group_lane < BUDGET, other=SENTINEL)
+    history = group.to(tl.int64) * RATIO + lane % RATIO
+    history = tl.where(group == SENTINEL, -1, history)
+    tail = cutoff.to(tl.int64) * RATIO + lane % RATIO
+    tail = tl.where(tail > position, -1, tail)
+    sparse = tl.where(group_lane < BUDGET, history, tail)
+    dense = tl.where(lane > position, -1, lane.to(tl.int64))
+    value = tl.where(cutoff > BUDGET, sparse, dense)
+    tl.store(output + row * WIDTH + lane, value, lane < WIDTH)
+
+
+def paged_indexer_lengths(visible):
+    batch, queries = visible.shape
+    lengths = torch.empty((batch,), dtype=torch.int32, device=visible.device)
+    residual = torch.empty_like(lengths)
+    # Bound each program's work; the grid covers the entire request batch.
+    block = min(triton.next_power_of_2(batch), 128)
+    _paged_indexer_lengths[(triton.cdiv(batch, block),)](
+        visible,
+        lengths,
+        residual,
+        batch,
+        queries,
+        *visible.stride(),
+        RATIO,
+        RATIO.bit_length() - 1,
+        BUDGET + 1,
+        block,
+        num_warps=1,
+    )
+    return lengths, residual
+
+
+def paged_indexer_candidates(groups, visible, max_groups):
+    batch, queries = visible.shape
+    masked = torch.empty_like(groups)
+    _mask_paged_indexer_groups[(batch * queries,)](
+        groups,
+        visible,
+        masked,
+        batch * queries,
+        queries,
+        *visible.stride(),
+        BUDGET,
+        RATIO.bit_length() - 1,
+        max_groups,
+        triton.next_power_of_2(BUDGET),
+        num_warps=1,
+    )
+    ordered = masked.sort(dim=-1).values
+    width = (BUDGET + 1) * RATIO
+    output = torch.empty((batch, queries, width), dtype=torch.int64, device=visible.device)
+    _expand_paged_indexer_groups[(batch * queries,)](
+        ordered,
+        visible,
+        output,
+        queries,
+        *visible.stride(),
+        BUDGET,
+        RATIO,
+        RATIO.bit_length() - 1,
+        max_groups,
+        width,
+        triton.next_power_of_2(width),
+        num_warps=4,
+    )
+    return output
+
+
+def select_pages(query, weights, pages, table, visible, max_groups, *, fuse_postprocess=False):
     import cann_ops_transformer  # noqa: F401 - register native operators lazily
 
     batch, queries = visible.shape
-    lengths = visible[:, -1].clamp_min(0).div(RATIO, rounding_mode="floor").to(torch.int32)
-    residual = visible[:, -1].clamp_min(0).remainder(RATIO).to(torch.int32)
-    lengths = lengths.clamp_min(BUDGET + 1)
+    if fuse_postprocess:
+        lengths, residual = paged_indexer_lengths(visible)
+    else:
+        lengths = visible[:, -1].clamp_min(0).div(RATIO, rounding_mode="floor").to(torch.int32)
+        residual = visible[:, -1].clamp_min(0).remainder(RATIO).to(torch.int32)
+        lengths = lengths.clamp_min(BUDGET + 1)
     metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
         16,
         1,
@@ -540,6 +679,8 @@ def select_pages(query, weights, pages, table, visible, max_groups):
         return_value=0,
     )
     groups = groups.view(batch, queries, BUDGET)
+    if fuse_postprocess:
+        return paged_indexer_candidates(groups, visible, max_groups)
     cutoff = visible // RATIO
     ordered = groups.masked_fill((groups < 0) | (groups >= cutoff[..., None]), max_groups).sort(dim=-1).values
     offsets = torch.arange(RATIO, device=query.device)

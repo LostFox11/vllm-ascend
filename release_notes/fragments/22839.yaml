@@ -1,5 +1,12 @@
 pr: 22839
 entries:
+- category: performance
+  text: HY4 Flash Decode on Ascend 950DT combines supported C8 cache data preparation, IndexPool candidate preparation,
+    and SwiGLU with MXFP8 activation quantization, reducing separate data-preparation launches. Unsupported shapes
+    retain their existing paths. Dense FFN fusion requires the additional companion vLLM feedforward patch.
+  model: hy4-flash
+  hardware:
+  - 950DT
 - category: feature
   text: HY4 Flash on Ascend 950DT supports ModelSlim W4A8_MXFP checkpoints with group size 32. Pass --quantization ascend
     to both PD services; FLOAT layers remain unquantized, including DFly layers, and FP8 KV remains supported.

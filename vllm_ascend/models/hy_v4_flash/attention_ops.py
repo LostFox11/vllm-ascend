@@ -503,17 +503,88 @@ def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
         packed_sin,
         rotary_mode="half",
     ).reshape_as(packed)
+    if fuse_layout and torch.npu.is_current_stream_capturing():
+        from .rope_layout import pack_indexpool_rope_output
+
+        return pack_indexpool_rope_output(nope, rotated)
     return torch.cat((nope, rotated.to(dtype)), -1)
+
+
+_SELECTION_RATIO = 4
+_SELECTION_LOG2_RATIO = 2
+_SELECTION_BUDGET = 511
+_SELECTION_BLOCK = 128
+
+
+@triton.jit
+def _prepare_indexpool_geometry(
+    visible,
+    used,
+    residual,
+    cutoff,
+    offsets,
+    ROWS: tl.constexpr,
+    STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    LOG2_RATIO: tl.constexpr,
+    RATIO: tl.constexpr,
+    MIN_USED: tl.constexpr,
+):
+    lane = tl.arange(0, BLOCK)
+    index = tl.program_id(0) * BLOCK + lane
+    position = tl.load(visible + index * STRIDE, index < ROWS, other=0)
+    # Arithmetic shift is floor division for signed integers, including -1
+    # padding. Keep the original int32 cast BEFORE the used-length clamp.
+    quotient = position >> LOG2_RATIO
+    tl.store(cutoff + index, quotient, index < ROWS)
+    if tl.program_id(0) == 0:
+        last_position = tl.load(visible + (ROWS - 1) * STRIDE)
+        last_cutoff = (last_position >> LOG2_RATIO).to(tl.int32)
+        tl.store(used, tl.maximum(last_cutoff, MIN_USED))
+        tl.store(residual, (last_position & (RATIO - 1)).to(tl.int32))
+        tl.store(offsets + lane, lane.to(tl.int64), lane < RATIO)
+
+
+def _indexpool_selection_geometry(visible):
+    if (
+        visible.device.type == "npu"
+        and is_950()
+        and visible.ndim == 1
+        and 0 < visible.numel() <= _SELECTION_BLOCK
+        and visible.dtype in (torch.int32, torch.int64)
+    ):
+        cutoff = torch.empty_like(visible)
+        used = torch.empty(1, dtype=torch.int32, device=visible.device)
+        residual = torch.empty_like(used)
+        offsets = torch.empty(_SELECTION_RATIO, dtype=torch.int64, device=visible.device)
+        _prepare_indexpool_geometry[(1,)](
+            visible,
+            used,
+            residual,
+            cutoff,
+            offsets,
+            visible.numel(),
+            visible.stride(0),
+            _SELECTION_BLOCK,
+            _SELECTION_LOG2_RATIO,
+            _SELECTION_RATIO,
+            _SELECTION_BUDGET + 1,
+            num_warps=1,
+        )
+        return used, residual, cutoff, offsets
+    cutoff = visible // _SELECTION_RATIO
+    used = cutoff[-1:].to(torch.int32).clamp_min(_SELECTION_BUDGET + 1)
+    residual = (visible[-1:] % _SELECTION_RATIO).to(torch.int32)
+    offsets = torch.arange(_SELECTION_RATIO, device=visible.device)
+    return used, residual, cutoff, offsets
 
 
 def prepare_indexpool_selection(visible, query_rows, pool_rows):
     """Prepare layer-independent selection metadata once per request/forward."""
     import cann_ops_transformer  # noqa: F401 - registers the CANN 9.3 operators
 
-    ratio, budget = 4, 511
-    cutoff = visible // ratio
-    used = cutoff[-1:].to(torch.int32).clamp_min(budget + 1)
-    residual = (visible[-1:] % ratio).to(torch.int32)
+    ratio, budget = _SELECTION_RATIO, _SELECTION_BUDGET
+    used, residual, cutoff, offsets = _indexpool_selection_geometry(visible)
     metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
         16,
         1,
@@ -529,7 +600,6 @@ def prepare_indexpool_selection(visible, query_rows, pool_rows):
         mask_mode=3,
         cmp_ratio=ratio,
     )
-    offsets = torch.arange(ratio, device=visible.device)
     return used, residual, metadata, cutoff, offsets
 
 
@@ -554,9 +624,12 @@ def native_indexpool_select(query, weights, pool, visible, selection_state=None,
         cmp_ratio=ratio,
         return_value=0,
     )
-    groups = groups.reshape(query.shape[0], budget).long().sort(-1).values
+    groups = groups.reshape(query.shape[0], budget)
     if fuse_postprocess:
-        return expand_decode_candidates(groups, visible)
+        # Expansion casts each selected group to INT64 before arithmetic.
+        # Keep the smaller native integer tensor through the value-only sort.
+        return expand_decode_candidates(groups.sort(-1).values, visible)
+    groups = groups.long().sort(-1).values
     history = (
         (groups[..., None] * ratio + offsets)
         .masked_fill(((groups < 0) | (groups >= cutoff[:, None]))[..., None], -1)

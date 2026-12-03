@@ -1045,6 +1045,12 @@ class AscendSharedExperts:
 
     def _prepare_w8a8_mxfp_down_input(self, gate_up: torch.Tensor) -> LinearInput:
         """Try fused SwiGLU/MX quant, otherwise use the scheme's preparation."""
+        if getattr(self.layer, "hy4_decode_data_fusions", False):
+            from vllm_ascend.models.hy_v4_flash.ffn import prepare_decode_mx_activation
+
+            prepared = prepare_decode_mx_activation(self.layer, gate_up)
+            if prepared is not None:
+                return prepared
         if self._can_fuse_w8a8_mxfp_activation(gate_up):
             quantized_x, scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
                 gate_up,

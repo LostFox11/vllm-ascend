@@ -29,7 +29,11 @@ def npu_device():
 
 
 @pytest.mark.parametrize(
-    "rows,heads,width", [(6, 32, 2048), (24, 32, 2048), (6, 64, 512), (18, 64, 512), (24, 64, 512), (48, 64, 512)]
+    "rows,heads,width",
+    [
+        (6, 32, 2048), (24, 32, 2048), (42, 32, 2048), (96, 32, 2048),
+        (6, 64, 512), (18, 64, 512), (24, 64, 512), (48, 64, 512), (102, 64, 512),
+    ],
 )
 def test_c8_graph_replay_matches_fp32_attention(rows, heads, width):
     query = torch.randn(rows, heads, 576, device="npu", dtype=torch.bfloat16) * 0.1
@@ -68,7 +72,7 @@ def test_c8_graph_replay_matches_fp32_attention(rows, heads, width):
         assert torch.count_nonzero(actual[lengths == 0]) == 0
 
 
-@pytest.mark.parametrize("batch", [2, 4, 8])
+@pytest.mark.parametrize("batch", [1, 2, 3, 4, 5, 7, 8, 16, 17])
 def test_paged_indexer_replays_short_long_reused_and_updated_pages(batch):
     groups = 65536
     tables = torch.stack([torch.randperm(groups // 16, device="npu").int() for _ in range(batch)])
@@ -88,8 +92,8 @@ def test_paged_indexer_replays_short_long_reused_and_updated_pages(batch):
 
     cases = [
         [133121 + i for i in range(batch)],
-        [0, 200, 507, 1000, 1500, 2000, -6, 2040][:batch],
-        [2043, -6, 2100, 10, 133121, 2044, 4096, 2047][:batch],
+        [[0, 200, 507, 1000, 1500, 2000, -6, 2040][i % 8] for i in range(batch)],
+        [[2043, -6, 2100, 10, 133121, 2044, 4096, 2047][i % 8] for i in range(batch)],
     ]
     for starts in cases:
         # Reused physical pages must reflect the incoming request's cache.

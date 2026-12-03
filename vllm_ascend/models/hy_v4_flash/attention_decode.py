@@ -89,6 +89,35 @@ class DecodeAttentionMixin:
         )
         out[start:stop].copy_(_head_bmm(context, wv).reshape_as(out[start:stop]))
 
+    def _gather_decode_batch(self, cache, meta, block_size, selected, num_queries, batch_size):
+        """Read rank-wide C8 rows for [batch * queries, candidates] indices.
+
+        Callers build selected on the query device with one row per query.
+        The index tensor therefore owns allocation geometry for either reader;
+        query activations are not needed to gather KV rows.
+        """
+        allocate_rows, gather_rows = self._decode_c8_reader()
+        rows = allocate_rows(selected.shape[0], selected.shape[-1], selected.device)
+        if cache.device.type == "npu":
+            from .cache import _MAX_COMPACT_CANDIDATES, gather_compact_c8_batch
+
+            # Reuse the existing reader's compaction limit and large-row fallback.
+            if selected.shape[-1] <= _MAX_COMPACT_CANDIDATES:
+                return gather_compact_c8_batch(
+                    cache, meta.block_table[:batch_size], block_size, selected, num_queries, output=rows
+                )
+        for request in range(batch_size):
+            start = request * num_queries
+            stop = start + num_queries
+            gather_rows(
+                cache,
+                meta.block_table[request],
+                block_size,
+                selected[start:stop],
+                output=tuple(tensor[start:stop] for tensor in rows),
+            )
+        return rows
+
     def _forward_decode_graph(self, meta, cache, block_size, hidden, q_c, positions, query, wv, out):
         seq_lens = meta.decode_seq_lens
         num_tokens = query.shape[0]
@@ -144,19 +173,41 @@ class DecodeAttentionMixin:
         ):
             from .c8_attention import attend_compact_c8
 
-            lane = torch.arange(window, device=query.device)
-            lengths = (logical + 1).clamp(0, window)
-            selected = (logical + 1 - window).clamp_min(0)[..., None] + lane
-            selected.masked_fill_(lane >= lengths[..., None], -1)
-            packed_rows = [
-                self._gather(
-                    cache, meta.block_table[request], block_size, selected[request].clamp_min(0), slice(C8_ROW_BYTES)
-                )
-                for request in range(batch_size)
-            ]
+            if self.decode_data_fusions:
+                from .c8_attention import window_c8_selection
+                from .cache import gather_packed_c8_rows
+
+                selected, c8_metadata = window_c8_selection(logical, window)
+                packed = gather_packed_c8_rows(
+                    cache, meta.block_table[:batch_size], block_size, selected.view(batch_size, -1)
+                ).view(num_tokens, window, C8_ROW_BYTES)
+            else:
+                lane = torch.arange(window, device=query.device)
+                lengths = (logical + 1).clamp(0, window)
+                selected = (logical + 1 - window).clamp_min(0)[..., None] + lane
+                selected.masked_fill_(lane >= lengths[..., None], -1)
+                c8_metadata = None
+                packed_rows = [
+                    self._gather(
+                        cache,
+                        meta.block_table[request],
+                        block_size,
+                        selected[request].clamp_min(0),
+                        slice(C8_ROW_BYTES),
+                    )
+                    for request in range(batch_size)
+                ]
+                packed = torch.cat(packed_rows, dim=0)
             selected = selected.flatten(0, 1)
-            packed = torch.cat(packed_rows, dim=0)
-            context = attend_compact_c8(query, packed, selected, self.learnable_sink_param, self.scale)
+            context = attend_compact_c8(
+                query,
+                packed,
+                selected,
+                self.learnable_sink_param,
+                self.scale,
+                fuse_metadata=self.decode_data_fusions,
+                prepared_metadata=c8_metadata,
+            )
             value = _head_bmm(context, wv)
             out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
             out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
@@ -171,11 +222,8 @@ class DecodeAttentionMixin:
             and query.device.type == "npu"
             and self.local_heads == 64
             and query.shape[-1] == 576
-            and batch_size in (2, 3, 4, 5, 8)
         ):
             logger.info_once("HYV4 Flash batches sliding-window Decode attention across requests.")
-            if batch_size == 8:
-                logger.info_once("HYV4 Flash batches sliding-window Decode attention for eight requests.")
             key = ("window_selection", window)
             selection = geometry.get(key)
             if selection is None:
@@ -187,18 +235,7 @@ class DecodeAttentionMixin:
                 snapshot[:num_tokens, :window].copy_(selected)
             direct_rows = self._can_gather_decode_rows(cache, query.dtype)
             if direct_rows:
-                allocate_rows, gather_rows = self._decode_c8_reader()
-                rows = allocate_rows(num_tokens, window, query.device)
-                for request in range(batch_size):
-                    start = request * num_queries
-                    stop = start + num_queries
-                    gather_rows(
-                        cache,
-                        meta.block_table[request],
-                        block_size,
-                        selected[start:stop],
-                        output=tuple(tensor[start:stop] for tensor in rows),
-                    )
+                rows = self._gather_decode_batch(cache, meta, block_size, selected, num_queries, batch_size)
             else:
                 rows = torch.empty(
                     (num_tokens, window, query.shape[-1]),
@@ -258,16 +295,13 @@ class DecodeAttentionMixin:
             and self.local_heads == 32
             and query.shape[-1] == 576
             and (self.indexer.budget + 1) * self.indexer.ratio == 2048
-            and batch_size in (2, 4, 8)
         )
         if batch_sparse:
             logger.info_once("HYV4 Flash batches sparse Decode attention across requests.")
             sparse_selected = []
         batched_selected = None
-        if use_paged_pool and self.use_pd_decode and self.ops is triton_ops and batch_size in (2, 4, 8):
+        if use_paged_pool and self.use_pd_decode and self.ops is triton_ops:
             logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")
-            if batch_size == 8:
-                logger.info_once("HYV4 Flash batches Decode IndexPool selection for eight requests.")
             ratio = self.indexer.ratio
             budget = self.indexer.budget
             max_groups = self.max_model_len // ratio
@@ -304,6 +338,7 @@ class DecodeAttentionMixin:
                     meta.block_table[:batch_size],
                     logical,
                     max_groups,
+                    fuse_postprocess=self.decode_data_fusions,
                 )
                 logger.info_once("HYV4 Flash uses paged CANN LightningIndexerV2 for Decode verification.")
             else:
@@ -399,8 +434,20 @@ class DecodeAttentionMixin:
             ):
                 from .c8_attention import attend_compact_c8
 
-                packed = self._gather(cache, table, block_size, selected.clamp_min(0), slice(C8_ROW_BYTES))
-                context = attend_compact_c8(query[start:stop], packed, selected, self.learnable_sink_param, self.scale)
+                if self.decode_data_fusions:
+                    from .cache import gather_packed_c8_rows
+
+                    packed = gather_packed_c8_rows(cache, table, block_size, selected)
+                else:
+                    packed = self._gather(cache, table, block_size, selected.clamp_min(0), slice(C8_ROW_BYTES))
+                context = attend_compact_c8(
+                    query[start:stop],
+                    packed,
+                    selected,
+                    self.learnable_sink_param,
+                    self.scale,
+                    fuse_metadata=self.decode_data_fusions,
+                )
                 value = _head_bmm(context, wv)
                 out[start:stop].copy_(value.reshape_as(out[start:stop]))
                 logger.info_once("HYV4 Flash uses compact CANN C8 attention for sparse Decode verification.")
@@ -435,14 +482,28 @@ class DecodeAttentionMixin:
             selected = selected.flatten(0, 1)
             from .c8_attention import attend_compact_c8
 
-            packed = self._gather(
-                cache,
-                meta.block_table[:batch_size],
-                block_size,
-                selected.view(batch_size, -1).clamp_min(0),
-                slice(C8_ROW_BYTES),
-            ).view(num_tokens, selected.shape[-1], C8_ROW_BYTES)
-            context = attend_compact_c8(query, packed, selected, self.learnable_sink_param, self.scale)
+            if self.decode_data_fusions:
+                from .cache import gather_packed_c8_rows
+
+                packed = gather_packed_c8_rows(
+                    cache, meta.block_table[:batch_size], block_size, selected.view(batch_size, -1)
+                ).view(num_tokens, selected.shape[-1], C8_ROW_BYTES)
+            else:
+                packed = self._gather(
+                    cache,
+                    meta.block_table[:batch_size],
+                    block_size,
+                    selected.view(batch_size, -1).clamp_min(0),
+                    slice(C8_ROW_BYTES),
+                ).view(num_tokens, selected.shape[-1], C8_ROW_BYTES)
+            context = attend_compact_c8(
+                query,
+                packed,
+                selected,
+                self.learnable_sink_param,
+                self.scale,
+                fuse_metadata=self.decode_data_fusions,
+            )
             value = _head_bmm(context, wv)
             out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
             logger.info_once("HYV4 Flash uses batched compact CANN C8 attention for sparse Decode verification.")

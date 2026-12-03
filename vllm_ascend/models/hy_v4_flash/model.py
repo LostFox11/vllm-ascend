@@ -22,6 +22,7 @@ from .attention import AscendHYV4FlashAttention, FlashAttentionBackend
 from .config import METHOD, uses_prefill_ops
 from .engram import FlashEngram, FlashNgramHashState
 from .engram_ops import PrefetchedEngramRows
+from .ffn import AscendFlashFeedForward
 from .ihc import FlashHCHeadLayer, FlashHCLayer
 from .moe import AscendFlashMoE
 
@@ -109,6 +110,7 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
 
 
 class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
+    feedforward_cls = AscendFlashFeedForward
     attention_cls = AscendHYV4FlashAttention
     hc_layer_cls = FlashHCLayer
     moe_cls = AscendFlashMoE
@@ -239,6 +241,12 @@ class AscendHYV4FlashModel(HYV4FlashModel):
             if isinstance(layer.mlp, AscendFlashMoE):
                 layer.mlp.metadata_layer_name = layer_name
                 layer.mlp.gate.metadata_layer_name = layer_name
+                ffn = layer.mlp.shared_experts
+            else:
+                ffn = layer.mlp
+            if ffn is not None:
+                ffn.metadata_layer_name = layer_name
+                ffn.hy4_decode_data_fusions = attention.decode_data_fusions
             engram = getattr(layer, "engram_layer", None)
             if engram is not None:
                 engram.metadata_layer_name = layer_name

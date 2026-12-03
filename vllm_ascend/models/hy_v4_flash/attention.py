@@ -526,7 +526,15 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
         kv_c, k_pe = self.kv_a_proj_with_mqa(hidden_states)[0].split((self.latent_dim, self.rope_dim), -1)
         kv_c = self.kv_a_layernorm(kv_c)
         q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
-        q_pe, k_pe = self._rotate_qk(positions, q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous())
+        from .rope_layout import pack_decode_rotary_inputs
+
+        # The tiled copy is faster during graph replay; keep eager native copies.
+        rotary_inputs = (
+            pack_decode_rotary_inputs(q_pe, k_pe) if HAS_TRITON and torch.npu.is_current_stream_capturing() else None
+        )
+        if rotary_inputs is None:
+            rotary_inputs = q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous()
+        q_pe, k_pe = self._rotate_qk(positions, *rotary_inputs)
         q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
         needs_meta = self.use_cann_prefill or self.fuse_attn_output_gate or self.overlap_attn_output_gate
         meta = get_flash_attention_metadata(self.layer_name) if needs_meta else None
