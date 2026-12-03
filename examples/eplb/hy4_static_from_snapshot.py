@@ -1,10 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Convert HY4 prefill placement-{rank}.json snapshots from TP=EP, DP=1 to expert_map_path format."""
+"""Export a zero-redundancy HY4 layout (TP * DP = EP).
+
+After a representative workload completes on an offline vLLM instance, call
+`layout = capture_layout(llm)` and write `json.dumps(layout)` to the file
+configured as `additional_config.eplb_config.expert_map_path` on the next
+launch. Disable dynamic EPLB on that launch and retain the EP geometry.
+For separate DP engines, drain all engines, call
+`engine.collective_rpc(get_worker_placement)` on each via its trusted driver,
+and save each returned record as placement-{rank}.json in a fresh directory.
+Import get_worker_placement from vllm_ascend.models.hy_v4_flash.static_eplb.
+The command-line entry point combines the files and checks rank agreement.
+"""
 
 import argparse
 import json
 from pathlib import Path
+
+
+def capture_layout(llm):
+    """Collect the current target placement in one worker RPC on a drained engine."""
+    from vllm_ascend.models.hy_v4_flash.static_eplb import get_worker_placement
+
+    states = llm.collective_rpc(get_worker_placement)
+    snapshots = {state["rank"]: state for state in states}
+    if len(snapshots) != len(states):
+        raise ValueError("Incomplete or duplicate worker placements")
+    return _build_layout(snapshots)
 
 
 def export_layout(directory: Path) -> dict:
@@ -15,10 +37,16 @@ def export_layout(directory: Path) -> dict:
         if state["rank"] != rank or rank in snapshots:
             raise ValueError(f"Inconsistent rank in {path}")
         snapshots[rank] = state
+    return _build_layout(snapshots)
+
+
+def _build_layout(snapshots):
+    if any(s.get("world_size", len(snapshots)) != len(snapshots) for s in snapshots.values()):
+        raise ValueError("Incomplete worker placements")
     if not snapshots or sorted(snapshots) != list(range(len(snapshots))):
         raise ValueError("Expected a contiguous set of placement snapshots starting at rank 0")
     local = snapshots[0]["local"]
-    experts = len(snapshots[0]["physical_to_logical"][0])
+    experts = next((len(row) for state in snapshots.values() for row in state["physical_to_logical"]), 0)
     if local <= 0 or not experts or experts % local:
         raise ValueError("Invalid physical expert count in the snapshot")
     ep_size = experts // local
@@ -34,8 +62,7 @@ def export_layout(directory: Path) -> dict:
             if any(type(x) is not int for x in row) or sorted(row) != list(range(experts)):
                 raise ValueError("HY4 static placement requires one slot per logical expert")
             devices = [
-                {"device_id": rank, "device_expert": row[rank * local : (rank + 1) * local]}
-                for rank in range(ep_size)
+                {"device_id": rank, "device_expert": row[rank * local : (rank + 1) * local]} for rank in range(ep_size)
             ]
             layers.append({"layer_id": len(layers), "device_count": ep_size, "device_list": devices})
     return {"moe_layer_count": len(layers), "layer_list": layers}

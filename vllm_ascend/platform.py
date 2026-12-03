@@ -1135,7 +1135,9 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
                     or eplb_config.get("dynamic_eplb")
                     or eplb_config.get("num_redundant_experts")
                 ):
-                    raise ValueError("HY4 fixed expert placement is incompatible with dynamic EPLB or redundant experts")
+                    raise ValueError(
+                        "HY4 fixed expert placement is incompatible with dynamic EPLB or redundant experts"
+                    )
         unsupported_eplb_fields = sorted(set(eplb_config) - allowed_fields)
         stair_config = eplb_config.get("stair_config")
         unsupported_stair_fields = (

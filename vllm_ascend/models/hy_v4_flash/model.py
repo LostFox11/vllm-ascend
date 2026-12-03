@@ -45,8 +45,7 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         and vllm_config.speculative_config is None
     ):
         raise ValueError(
-            "HYV4 Flash Ascend pipeline parallelism requires eager iHC prefill "
-            "with speculative decoding disabled"
+            "HYV4 Flash Ascend pipeline parallelism requires eager iHC prefill with speculative decoding disabled"
         )
     for field in (
         "prefill_context_parallel_size",
@@ -205,7 +204,8 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                 # The dedicated TP2 x PP2 prefill path uses native two-rank
                 # collectives. Keep the payload cap on larger or unqualified groups.
                 group.device_communicator.max_sequence_collective_peer_bytes = (
-                    None if native_tp2 and group.world_size == 2 and uses_prefill_ops(vllm_config)
+                    None
+                    if native_tp2 and group.world_size == 2 and uses_prefill_ops(vllm_config)
                     else FLASHCOMM_950_PEER_BYTES
                 )
         pipeline_parallel = vllm_config.parallel_config.pipeline_parallel_size > 1
@@ -226,7 +226,9 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                 or parallel.expert_placement_strategy != "linear"
                 or parallel.eplb_config.num_redundant_experts
             ):
-                raise ValueError("HY4 fixed placement requires linear, non-elastic expert parallelism and zero redundancy")
+                raise ValueError(
+                    "HY4 fixed placement requires linear, non-elastic expert parallelism and zero redundancy"
+                )
             self.static_expert_maps = read_static_maps(
                 eplb.expert_map_path, self.config.mlp_layer_types, self.config.num_experts, get_ep_group().world_size
             )
@@ -234,12 +236,17 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                 if index in self.static_expert_maps:
                     routed = self.layers[index].mlp.experts.routed_experts
                     routed.log2phy = torch.tensor(
-                        self.static_expert_maps[index], dtype=torch.int32, device=self.layers[index].mlp.gate.weight.device
+                        self.static_expert_maps[index],
+                        dtype=torch.int32,
+                        device=self.layers[index].mlp.gate.weight.device,
                     )
                     routed._promote_attr_to_buffer("log2phy")
             logger.info(
                 "HY4 static expert placement: EP rank %d, decoder layers [%d, %d), source %s",
-                get_ep_group().rank_in_group, self.start_layer, self.end_layer, eplb.expert_map_path,
+                get_ep_group().rank_in_group,
+                self.start_layer,
+                self.end_layer,
+                eplb.expert_map_path,
             )
         self.engram_hash_indices = {
             layer_id - 1: index

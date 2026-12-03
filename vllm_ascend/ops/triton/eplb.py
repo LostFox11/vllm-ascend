@@ -80,8 +80,29 @@ def _add_layer(counts, loads, start, kind: tl.constexpr, n: tl.constexpr):
 
 
 @triton.jit
-def _record_layers_kernel(c0, d0, c1, d1, c2, d2, c3, d3, c4, d4, c5, d5, c6, d6, c7, d7, enabled, start,
-                          kind: tl.constexpr, n: tl.constexpr, layers: tl.constexpr):
+def _record_layers_kernel(
+    c0,
+    d0,
+    c1,
+    d1,
+    c2,
+    d2,
+    c3,
+    d3,
+    c4,
+    d4,
+    c5,
+    d5,
+    c6,
+    d6,
+    c7,
+    d7,
+    enabled,
+    start,
+    kind: tl.constexpr,
+    n: tl.constexpr,
+    layers: tl.constexpr,
+):
     if tl.load(enabled) != 0:
         _add_layer(c0, d0, start, kind, n)
         if layers > 1:

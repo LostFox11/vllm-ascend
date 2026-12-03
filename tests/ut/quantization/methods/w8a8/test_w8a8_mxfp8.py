@@ -617,7 +617,9 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         fused_weights = self.scheme.get_fused_mc2_weights(layer)
         self.assertTrue(self.scheme.supports_eplb)
         self.assertIs(type(layer.w13_weight_list), list)
-        self.assertTrue(all(view is weight for view, weight in zip(weight_views[0], layer.w13_weight_list, strict=True)))
+        self.assertTrue(
+            all(view is weight for view, weight in zip(weight_views[0], layer.w13_weight_list, strict=True))
+        )
         self.assertTrue(all(view is weight for view, weight in zip(weight_views[1], layer.w2_weight_list, strict=True)))
         self.assertIs(weight_views[2], layer.w13_weight_scale_list)
         self.assertIs(weight_views[3], layer.w2_weight_scale_list)

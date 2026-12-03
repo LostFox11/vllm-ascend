@@ -4,12 +4,30 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import torch
 import pytest
+import torch
 
 from vllm_ascend.distributed.eplb import eplb_state
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend, record_expert_tokens
 from vllm_ascend.ops.triton.eplb import record_decode_layers
+
+
+@pytest.mark.parametrize("tokens", [1, 3, 129])
+def test_single_replica_hy4_graph_observes_updated_permutation(tokens):
+    ids = (torch.arange(tokens * 8, dtype=torch.int32) * 37 % 512).view(tokens, 8)
+    ids[0, :3] = torch.tensor([-1, 512, 511])
+    device_ids = ids.npu()
+    logical = torch.arange(512, dtype=torch.int32)
+    table = logical.view(1, -1).npu()
+    map_to_physical_for_ascend(device_ids, table)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output = map_to_physical_for_ascend(device_ids, table)
+    for permutation in (logical, logical.roll(91), logical.flip(0)):
+        table.copy_(permutation.view(1, -1))
+        graph.replay()
+        expected = permutation[ids.clamp(0, 511).long()].masked_fill((ids < 0) | (ids >= 512), -1)
+        torch.testing.assert_close(output.cpu(), expected)
 
 
 @pytest.mark.parametrize("layers", [1, 3, 8])

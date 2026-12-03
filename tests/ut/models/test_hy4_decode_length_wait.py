@@ -211,6 +211,7 @@ def test_forces_long_capture_and_restores_graph_after_failure(fail):
 
 def test_eager_clears_previous_batch_flag():
     _, s, _, _, _ = setup()
+    s._eplb_local_prefill = False
     s._decode_optimizations = False
     s._skip_decode_cpu_length_wait = True
     s.prepare_attn(NS(), "NONE")

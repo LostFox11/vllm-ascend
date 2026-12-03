@@ -380,9 +380,11 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         self.fused_clamped_silu = getattr(text_config, "model_type", None) == "hy_v4_flash"
         transfer = getattr(vllm_config, "kv_transfer_config", None)
         self.batched_eplb = (
-            self.fused_clamped_silu and vllm_config.use_v2_model_runner
+            self.fused_clamped_silu
+            and vllm_config.use_v2_model_runner
             and vllm_config.parallel_config.enable_eplb
-            and transfer is not None and transfer.kv_role == "kv_producer"
+            and transfer is not None
+            and transfer.kv_role == "kv_producer"
             and hasattr(torch_npu._C, "_construct_storage_from_data_pointer")
             and not use_cann_megamoe(vllm_config)
         )
@@ -552,7 +554,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
                     groups = tensor.shape[0]
                     storage = tensor.untyped_storage()
                     if (
-                        tensor.storage_offset() or storage.nbytes() != tensor.nbytes
+                        tensor.storage_offset()
+                        or storage.nbytes() != tensor.nbytes
                         or tensor.stride(0) != tensor.numel() // groups
                     ):
                         raise ValueError(f"HY4 EPLB requires complete contiguous expert slots for {name}")

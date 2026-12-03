@@ -56,3 +56,26 @@ def remap_checkpoint_experts(weights, maps):
                 raise ValueError(f"Invalid packed expert shape for {name}: {value.shape}")
             for logical, slot in enumerate(inverse):
                 yield f"{prefix}.{slot}.{leaf}", value[logical]
+
+
+def get_worker_placement(worker):
+    from vllm.distributed import get_ep_group, get_pp_group
+
+    runner = worker.model_runner
+    parallel = runner.parallel_config
+    ep = get_ep_group()
+    if (
+        runner.model_config.hf_text_config.model_type != "hy_v4_flash"
+        or not parallel.enable_eplb
+        or parallel.eplb_config.num_redundant_experts
+        or parallel.data_parallel_size * parallel.tensor_parallel_size != ep.world_size
+    ):
+        raise ValueError("Expected HY4 dynamic EPLB with TP * DP = EP and zero redundancy")
+    state = runner.eplb.state.model_states[runner.model_config.compute_hash()]
+    pp = get_pp_group()
+    return {
+        "rank": pp.rank_in_group * ep.world_size + ep.rank_in_group,
+        "world_size": pp.world_size * ep.world_size,
+        "local": state.model.num_local_physical_experts,
+        "physical_to_logical": state.physical_to_logical_map.tolist(),
+    }

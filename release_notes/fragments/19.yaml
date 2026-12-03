@@ -1,0 +1,8 @@
+pr: 19
+entries:
+  - category: feature
+    text: >-
+      HY4 Flash supports dynamic expert load balancing with Model Runner V2 using
+      --enable-eplb. A zero-redundancy expert placement can also be exported and
+      reused with additional_config.eplb_config.expert_map_path.
+    hardware: [A5]

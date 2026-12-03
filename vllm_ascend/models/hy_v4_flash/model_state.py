@@ -377,8 +377,11 @@ class FlashModelState(AscendModelState):
                 return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
         metadata = super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
         if (
-            self._eplb_local_prefill and metadata and cudagraph_mode == CUDAGraphMode.NONE
-            and not input_batch.is_dummy and not self.kvpp_is_dummy_run
+            self._eplb_local_prefill
+            and metadata
+            and cudagraph_mode == CUDAGraphMode.NONE
+            and not input_batch.is_dummy
+            and not self.kvpp_is_dummy_run
             and input_batch.num_tokens == input_batch.num_tokens_after_padding
         ):
             # The AllGather dispatcher sees these same real rows on each TP rank.

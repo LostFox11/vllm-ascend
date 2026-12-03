@@ -66,9 +66,7 @@ def test_pipeline_rejects_unsupported_execution_modes(unsupported):
     text = SimpleNamespace(validate_flash_config=lambda: None, enable_ihc=unsupported != "no_ihc")
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=text, enforce_eager=unsupported != "graph"),
-        parallel_config=SimpleNamespace(
-            pipeline_parallel_size=2, use_sequence_parallel_moe=True
-        ),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2, use_sequence_parallel_moe=True),
         kv_transfer_config=SimpleNamespace(kv_role="kv_consumer" if unsupported == "decode" else "kv_producer"),
         speculative_config=object() if unsupported == "speculative" else None,
     )
@@ -159,9 +157,11 @@ def test_flash_loads_and_audits_every_local_expert_replica(packed):
 
     routed.w2_weight.weight_loader = load
     values = torch.tensor([[[10.0]], [[20.0]]])
-    weights = [("mlp.experts.down_proj.weight", values)] if packed else [
-        (f"mlp.experts.{index}.down_proj.weight", value) for index, value in enumerate(values)
-    ]
+    weights = (
+        [("mlp.experts.down_proj.weight", values)]
+        if packed
+        else [(f"mlp.experts.{index}.down_proj.weight", value) for index, value in enumerate(values)]
+    )
     assert backbone.load_weights(weights) == {"mlp.experts.routed_experts.w2_weight"}
     backbone.verify_loaded_parts()
     assert routed.w2_weight.flatten().tolist() == [20.0, 10.0]

@@ -360,6 +360,7 @@ def test_eplb_recording_preserves_order_and_source_eligibility(
         num_local_experts=1,
         dp_group=SimpleNamespace(all_gather=lambda rows, dim: torch.cat([rows, torch.zeros_like(rows)])),
     )
+    monkeypatch.setattr("vllm_ascend.ops.fused_moe.prepare_finalize.get_dynamic_mx_quant_scale_alg", lambda: 0)
     prepare = PrepareAndFinalizeWithAllGather(config)
     gather_mask = prepare.all_gather_eplb_mask
 
@@ -402,6 +403,7 @@ def test_eplb_recording_preserves_order_and_source_eligibility(
     )
     layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
     layer.router = SimpleNamespace(eplb_state=state)
+    layer._can_pack_dp_topk = False
     layer._use_v2_model_runner = True
     layer.enable_npugraph_ex_static_kernel = False
     layer.moe_config = config
