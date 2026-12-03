@@ -1156,6 +1156,17 @@ class AscendHYV4FlashAttention(DecodeAttentionMixin, EagerAttentionMixin, nn.Mod
 
     @staticmethod
     def _gather(cache, block_table, block_size, positions, columns: slice):
+        start, end, step = columns.indices(cache.shape[-1])
+        if (
+            cache.device.type == "npu" and cache.dtype == torch.uint8 and cache.ndim == 2
+            and cache.is_contiguous() and cache.storage_offset() % 4 == 0 and cache.shape[-1] % 4 == 0
+            and step == 1 and 0 < end - start <= 1024 and start % 4 == end % 4 == 0
+            and positions.is_contiguous() and block_table.stride(-1) == 1
+            and (block_table.ndim == 1 or (block_table.ndim == positions.ndim == 2))
+        ):
+            from .cache import gather_paged_field
+
+            return gather_paged_field(cache, block_table, positions, block_size, start, end)
         # Gather from dense rows before slicing fields. A column slice of the
         # full cache can cause torch-npu to materialize every page for each read.
         pages = positions // block_size
