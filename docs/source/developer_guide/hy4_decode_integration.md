@@ -101,3 +101,24 @@ set output length to one and retain raw TTFT. For pure Decode, warm the prefix
 through P, retain the P-to-D route, then measure steady-state ITL at the
 requested concurrency. Pin P and D to the same revision and record graph
 replay and the optimized operator paths actually executed.
+
+### Decode fusion candidate (2026-12-04)
+
+This candidate ports the PR23 rotary packing, IndexPool preparation and compact
+C8 metadata/read optimizations onto PR24524 `248339bb`, paired with vLLM
+`65ada0c4`. It also delays the Engram join until input preparation and skips empty
+graph-update work while preserving replay and exception cleanup. Routed MoE
+retains its guarded clamped SwiGLU/MX quantization path. Dense and shared FFNs
+retain the upstream implementation after the added integration regressed the
+measured workload. The C8 compatibility path retains upstream per-request reads.
+Ordinary LightningIndexerV2 remains in use; QuantLightningIndexerV2 is not added.
+
+The preceding run08 candidate completed 128/128 requests at 1083.955 token/s
+(mean TPOT 26.4 ms) on four Ascend 950PR devices: TP1/DP4/EP4, DFly5, FP8 KV,
+C32, 131093 input tokens including the template and 1024 output tokens, using
+real Prefill KV replay. The all-fusion run06 measured 1016.0305 token/s under
+the same fixed configuration. These are single-run observations; the cleanup
+here restores the upstream C8 compatibility reader and removes unused code.
+No end-to-end performance result is claimed for that final cleanup. Profiling
+and per-step observation hooks were disabled. Full-model dataset accuracy,
+mixed batches and other parallel configurations still require validation.

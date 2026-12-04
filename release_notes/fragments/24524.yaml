@@ -22,6 +22,8 @@ entries:
       It shares compatible Q/KV projection inputs, widens native C8 attention
       head groups and reuses repeated Engram rows on mapped BF16 weights.
       Eligible DP Prefill ranks select experts before gathering routing data.
+      Eligible Decode batches reduce rotary packing, IndexPool and compact C8
+      metadata preparation overhead and overlap Engram lookup with input preparation.
     model: hy4-flash
     hardware:
       - 950DT

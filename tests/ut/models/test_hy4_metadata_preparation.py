@@ -4,14 +4,15 @@
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
 import pytest
 import torch
-
-from vllm_ascend.models.hy_v4_flash import attention_metadata as metadata
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -21,6 +22,20 @@ def definition(file, names, namespace):
     nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names]
     exec(compile(ast.Module(body=nodes, type_ignores=[]), file, "exec"), namespace)
     return namespace
+
+
+ns = definition(
+    "attention_metadata.py",
+    ["flash_metadata_batch", "flash_request_fields"],
+    {
+        "torch": torch,
+        "dataclass": dataclass,
+        "contextmanager": contextmanager,
+        "_metadata_batch_fields": ContextVar("test_metadata_fields", default=None),
+    },
+)
+definition("attention_metadata.py", ["FlashAttentionMetadata"], ns)
+fields, scope = ns["flash_request_fields"], ns["flash_metadata_batch"]
 
 
 @pytest.mark.parametrize("n", [0, 1, 8, 32])
@@ -42,11 +57,11 @@ def test_fields_match_original_and_groups_remain_independent(n, precise, mask):
         tuple(not x for x in prefill) if precise else (),
         prefill,
     )
-    with metadata.flash_metadata_batch():
-        results = [metadata.flash_request_fields(meta, precise) for _ in range(7)]
+    with scope():
+        results = [fields(meta, precise) for _ in range(7)]
         assert all(x == expected and x is results[0] for x in results)
         groups = [
-            metadata.FlashAttentionMetadata(
+            ns["FlashAttentionMetadata"](
                 results[i][0],
                 results[i][1],
                 torch.tensor([i]),
@@ -59,11 +74,11 @@ def test_fields_match_original_and_groups_remain_independent(n, precise, mask):
         assert len({id(x) for x in groups}) == 7
         assert [x.block_table.item() for x in groups] == list(range(7))
         assert [x.slot_mapping.item() for x in groups] == list(range(1, 8))
-    assert metadata._metadata_batch_fields.get() is None
+    assert ns["_metadata_batch_fields"].get() is None
     # Same buffers contain the next batch: old values must never survive the scope.
     meta.seq_lens_cpu.add_(1)
-    with metadata.flash_metadata_batch():
-        assert metadata.flash_request_fields(meta, precise)[1] == tuple(meta.seq_lens_cpu.tolist())
+    with scope():
+        assert fields(meta, precise)[1] == tuple(meta.seq_lens_cpu.tolist())
 
 
 def test_distinct_sources_and_request_counts_do_not_alias():
@@ -75,21 +90,21 @@ def test_distinct_sources_and_request_counts_do_not_alias():
     )
     b = SimpleNamespace(**vars(a))
     b.seq_lens_cpu = torch.tensor([30, 40])
-    with metadata.flash_metadata_batch():
-        assert metadata.flash_request_fields(a, True)[1] == (10, 20)
-        assert metadata.flash_request_fields(b, True)[1] == (30, 40)
+    with scope():
+        assert fields(a, True)[1] == (10, 20)
+        assert fields(b, True)[1] == (30, 40)
         b.num_reqs = 1
-        assert metadata.flash_request_fields(b, True)[1] == (30,)
+        assert fields(b, True)[1] == (30,)
 
 
 def test_nested_and_failed_scopes_reset():
-    with metadata.flash_metadata_batch():
-        outer = metadata._metadata_batch_fields.get()
-        with pytest.raises(RuntimeError), metadata.flash_metadata_batch():
-            assert metadata._metadata_batch_fields.get() is not outer
+    with scope():
+        outer = ns["_metadata_batch_fields"].get()
+        with pytest.raises(RuntimeError), scope():
+            assert ns["_metadata_batch_fields"].get() is not outer
             raise RuntimeError("metadata failure")
-        assert metadata._metadata_batch_fields.get() is outer
-    assert metadata._metadata_batch_fields.get() is None
+        assert ns["_metadata_batch_fields"].get() is outer
+    assert ns["_metadata_batch_fields"].get() is None
 
 
 def test_download_dependency_runs_off_caller_and_precedes_lookup():
@@ -133,3 +148,59 @@ def test_download_failure_does_not_read_host_hashes():
     )["_lookup_engram_rows_after_download"]
     with pytest.raises(RuntimeError, match="D2H failed"):
         worker(Download(), None, ())
+
+
+@pytest.mark.parametrize("tokens", [1, 3, 8, 32])
+def test_pending_rows_keep_exact_cpu_values_across_batches(tokens):
+    """Exercise the real ticket with CPU copies and a CPU scatter stand-in."""
+    layers, heads, dim = 4, 2, 16
+    shape = (tokens, heads, dim)
+    size = layers * tokens * heads * dim
+    events = []
+    workspace = SimpleNamespace(
+        row_host=torch.empty(size, dtype=torch.bfloat16),
+        row_device=torch.empty(size, dtype=torch.bfloat16),
+        consumed=SimpleNamespace(record=lambda stream: events.append(("consumed", stream))),
+        pending=False,
+    )
+    outputs = tuple(torch.empty(shape, dtype=torch.float32) for _ in range(layers))
+
+    def scatter(source, rows):
+        for source_layer, output in zip(source, rows, strict=True):
+            output.copy_(source_layer.float())
+        events.append("scatter")
+        return True
+
+    ticket_cls = definition(
+        "model_state.py",
+        ["_PendingEngramRows"],
+        {
+            "NUM_LAYERS": layers,
+            "scatter_engram_rows": scatter,
+            "torch": SimpleNamespace(npu=SimpleNamespace(current_stream=lambda device: "caller")),
+        },
+    )["_PendingEngramRows"]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for batch in range(2):
+            values = ((torch.arange(size, dtype=torch.float32) - size / 2) / 3 + batch * 100).bfloat16()
+            ready, release = Event(), Event()
+
+            def lookup(ready, release, values):
+                ready.set()
+                assert release.wait(3)
+                workspace.row_host.copy_(values)
+
+            future = pool.submit(lookup, ready, release, values)
+            try:
+                assert ready.wait(3)
+                ticket = ticket_cls(future, workspace, outputs, size, shape)
+                assert not future.done()
+                release.set()
+                ticket.finish()
+                reference = values.view(layers, *shape).float()
+                for actual, expected in zip(outputs, reference, strict=True):
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                assert events[-2:] == ["scatter", ("consumed", "caller")]
+                assert workspace.pending
+            finally:
+                release.set()

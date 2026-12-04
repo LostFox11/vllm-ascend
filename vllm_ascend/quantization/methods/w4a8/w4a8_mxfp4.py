@@ -186,6 +186,15 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             from vllm_ascend.models.hy_v4_flash.config import uses_prefill_ops
 
             self.fused_clamped_silu = uses_prefill_ops(vllm_config)
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        limit = getattr(text_config, "swiglu_limit", 0.0) or 0.0
+        self.decode_fused_clamped_silu = (
+            getattr(text_config, "model_type", None) == "hy_v4_flash"
+            and transfer is not None
+            and transfer.kv_role == "kv_consumer"
+            and self.group_size == 32
+            and float(torch.tensor(limit, dtype=torch.bfloat16, device="cpu")) == limit
+        )
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
 
     def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
@@ -475,6 +484,23 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             hidden_states = self.apply_gmm1(mlp_compute_input)
             return self._apply_clamped_silu_quant(mlp_compute_input, hidden_states)
 
+        if (
+            getattr(self, "decode_fused_clamped_silu", False)
+            and mlp_compute_input.activation == MoEActivation.SILU
+            and mlp_compute_input.swiglu_limit > 0
+        ):
+            hidden_states = self.apply_gmm1(mlp_compute_input)
+            quantized, scale = torch_npu.npu_swiglu_mx_quant(
+                hidden_states,
+                activate_left=True,
+                swiglu_mode=2,
+                clamp_limit=mlp_compute_input.swiglu_limit,
+                glu_alpha=1.0,
+                glu_bias=0.0,
+                dst_type=torch.float8_e4m3fn,
+                scale_alg=0,
+            )
+            return quantized, maybe_normalize_mxfp_scale_layout(scale)
         hidden_states = mlp_compute_input.hidden_states
         hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
         layer = mlp_compute_input.layer
