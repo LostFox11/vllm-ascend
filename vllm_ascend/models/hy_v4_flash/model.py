@@ -26,7 +26,13 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_sh
 from .attention import AscendHYV4FlashAttention, FlashAttentionBackend
 from .attention_metadata import get_flash_attention_metadata
 from .attention_ops import is_prefill_batch
-from .config import has_cann_prefill_operators, is_decode_consumer, uses_eager_prefill_fusions, uses_prefill_ops
+from .config import (
+    has_cann_prefill_operators,
+    is_decode_consumer,
+    uses_decode_fusions,
+    uses_eager_prefill_fusions,
+    uses_prefill_ops,
+)
 from .engram import FlashEngram, FlashNgramHashState
 from .ihc import FlashHCHeadLayer, FlashHCLayer
 from .moe import AscendFlashMoE
@@ -166,8 +172,10 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
         self.defer_reduction = False
         self.ihc_attn_boundary = self.ihc_mlp_boundary = None
         parallel = vllm_config.parallel_config
+        self._use_mega_mhc_decode = uses_decode_fusions(vllm_config)
+        self._use_mega_mhc_prefill = uses_eager_prefill_fusions(vllm_config)
         self._use_mega_mhc = (
-            uses_eager_prefill_fusions(vllm_config)
+            (self._use_mega_mhc_prefill or self._use_mega_mhc_decode)
             and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
             and config.enable_ihc
             and config.hidden_size == 3072
@@ -288,22 +296,30 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
             self.hc_mlp_layer.hc_pre,
             self.post_attention_layernorm,
         )
-        logger.info_once("HYV4 Prefill uses CANN MegaMHC for the attention-to-MLP boundary.")
+        logger.info_once("HYV4 Flash uses CANN MegaMHC for the attention-to-MLP boundary.")
         return self.mlp(hidden_states), residual, post_gates
 
-    def _has_mega_mhc_prefill(self):
+    def _has_mega_mhc_batch(self):
         if self.sequence_parallel or self._mega_mhc_params is None:
             return False
-        return is_prefill_batch(get_flash_attention_metadata(self.self_attn.layer_name))
+        meta = get_flash_attention_metadata(self.self_attn.layer_name)
+        if (
+            getattr(self, "_use_mega_mhc_decode", False)
+            and meta is not None
+            and meta.decode_seq_lens is not None
+            and not is_prefill_batch(meta)
+        ):
+            return True
+        return getattr(self, "_use_mega_mhc_prefill", False) and is_prefill_batch(meta)
 
     def _can_use_mega_mhc(self, hidden_states):
         return (
             hidden_states.ndim == 3
-            and hidden_states.shape[0] >= 2048
+            and hidden_states.shape[0] >= (1 if getattr(self, "_use_mega_mhc_decode", False) else 2048)
             and hidden_states.shape[1:] == (4, 3072)
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.is_contiguous()
-            and self._has_mega_mhc_prefill()
+            and self._has_mega_mhc_batch()
         )
 
     def _forward_ihc(self, positions, hidden_states):
@@ -496,8 +512,9 @@ class AscendHYV4FlashModel(HYV4FlashModel):
             hashes = self._prepare_engram_hashes(input_ids, lookback_token_ids, layer_name)
         cross_layer_mega_mhc = (
             not self.pipeline_parallel
-            and hidden.shape[0] >= 2048
-            and self.layers[self.start_layer]._has_mega_mhc_prefill()
+            and hidden.shape[0]
+            >= (1 if getattr(self.layers[self.start_layer], "_use_mega_mhc_decode", False) else 2048)
+            and self.layers[self.start_layer]._has_mega_mhc_batch()
         )
         pending = None
         for layer_index in range(self.start_layer, self.end_layer):
@@ -516,7 +533,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                     layer.hc_attn_layer.hc_pre,
                     layer.input_layernorm,
                 )
-                logger.info_once("HYV4 Prefill uses cross-layer CANN MegaMHC boundaries.")
+                logger.info_once("HYV4 Flash uses cross-layer CANN MegaMHC boundaries.")
             elif cross_layer_mega_mhc and layer._can_use_mega_mhc(hidden):
                 attention = layer._prepare_mega_mhc_attention(hidden)
             else:
