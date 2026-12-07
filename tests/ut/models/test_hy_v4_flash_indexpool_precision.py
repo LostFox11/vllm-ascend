@@ -22,7 +22,8 @@ def test_prefill_indexer_scores_local_rows_at_their_causal_boundary(monkeypatch,
     shard_rows = rows // tp_size
     shard = slice(rank * shard_rows, (rank + 1) * shard_rows)
 
-    def score(q, w, pool, visible, stream):
+    def score(q, w, pool, visible, stream, ratio=compressed_indexer.RATIO, budget=compressed_indexer.BUDGET):
+        assert ratio == compressed_indexer.RATIO and budget == compressed_indexer.BUDGET
         assert torch.equal(q, query[shard]) and torch.equal(w, weights[shard])
         assert visible == first_visible + shard.stop - 16
         return ids[shard], (visible - 1) // compressed_indexer.RATIO, None
@@ -65,7 +66,8 @@ def test_prefill_lic8_keeps_local_scoring_when_tp_sharding_is_unavailable(
     query, weights = torch.empty(rows), torch.empty(rows)
     ids = torch.zeros(rows, compressed_indexer.BUDGET, dtype=torch.int32)
 
-    def score(q, w, pool, visible, stream):
+    def score(q, w, pool, visible, stream, ratio=compressed_indexer.RATIO, budget=compressed_indexer.BUDGET):
+        assert ratio == compressed_indexer.RATIO and budget == compressed_indexer.BUDGET
         assert q is query and w is weights
         assert visible == first_visible + rows - 16
         return ids, (visible - 1) // compressed_indexer.RATIO, None

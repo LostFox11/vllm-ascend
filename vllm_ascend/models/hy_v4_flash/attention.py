@@ -73,7 +73,7 @@ from .config import (
     uses_eager_prefill_fusions,
     uses_prefill_ops,
 )
-from .indexpool_ops import BUDGET, INDEX_DIM, RATIO
+from .indexpool_ops import INDEX_DIM
 
 logger = init_logger_ascend(__name__)
 
@@ -121,7 +121,8 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         self.kv_width = self.latent_dim + self.rope_dim
         self.use_fp8_cache = vllm_config.cache_config.cache_dtype == "fp8"
         has_fused_ops = self.use_cann_prefill or HAS_TRITON
-        use_a5_c8 = has_fused_ops and self.use_fp8_cache and get_ascend_device_type() is AscendDeviceType.A5
+        is_a5 = get_ascend_device_type() is AscendDeviceType.A5
+        use_a5_c8 = has_fused_ops and self.use_fp8_cache and is_a5
         parallel = vllm_config.parallel_config
         tp2_pipeline_li = (
             parallel.tensor_parallel_size == 2
@@ -144,9 +145,17 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         self.fuse_c8_write = use_a5_c8
         self.fuse_c8_qk = use_a5_c8 and not reuse_target and (self.latent_dim, self.rope_dim) == (512, 64)
         self.fuse_c8_prefill_window = self.use_cann_prefill and self.fuse_c8_qk
+        index_ratio = config.compressed_indexer_compress_ratio
+        index_budget = config.compressed_indexer_group_topk - 1
+        c8_index_geometry = (
+            0 < index_ratio <= 128 and (index_ratio & (index_ratio - 1)) == 0
+            and 0 < index_budget <= 2048
+        )
         self.use_c8_prefill_li = (
             self.use_cann_prefill
-            and self.fuse_c8_qk
+            and is_a5
+            and not self.is_window_layer
+            and c8_index_geometry
             # IndexPool projections and its complete key history are replicated
             # across TP ranks. The main attention's local head count is separate.
             and (parallel.tensor_parallel_size == 1 or parallel.prefill_context_parallel_size == 1)
@@ -290,11 +299,12 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         )
         self.use_c8_decode_li = (
             requested_decode_li
-            and self.decode_data_fusions
-            and self.fuse_indexpool_select
+            and is_a5
+            and self.native_decode_attention
+            and HAS_TRITON
             and self.incremental_index_pool
             and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
-            and (self.indexer.num_heads, self.indexer.ratio, self.indexer.budget) == (16, RATIO, BUDGET)
+            and c8_index_geometry
             and has_cann_prefill_operators("quant_lightning_indexer", "quant_lightning_indexer_metadata")
         )
         if requested_decode_li and not self.use_c8_decode_li:

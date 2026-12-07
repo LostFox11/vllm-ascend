@@ -10,12 +10,17 @@ pytest.importorskip("cann_ops_transformer")
 from vllm_ascend.device.device_config import is_950  # noqa: E402
 from vllm_ascend.hisparse.c8 import dequantize_c8_rows  # noqa: E402
 from vllm_ascend.models.hy_v4_flash.attention_ops import attend_compact_c8  # noqa: E402
-from vllm_ascend.models.hy_v4_flash.compressed_indexer import pack_c8_li_rows  # noqa: E402
+from vllm_ascend.models.hy_v4_flash.compressed_indexer import (  # noqa: E402
+    pack_c8_li_rows,
+    prepare_tail,
+    select_many_c8,
+)
 from vllm_ascend.models.hy_v4_flash.indexpool_ops import (  # noqa: E402
     copy_pool_keys,
     refresh_pages,
     select_pages,
     select_pool_candidates,
+    supports_c8_page_layout,
     write_pages,
     write_pool_scores,
 )
@@ -124,7 +129,7 @@ def test_paged_indexer_replays_short_long_reused_and_updated_pages(batch):
             assert torch.equal(actual[i].sort(-1).values, expected.sort(-1).values)
 
 
-@pytest.mark.parametrize("batch,queries", [(1, 1), (2, 6), (8, 6)])
+@pytest.mark.parametrize("batch,queries", [(1, 1), (2, 6), (8, 6), (2, 7)])
 def test_lic8_pages_preserve_transferred_keys_across_graph_replays(batch, queries):
     page_size = 64
     groups_per_page = 16
@@ -246,3 +251,72 @@ def test_gather_paged_field_matches_dense_rows(rows, per_request):
         expected = dense[:, start:end].reshape(*shape, end - start)
         actual = AscendHYV4FlashAttention._gather(cache, table, 64, positions, slice(start, end))
         assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("ratio,budget,heads", [(2, 127, 16), (8, 31, 32), (16, 15, 16)])
+def test_lic8_configured_geometry_with_bf16_main_cache(ratio, budget, heads):
+    page_size, queries = max(64, ratio * 16), 7
+    if ratio > 4:
+        assert not supports_c8_page_layout(64, ratio)
+    assert supports_c8_page_layout(page_size, ratio)
+    groups_per_page = page_size // ratio
+    blocks = 32
+    groups = blocks * groups_per_page
+    table = torch.randperm(blocks, device="npu", dtype=torch.int32).unsqueeze(0)
+    cache = torch.zeros(blocks * page_size, 768, device="npu", dtype=torch.bfloat16)
+    keys = torch.zeros(groups, 128, device="npu", dtype=torch.bfloat16)
+    keys[:, 0] = torch.arange(groups, device="npu") % 16
+    copy_pool_keys(cache, table[0], keys, 0, page_size, ratio, write=True)
+    saved = cache.clone()
+    shape = (blocks, groups_per_page, 1)
+    pages = torch.zeros((*shape, 128), device="npu", dtype=torch.float8_e4m3fn)
+    scales = torch.ones(shape, device="npu", dtype=torch.float32)
+    refresh_pages(cache, pages, table[0], page_size, groups * ratio, scales=scales, ratio=ratio)
+    logical_keys = (pages.float() * scales.unsqueeze(-1))[table[0].long()].reshape_as(keys)
+    assert torch.equal(logical_keys, keys.float())
+    assert torch.equal(cache, saved)
+
+    visible = torch.tensor([[399, 400, 401, 402, 403, 404, -1]], device="npu")
+    query = torch.zeros(queries, heads, 128, device="npu")
+    query[..., 0] = 1
+    weights = torch.ones(queries, heads, device="npu")
+
+    def select():
+        return select_pages(query, weights, pages, table, visible, groups, scales=scales, ratio=ratio, budget=budget)
+
+    select()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        actual = select()
+    for start in (399, 403, 513):
+        visible[0, :6].copy_(torch.arange(start, start + 6, device="npu"))
+        graph.replay()
+        expected = select()
+        assert torch.equal(actual, expected)
+        assert (actual[0, -1] == -1).all()
+        for position, row in zip(range(start, start + 6), actual[0, :6].cpu().tolist(), strict=True):
+            first = position // ratio * ratio
+            assert row[-ratio:] == [token if token <= position else -1 for token in range(first, first + ratio)]
+            history = row[:-ratio]
+            assert len(set(history)) == budget * ratio
+            assert all(0 <= token < first for token in history)
+
+
+@pytest.mark.parametrize("ratio,budget", [(4, 511), (2, 127)])
+def test_prefill_indexer_uses_configured_group_geometry(ratio, budget):
+    rows = 512
+    first = 4097
+    pool = torch.zeros((first + rows) // ratio, 128, device="npu", dtype=torch.bfloat16)
+    pool[:, 0] = torch.arange(pool.shape[0], device="npu") % 16
+    query = torch.zeros(rows, 16, 128, device="npu", dtype=torch.bfloat16)
+    query[..., 0] = 1
+    weights = torch.ones(rows, 16, device="npu")
+    positions = torch.arange(first, first + rows, dtype=torch.int64, device="npu")
+    tail = prepare_tail(positions, ratio)
+    selected = select_many_c8(
+        query, weights, pack_c8_li_rows(pool), first + 16, tail=tail, ratio=ratio, budget=budget
+    )
+    assert selected.shape == (rows, (budget + 1) * ratio)
+    assert torch.equal(selected[:, -ratio:], tail)
+    history = selected[:, :-ratio]
+    assert ((history >= 0) & (history < (positions // ratio * ratio)[:, None])).all()
