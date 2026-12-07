@@ -178,6 +178,8 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                 out[:num_tokens].copy_(value)
                 return out
         query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
+        if layer.use_c8_decode_li and block_size != 64:
+            logger.info_once("HYV4 Flash uses BF16 IndexPool scoring for physical KV page size %d.", block_size)
         if (
             layer.use_pd_decode
             and layer.use_fp8_cache
@@ -189,11 +191,11 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
             and cache.device.type == "npu"
             and layer.decode_index_pages is None
         ):
-            layer.decode_index_pages = torch.zeros(
-                (cache.shape[0] // block_size, block_size // layer.indexer.ratio, 1, INDEX_DIM),
-                dtype=torch.bfloat16,
-                device=cache.device,
-            )
+            shape = (cache.shape[0] // block_size, block_size // layer.indexer.ratio, 1)
+            dtype = torch.float8_e4m3fn if layer.use_c8_decode_li else torch.bfloat16
+            layer.decode_index_pages = torch.zeros((*shape, INDEX_DIM), dtype=dtype, device=cache.device)
+            if layer.use_c8_decode_li:
+                layer.decode_index_scales = torch.ones(shape, dtype=torch.float32, device=cache.device)
         if full_graph:
             _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out)
             return out
@@ -203,9 +205,17 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
         if layer.decode_index_pages is not None:
             from .indexpool_ops import refresh_pages
 
+            scales = layer.decode_index_scales
             for request, length in enumerate(meta.seq_lens):
-                if meta.query_start_loc[request + 1] > meta.query_start_loc[request]:
-                    refresh_pages(cache, layer.decode_index_pages, meta.block_table[request], block_size, length)
+                # Mooncake leaves a prompt token for the consumer to replay.
+                # Seed derived pages here after import, then write only newly
+                # completed groups in eager Decode and captured Decode.
+                if meta.query_start_loc[request + 1] > meta.query_start_loc[request] and (
+                    scales is None or not meta.prefill_reqs or meta.prefill_reqs[request]
+                ):
+                    refresh_pages(
+                        cache, layer.decode_index_pages, meta.block_table[request], block_size, length, scales=scales
+                    )
         if index_stream is not None:
             main_stream.wait_stream(index_stream)
             for projection in projected_index:
@@ -674,7 +684,12 @@ def _attend_eager(
                                 if li_c8_pool is None:
                                     li_c8_pool = compressed_indexer.pack_c8_li_rows(li_cache)
                                 selected = compressed_indexer.select_many_c8(
-                                    index_query[lo:end], index_weight[lo:end], li_c8_pool, visible_len, tail=tail
+                                    index_query[lo:end],
+                                    index_weight[lo:end],
+                                    li_c8_pool,
+                                    visible_len,
+                                    tail=tail,
+                                    tp_shard=layer.shard_prefill_li,
                                 )
                                 logger.info_once("HYV4 Prefill uses the CANN C8 Lightning Indexer.")
                             else:
@@ -859,6 +874,25 @@ def _attend_decode_request(
     table = meta.block_table[request]
     if layer.indexer is None:
         selected = window_candidates(visible, min(layer.window, layer.max_model_len))
+    elif (
+        layer.decode_index_scales is not None
+        and count <= BATCH_VERIFY_MAX_QUERIES
+        and (seq_len - 1) // layer.indexer.ratio > layer.indexer.budget
+        and index_query.is_contiguous()
+        and index_weight.is_contiguous()
+    ):
+        from .indexpool_ops import select_pages
+
+        selected = select_pages(
+            index_query[start:stop],
+            index_weight[start:stop],
+            layer.decode_index_pages,
+            table.unsqueeze(0),
+            visible.unsqueeze(0),
+            layer.max_model_len // layer.indexer.ratio,
+            scales=layer.decode_index_scales,
+        )[0]
+        logger.info_once("HYV4 Flash uses paged C8 LightningIndexerV2 for Decode.")
     elif (seq_len - 1) // layer.indexer.ratio > layer.indexer.budget:
         ratio = layer.indexer.ratio
         groups = seq_len // ratio
@@ -1024,6 +1058,8 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and layer.max_model_len > (layer.indexer.budget + 1) * layer.indexer.ratio
     )
     use_paged_pool = False
+    page_scales = layer.decode_index_scales
+    use_c8_pages = page_scales is not None and num_queries <= BATCH_VERIFY_MAX_QUERIES
     if score_groups:
         index_query, index_weight = layer.indexer.encode_queries(
             hidden[:num_tokens],
@@ -1036,12 +1072,15 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             and layer.incremental_index_pool
             and (layer.use_pd_decode or layer.local_heads == BATCH_VERIFY_SPARSE_SHAPE[0])
             and (
-                num_queries,
-                layer.indexer.num_heads,
-                layer.indexer.ratio,
-                layer.indexer.budget,
+                use_c8_pages
+                or (
+                    num_queries,
+                    layer.indexer.num_heads,
+                    layer.indexer.ratio,
+                    layer.indexer.budget,
+                )
+                == PAGED_POOL_DECODE_SHAPE
             )
-            == PAGED_POOL_DECODE_SHAPE
             and cache.device.type == "npu"
             and meta.block_table.stride(-1) == 1
             and index_query.is_contiguous()
@@ -1054,6 +1093,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and layer.ops is triton_ops
         and cache.shape[-1] % torch.int32.itemsize == 0
         and layer.local_heads == 32
+        and num_queries == BATCH_VERIFY_MAX_QUERIES
         and query.shape[-1] == 576
         and (layer.indexer.budget + 1) * layer.indexer.ratio == 2048
     )
@@ -1061,6 +1101,8 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         logger.info_once("HYV4 Flash batches sparse Decode attention across requests.")
     batched_selected = None
     if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops:
+        from .indexpool_ops import prepare_paged_indexpool_selection, select_pages
+
         logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")
         if batch_size == 8:
             logger.info_once("HYV4 Flash batches Decode IndexPool selection for eight requests.")
@@ -1091,11 +1133,17 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                     scores[request],
                 )
         if layer.decode_index_pages is not None:
-            from .indexpool_ops import select_pages
-
             parts = []
             for requests in _request_tiles(batch_size):
                 slots = slice(requests.start * num_queries, requests.stop * num_queries)
+                options = {}
+                if use_c8_pages:
+                    state_key = ("c8_paged_indexpool", requests.start, requests.stop, max_groups)
+                    state = geometry.get(state_key)
+                    if state is None:
+                        state = prepare_paged_indexpool_selection(logical[requests], max_groups, quantized=True)
+                        geometry[state_key] = state
+                    options = {"scales": page_scales, "selection_state": state}
                 parts.append(
                     select_pages(
                         index_query[slots],
@@ -1104,10 +1152,14 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                         meta.block_table[requests],
                         logical[requests],
                         max_groups,
+                        **options,
                     )
                 )
             batched_selected = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
-            logger.info_once("HYV4 Flash uses paged CANN LightningIndexerV2 for Decode verification.")
+            if use_c8_pages:
+                logger.info_once("HYV4 Flash uses paged C8 LightningIndexerV2 for Decode.")
+            else:
+                logger.info_once("HYV4 Flash uses paged CANN LightningIndexerV2 for Decode verification.")
         else:
             batched_selected = select_pool_candidates(
                 scores.flatten(0, 1), logical.flatten(), max_groups, ratio, budget
@@ -1256,8 +1308,10 @@ def _update_decode_pool(layer, cache, table, block_size, seq_len, num_queries, p
     history = history.masked_fill(history >= end * ratio, 0)
     raw, key_pos = layer._read_index_rows(cache, table, block_size, history, position_ndim)
     keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True)
-    layer.ops.copy_pool_keys(cache, table, keys, first, block_size, ratio, write=True, end_group=end)
-    if layer.decode_index_pages is not None:
+    scales = layer.decode_index_scales
+    sidecar = {"c8_pages": (layer.decode_index_pages, scales)} if scales is not None else {}
+    layer.ops.copy_pool_keys(cache, table, keys, first, block_size, ratio, write=True, end_group=end, **sidecar)
+    if layer.decode_index_pages is not None and scales is None:
         from .indexpool_ops import write_pages
 
         write_pages(keys, layer.decode_index_pages, table, first, end, block_size)

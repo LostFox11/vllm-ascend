@@ -45,6 +45,8 @@ def _copy_pool_keys(
     cache,
     block_table,
     keys,
+    pages,
+    scales,
     first_group,
     num_groups,
     end_group,
@@ -57,6 +59,7 @@ def _copy_pool_keys(
     WRITE: tl.constexpr,
     DEVICE_START: tl.constexpr,
     DEVICE_END: tl.constexpr,
+    WRITE_C8: tl.constexpr,
 ):
     row = tl.program_id(0) * GROUPS + tl.arange(0, GROUPS)
     lane = tl.arange(0, WIDTH)
@@ -71,18 +74,26 @@ def _copy_pool_keys(
     if WRITE:
         values = tl.load(keys + key_address, mask=mask, other=0)
         tl.store(cache + address, values, mask=mask)
+        if WRITE_C8:
+            page_groups = BLOCK_SIZE // RATIO
+            block = tl.load(block_table + group // page_groups, live, 0).to(tl.int64)
+            target = block * page_groups + group % page_groups
+            _store_c8_rows(values, pages, scales, target, lane, live, WIDTH)
     else:
         values = tl.load(cache + address, mask=mask, other=0).to(tl.float32)
         tl.store(keys + key_address, values, mask=row[:, None] < num_groups)
 
 
-def copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, *, write, end_group=None):
+def copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, *, write, end_group=None, c8_pages=None):
     # The rounded E4M3 values have power-of-two row scales and fit exactly in BF16.
     cache = cache.view(torch.bfloat16)
+    pages, scales = c8_pages if c8_pages is not None else (None, None)
     _copy_pool_keys[(triton.cdiv(keys.shape[0], _GROUPS_PER_PROGRAM),)](
         cache,
         block_table,
         keys,
+        pages,
+        scales,
         first_group,
         keys.shape[0],
         end_group,
@@ -95,22 +106,58 @@ def copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, *, 
         write,
         isinstance(first_group, torch.Tensor),
         end_group is not None,
+        c8_pages is not None,
         num_warps=1,
     )
 
 
 WIDTH = 128
 COPY_GROUPS = 16
+_MIN_AMAX = 1e-4
+_C8_MIN_AMAX = tl.constexpr(_MIN_AMAX)
+_C8_FP8_MAX = tl.constexpr(FP8_MAX)
+
+
+@triton.jit
+def _store_c8_rows(values, data, scales, rows, lanes, live, width: tl.constexpr):
+    # Match the BF16 scorer's inputs and the Prefill LIC8 scale convention.
+    values = values.to(tl.bfloat16).to(tl.float32)
+    largest = tl.maximum(tl.max(tl.abs(values), 1), _C8_MIN_AMAX)
+    scale = tl.exp2(tl.ceil(tl.log2(largest / _C8_FP8_MAX)))
+    encoded = tl.clamp(values / scale[:, None], -_C8_FP8_MAX, _C8_FP8_MAX).to(tl.float8e4nv)
+    tl.store(data + rows[:, None] * width + lanes[None, :], encoded, live[:, None])
+    tl.store(scales + rows, scale, live)
+
+
+@triton.jit(do_not_specialize=["num_rows"])
+def _pack_c8_queries(query, output, scales, num_rows, WIDTH: tl.constexpr, TILE: tl.constexpr):
+    rows = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    lanes = tl.arange(0, WIDTH)
+    live = rows < num_rows
+    values = tl.load(query + rows[:, None] * WIDTH + lanes[None, :], live[:, None], 0)
+    _store_c8_rows(values, output, scales, rows, lanes, live, WIDTH)
+
+
+def pack_c8_queries(query):
+    """Pack one Decode tile's already-rounded IndexPool query vectors."""
+    rows = query.numel() // WIDTH
+    output = torch.empty_like(query, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(query.shape[:-1], dtype=torch.float32, device=query.device)
+    tile = 8
+    _pack_c8_queries[(triton.cdiv(rows, tile),)](query, output, scales, rows, WIDTH, tile, num_warps=1)
+    return output, scales
 
 
 @triton.jit(do_not_specialize=["end_group"])
 def _refresh_pages(
     cache,
     pages,
+    scales,
     table,
     end_group,
     ROW_WIDTH: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    QUANTIZED: tl.constexpr,
     COPY_GROUPS: tl.constexpr = 16,
     WIDTH: tl.constexpr = 128,
     RATIO: tl.constexpr = 4,
@@ -122,7 +169,10 @@ def _refresh_pages(
     block = tl.load(table + group // (PAGE_SIZE // RATIO), live, 0).to(tl.int64)
     row = block * (PAGE_SIZE // RATIO) + group % (PAGE_SIZE // RATIO)
     key = tl.load(cache + address, live[:, None], 0)
-    tl.store(pages + row[:, None] * WIDTH + lane[None, :], key, live[:, None])
+    if QUANTIZED:
+        _store_c8_rows(key, pages, scales, row, lane, live, WIDTH)
+    else:
+        tl.store(pages + row[:, None] * WIDTH + lane[None, :], key, live[:, None])
 
 
 @triton.jit(do_not_specialize=["count"])
@@ -148,11 +198,20 @@ def _write_pages(
     tl.store(pages + target[:, None] * WIDTH + lane[None, :], value, live[:, None])
 
 
-def refresh_pages(cache, pages, table, block_size, sequence_length):
+def refresh_pages(cache, pages, table, block_size, sequence_length, *, scales=None):
+    """Seed local scoring pages from the authoritative, transferable IndexPool."""
     groups = sequence_length // RATIO
     if groups:
         _refresh_pages[(triton.cdiv(groups, COPY_GROUPS),)](
-            cache.view(torch.bfloat16), pages, table, groups, cache.shape[-1] // 2, block_size, num_warps=1
+            cache.view(torch.bfloat16),
+            pages,
+            scales,
+            table,
+            groups,
+            cache.shape[-1] // 2,
+            block_size,
+            scales is not None,
+            num_warps=1,
         )
 
 
@@ -162,7 +221,6 @@ def write_pages(keys, pages, table, first, end, block_size):
         _write_pages[(triton.cdiv(count, COPY_GROUPS),)](keys, pages, table, first, end, count, block_size, num_warps=1)
 
 
-_MIN_AMAX = 1e-4
 _E4M3_MIN_NORMAL = tl.constexpr(2.0**-6)
 _E4M3_FRACTION_BITS = tl.constexpr(3)
 _FP32_FRACTION_BITS = tl.constexpr(23)
@@ -683,8 +741,8 @@ def select_pool_candidates(scores, visible, max_groups, ratio, budget):
     return torch.where((cutoff > budget)[:, None], sparse, dense)
 
 
-def select_pages(query, weights, pages, table, visible, max_groups):
-    import cann_ops_transformer  # noqa: F401 - register native operators lazily
+def prepare_paged_indexpool_selection(visible, max_groups, *, quantized):
+    from cann_ops_transformer import ops
 
     batch, queries = visible.shape
     # CANN aligns Q to the right edge of the captured query window. A trailing
@@ -693,11 +751,13 @@ def select_pages(query, weights, pages, table, visible, max_groups):
     right_edge = (visible + offsets).masked_fill(visible < 0, 0).amax(dim=1)
     lengths = (right_edge // RATIO).to(torch.int32).clamp_min(BUDGET + 1)
     residual = (right_edge % RATIO).to(torch.int32)
-    metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
+    metadata_op = ops.quant_lightning_indexer_metadata if quantized else ops.lightning_indexer_metadata
+    metadata = metadata_op(
         16,
         1,
         WIDTH,
         BUDGET,
+        *((1,) if quantized else ()),
         seqused_k=lengths,
         cmp_residual_k=residual,
         batch_size=batch,
@@ -708,11 +768,22 @@ def select_pages(query, weights, pages, table, visible, max_groups):
         mask_mode=3,
         cmp_ratio=RATIO,
     )
-    groups, _ = torch.ops.cann_ops_transformer.lightning_indexer(
-        query.to(torch.bfloat16).view(batch, queries, 16, WIDTH),
-        pages,
-        weights.view(batch, queries, 16),
-        BUDGET,
+    return lengths, residual, metadata
+
+
+def select_pages(query, weights, pages, table, visible, max_groups, *, scales=None, selection_state=None):
+    """Score rank-local physical pages using the consumer's logical block table.
+
+    CANN QLI V2 ranks BF16-rounded scores on the quantized path. Near-cutoff
+    ties can therefore select different groups from the FP32-score LI path.
+    """
+    from cann_ops_transformer import ops
+
+    batch, queries = visible.shape
+    if selection_state is None:
+        selection_state = prepare_paged_indexpool_selection(visible, max_groups, quantized=scales is not None)
+    lengths, residual, metadata = selection_state
+    args = dict(
         seqused_k=lengths,
         cmp_residual_k=residual,
         block_table=table.contiguous(),
@@ -724,6 +795,24 @@ def select_pages(query, weights, pages, table, visible, max_groups):
         cmp_ratio=RATIO,
         return_value=0,
     )
+    weights = weights.view(batch, queries, 16)
+    if scales is not None:
+        encoded, query_scales = pack_c8_queries(query)
+        groups, _ = ops.quant_lightning_indexer(
+            encoded.view(batch, queries, 16, WIDTH),
+            pages,
+            weights,
+            query_scales.view(batch, queries, 16),
+            scales,
+            BUDGET,
+            1,
+            **args,
+        )
+        return _expand_paged_c8_candidates(groups.view(-1, BUDGET), visible, max_groups)
+    else:
+        groups, _ = ops.lightning_indexer(
+            query.to(torch.bfloat16).view(batch, queries, 16, WIDTH), pages, weights, BUDGET, **args
+        )
     groups = groups.view(batch, queries, BUDGET)
     cutoff = visible // RATIO
     ordered = groups.masked_fill((groups < 0) | (groups >= cutoff[..., None]), max_groups).sort(dim=-1).values
@@ -737,6 +826,50 @@ def select_pages(query, weights, pages, table, visible, max_groups):
     dense = torch.arange((BUDGET + 1) * RATIO, device=query.device).expand(batch, queries, -1)
     dense = dense.masked_fill(dense > visible[..., None], -1)
     return torch.where((cutoff > BUDGET)[..., None], sparse, dense)
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _expand_paged_c8_positions(
+    groups,
+    visible,
+    output,
+    rows,
+    TILE: tl.constexpr,
+    BUDGET: tl.constexpr,
+    RATIO: tl.constexpr,
+):
+    width = (BUDGET + 1) * RATIO
+    index = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    row = index // width
+    column = index % width
+    group_slot = column // RATIO
+    lane = column % RATIO
+    live = row < rows
+    position = tl.load(visible + row, live, -1).to(tl.int64)
+    cutoff = position >> 2
+    group = tl.load(groups + row * BUDGET + group_slot, live & (group_slot < BUDGET), -1).to(tl.int64)
+    history = tl.where((group >= 0) & (group < cutoff), group * RATIO + lane, -1)
+    tail = cutoff * RATIO + lane
+    sparse = tl.where(group_slot < BUDGET, history, tl.where(tail <= position, tail, -1))
+    tl.store(output + index, tl.where(cutoff > BUDGET, sparse, tl.where(column <= position, column, -1)), live)
+
+
+def _expand_paged_c8_candidates(groups, visible, max_groups):
+    # Float32 represents these group IDs exactly and keeps Sort on AI Core.
+    ordered = mask_group_ids(groups, max_groups, torch.float32).sort(dim=-1).values
+    output = visible.new_empty((*visible.shape, (BUDGET + 1) * RATIO), dtype=torch.int64)
+    tile = 1024
+    _expand_paged_c8_positions[(triton.cdiv(output.numel(), tile),)](
+        ordered,
+        visible.contiguous(),
+        output,
+        visible.numel(),
+        tile,
+        BUDGET,
+        RATIO,
+        num_warps=1,
+    )
+    return output
 
 
 @triton.jit(do_not_specialize=["key_rows", "key_tiles", "query_rows"])

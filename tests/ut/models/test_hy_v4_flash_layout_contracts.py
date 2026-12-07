@@ -110,6 +110,7 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     layer.use_fp8_cache = True
     layer.share_swa_c8_reads = False
     layer.indexer = None
+    layer.decode_index_scales = None
     layer.window = window
     layer.max_model_len = 4096
     layer.local_heads = heads
@@ -260,6 +261,7 @@ def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch
         fuse_indexpool_select=True,
         incremental_index_pool=True,
         decode_index_pages=object(),
+        decode_index_scales=None,
         ops=attention_backend.triton_ops,
         _short_indexpool_capture=False,
     )

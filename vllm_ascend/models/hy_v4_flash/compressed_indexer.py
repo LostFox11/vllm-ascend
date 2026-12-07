@@ -14,6 +14,7 @@ from vllm.model_executor.layers.linear import MergedColumnParallelLinear, Replic
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.logger import init_logger_ascend
 
 from . import attention_ops as triton_ops
 from . import indexpool_ops
@@ -21,6 +22,8 @@ from .attention_metadata import get_flash_attention_metadata
 from .attention_ops import MAX_FUSED_INDEXPOOL_ROWS, is_decode_batch, native_indexpool_rope, reuse_prefill_metadata
 from .indexpool_ops import BUDGET, INDEX_DIM, RATIO
 from .rope import apply_indexpool_rope_factors, make_indexpool_rope_factors
+
+logger = init_logger_ascend(__name__)
 
 
 @lru_cache(maxsize=16)
@@ -410,6 +413,9 @@ BATCH_ROWS = 4096
 C8_BATCH_ROWS = 8192
 SCORE_ROWS = 64
 WIDE_SCORE_ROWS = 512
+TP_SHARD_MIN_QUERIES = 2048
+C8_TP_SHARD_MIN_QUERIES = 4096
+TP_SHARD_MIN_KEYS = 8192
 
 
 HEADS = 16
@@ -503,27 +509,40 @@ def _score_chunk(query_bf16, weights, pool_bf16, visible_len, stream):
     return group_ids.view(query_rows, BUDGET), used_k, offsets
 
 
+def _prefill_query_shard(query_rows, first_visible, enabled, *, min_queries):
+    minimum_keys = (first_visible - 1) // RATIO
+    if not enabled or query_rows < min_queries or query_rows % SCORE_ROWS or minimum_keys < TP_SHARD_MIN_KEYS:
+        return None
+    tp = get_tp_group()
+    if tp.world_size not in (2, 4) or tp.device_group is None:
+        return None
+    shard_rows = query_rows // tp.world_size
+    lo = shard_rows * tp.rank_in_group
+    return tp.device_group, slice(lo, lo + shard_rows)
+
+
+def _gather_prefill_groups(local_ids, query_rows, group):
+    # Exchange only the selected group IDs. The packed Key/scale stay local.
+    group_ids = torch.empty((query_rows, BUDGET), dtype=local_ids.dtype, device=local_ids.device)
+    dist.all_gather_into_tensor(group_ids, local_ids.contiguous(), group=group)
+    return group_ids
+
+
 def select_many(query, weights, pool_bf16, first_visible, *, tail, tp_shard=False):
     """Score Prefill rows, with TP sharding enabled by the caller for all-Prefill batches."""
     stream = torch.npu.current_stream(query.device)
     query_bf16 = query.to(torch.bfloat16).contiguous()
     weights = weights.contiguous()
     query_rows = query_bf16.shape[0]
-    minimum_keys = (first_visible - 1) // RATIO
-    if tp_shard and query_rows >= 2048 and query_rows % 64 == 0 and minimum_keys >= 8192:
-        tp = get_tp_group()
-        if tp.world_size in (2, 4) and tp.device_group is not None:
-            shard_rows = query_rows // tp.world_size
-            lo = shard_rows * tp.rank_in_group
-            hi = lo + shard_rows
-            local_ids, _, offsets = _score_chunk(
-                query_bf16[lo:hi], weights[lo:hi], pool_bf16, first_visible + hi - 16, stream
-            )
-            group_ids = torch.empty((query_rows, BUDGET), dtype=torch.int32, device=query.device)
-            dist.all_gather_into_tensor(group_ids, local_ids.contiguous(), group=tp.device_group)
-            last_visible = first_visible + query_rows - 16
-            used_k = (last_visible - 1) // RATIO
-            return merge_group_rows(group_ids, used_k, offsets, tail, RATIO, consume_groups=True)
+    shard = _prefill_query_shard(query_rows, first_visible, tp_shard, min_queries=TP_SHARD_MIN_QUERIES)
+    if shard is not None:
+        group, slots = shard
+        local_ids, _, offsets = _score_chunk(
+            query_bf16[slots], weights[slots], pool_bf16, first_visible + slots.stop - 16, stream
+        )
+        group_ids = _gather_prefill_groups(local_ids, query_rows, group)
+        used_k = (first_visible + query_rows - 17) // RATIO
+        return merge_group_rows(group_ids, used_k, offsets, tail, RATIO, consume_groups=True)
     chunks = []
     lo = 0
     while lo < query.shape[0]:
@@ -580,13 +599,11 @@ def c8_li_metadata(device, stream_handle, rows, used_k, residual):
     return lens, remainder, plan
 
 
-def select_many_c8(query, weights, packed_pool, first_visible, *, tail):
+def _score_c8_chunk(query, weights, packed_pool, visible, stream):
     from cann_ops_transformer.ops import quant_lightning_indexer
 
     rows = query.shape[0]
-    visible = first_visible + rows - 16
     used_k, residual = divmod(visible - 1, RATIO)
-    stream = torch.npu.current_stream(query.device)
     lens, remainder, plan = c8_li_metadata(query.device, stream.npu_stream, rows, used_k, residual)
     query_c8, query_scales = pack_c8_li_rows(query.to(torch.bfloat16))
     pool_c8, pool_scales = packed_pool
@@ -608,7 +625,26 @@ def select_many_c8(query, weights, packed_pool, first_visible, *, tail):
         cmp_ratio=RATIO,
     )
     offsets = offsets_for_stream(query.device, stream.npu_stream)
-    return merge_group_rows(groups.view(rows, BUDGET), used_k, offsets, tail, RATIO, consume_groups=True)
+    return groups.view(rows, BUDGET), used_k, offsets
+
+
+def select_many_c8(query, weights, packed_pool, first_visible, *, tail, tp_shard=False):
+    rows = query.shape[0]
+    visible = first_visible + rows - 16
+    stream = torch.npu.current_stream(query.device)
+    # For shorter C8 chunks the collective can cost more than the saved QLI work.
+    shard = _prefill_query_shard(rows, first_visible, tp_shard, min_queries=C8_TP_SHARD_MIN_QUERIES)
+    if shard is None:
+        groups, used_k, offsets = _score_c8_chunk(query, weights, packed_pool, visible, stream)
+    else:
+        group, slots = shard
+        local_ids, _, offsets = _score_c8_chunk(
+            query[slots], weights[slots], packed_pool, first_visible + slots.stop - 16, stream
+        )
+        groups = _gather_prefill_groups(local_ids, rows, group)
+        used_k = (visible - 1) // RATIO
+        logger.info_once("HYV4 Prefill splits C8 LightningIndexer queries across TP ranks.")
+    return merge_group_rows(groups, used_k, offsets, tail, RATIO, consume_groups=True)
 
 
 def select(query, weights, pool_bf16, visible_len, *, tail):

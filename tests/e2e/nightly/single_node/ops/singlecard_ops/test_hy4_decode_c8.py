@@ -10,6 +10,7 @@ pytest.importorskip("cann_ops_transformer")
 from vllm_ascend.device.device_config import is_950  # noqa: E402
 from vllm_ascend.hisparse.c8 import dequantize_c8_rows  # noqa: E402
 from vllm_ascend.models.hy_v4_flash.attention_ops import attend_compact_c8  # noqa: E402
+from vllm_ascend.models.hy_v4_flash.compressed_indexer import pack_c8_li_rows  # noqa: E402
 from vllm_ascend.models.hy_v4_flash.indexpool_ops import (  # noqa: E402
     copy_pool_keys,
     refresh_pages,
@@ -121,6 +122,110 @@ def test_paged_indexer_replays_short_long_reused_and_updated_pages(batch):
             )
             expected = select_pool_candidates(scores, visible[i], groups, 4, 511)
             assert torch.equal(actual[i].sort(-1).values, expected.sort(-1).values)
+
+
+@pytest.mark.parametrize("batch,queries", [(1, 1), (2, 6), (8, 6)])
+def test_lic8_pages_preserve_transferred_keys_across_graph_replays(batch, queries):
+    page_size = 64
+    groups_per_page = 16
+    groups = 2048
+    block_count = groups // groups_per_page
+    producer = torch.zeros(block_count * page_size, 1000, device="npu", dtype=torch.uint8)
+    table = torch.stack([torch.randperm(block_count, device="npu").int() for _ in range(batch)])
+    raw_keys = torch.randn(groups, 128, device="npu", dtype=torch.bfloat16)
+    encoded_keys, key_scales = pack_c8_li_rows(raw_keys)
+    rounded_keys = (encoded_keys.float() * key_scales.unsqueeze(-1)).bfloat16()
+    copy_pool_keys(producer, table[0], rounded_keys, 0, page_size, 4, write=True)
+
+    # Simulate the transferred bytes arriving in different physical pages.
+    # The derived caches must use the consumer table, leaving transfer bytes alone.
+    page_order = torch.randperm(block_count, device="npu")
+    cache = producer.view(block_count, page_size, -1)[page_order].flatten(0, 1)
+    table = page_order.argsort()[table.long()].int()
+    saved = cache.clone()
+    shape = (block_count, groups_per_page, 1)
+    bf16 = torch.zeros((*shape, 128), device="npu", dtype=torch.bfloat16)
+    c8 = torch.zeros((*shape, 128), device="npu", dtype=torch.float8_e4m3fn)
+    scales = torch.ones(shape, device="npu", dtype=torch.float32)
+    visible = torch.arange(4096 - queries, 4096, device="npu").expand(batch, queries).clone()
+    query_values = torch.randn(batch * queries, 16, 128, device="npu", dtype=torch.bfloat16)
+    codes, scales_q = pack_c8_li_rows(query_values)
+    query = codes.float() * scales_q.unsqueeze(-1)
+    weights = torch.rand(batch * queries, 16, device="npu")
+
+    def refresh():
+        for request in range(batch):
+            refresh_pages(cache, bf16, table[request], page_size, groups * 4)
+            refresh_pages(cache, c8, table[request], page_size, groups * 4, scales=scales)
+
+    refresh()
+    assert torch.equal(cache, saved)
+    assert torch.equal(c8.float() * scales.unsqueeze(-1), bf16.float())
+
+    # Capture both the incremental page update and the scorer. Their tensor
+    # addresses stay fixed as the table, lengths, and completed key change.
+    first = torch.tensor(1022, device="npu")
+    end = first + 1
+    new_key = rounded_keys[:1].clone()
+
+    def run_c8():
+        copy_pool_keys(cache, table[0], new_key, first, page_size, 4, write=True, end_group=end, c8_pages=(c8, scales))
+        return select_pages(query, weights, c8, table, visible, groups, scales=scales)
+
+    run_c8()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        actual = run_c8()
+
+    for length in (4096, 2072, 32):
+        cache.copy_(saved)
+        table.copy_(table.roll(1, 0).roll(3, 1))
+        refresh()
+        visible.copy_(torch.arange(length - queries, length, device="npu").expand_as(visible))
+        if batch > 1:
+            visible[-1, queries // 2 :] = -1
+        first.fill_((length - 2) // 4)
+        end.copy_(first + 1)
+        new_key.mul_(-0.5)
+        write_pages(new_key, bf16, table[0], first, end, page_size)
+        graph.replay()
+        assert torch.equal(c8.float() * scales.unsqueeze(-1), bf16.float())
+        expected = select_pages(query, weights, bf16, table, visible, groups)
+        eager = select_pages(query, weights, c8, table, visible, groups, scales=scales)
+        assert torch.equal(actual, eager)
+        if length != 4096:
+            assert torch.equal(actual, expected)
+            continue
+        # At close cutoffs, CANN QLI ranks BF16-rounded scores while the
+        # unquantized LI ranks FP32 scores. Measure candidate agreement.
+        for a, b in zip(actual.cpu().view(-1, 2048), expected.cpu().view(-1, 2048), strict=True):
+            a_set, b_set = set(a.tolist()) - {-1}, set(b.tolist()) - {-1}
+            assert len(a_set) == len(b_set)
+            assert len(a_set & b_set) >= 0.99 * len(b_set)
+
+
+def test_lic8_topk_matches_bf16_with_a_separated_cutoff():
+    page_size = 64
+    groups = 1024
+    n_pages = groups // 16
+    table = torch.randperm(n_pages, device="npu", dtype=torch.int32).unsqueeze(0)
+    cache = torch.zeros(groups * 4, 1000, device="npu", dtype=torch.uint8)
+    keys = torch.zeros(groups, 128, device="npu", dtype=torch.bfloat16)
+    keys[torch.randperm(groups - 1, device="npu")[:511], 0] = 1
+    copy_pool_keys(cache, table[0], keys, 0, page_size, 4, write=True)
+    shape = (n_pages, 16, 1)
+    bf16 = torch.zeros((*shape, 128), device="npu", dtype=torch.bfloat16)
+    c8 = torch.zeros((*shape, 128), device="npu", dtype=torch.float8_e4m3fn)
+    scales = torch.ones(shape, device="npu", dtype=torch.float32)
+    refresh_pages(cache, bf16, table[0], page_size, groups * 4)
+    refresh_pages(cache, c8, table[0], page_size, groups * 4, scales=scales)
+    query = torch.zeros((1, 16, 128), device="npu", dtype=torch.bfloat16)
+    query[:, 0, 0] = 1
+    weights = torch.ones((1, 16), device="npu", dtype=torch.float32)
+    visible = torch.tensor([[groups * 4 - 1]], device="npu")
+    expected = select_pages(query, weights, bf16, table, visible, groups)
+    actual = select_pages(query, weights, c8, table, visible, groups, scales=scales)
+    assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize("rows", [0, 17, 3072, 98304])
