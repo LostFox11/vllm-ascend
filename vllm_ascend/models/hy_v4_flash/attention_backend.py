@@ -44,12 +44,22 @@ from .cache import (
     supports_c8_qk_heads,
     supports_paged_cache_copy,
 )
-from .indexpool_ops import INDEX_DIM, select_pool_candidates, sparse_candidates, write_pool_scores
+from .indexpool_ops import (
+    INDEX_DIM,
+    select_pool_candidates,
+    sparse_candidates,
+    supports_c8_page_layout,
+    write_pool_scores,
+)
 
 logger = init_logger_ascend(__name__)
 
 # Keep the CANN invocation shape and temporary KV storage bounded as a rank grows.
 _DECODE_REQUEST_TILE = 8
+
+
+# Validated paged QLI width, independent of the compact attention verification shape.
+PAGED_C8_MAX_QUERIES = 7
 
 
 def _request_tiles(batch):
@@ -178,22 +188,34 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                 out[:num_tokens].copy_(value)
                 return out
         query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
+        use_c8_index_pages = layer.use_c8_decode_li and supports_c8_page_layout(block_size, layer.indexer.ratio)
+        if layer.use_c8_decode_li and not use_c8_index_pages:
+            logger.info_once(
+                "HYV4 Flash falls back from paged LIC8 for page size %d and compression ratio %d.",
+                block_size,
+                layer.indexer.ratio,
+            )
         if (
             layer.use_pd_decode
-            and layer.use_fp8_cache
             and layer.indexer is not None
             and layer.incremental_index_pool
-            and layer.fuse_indexpool_select
-            and block_size == 64
-            and (layer.indexer.num_heads, layer.indexer.ratio, layer.indexer.budget) == (16, 4, 511)
+            and (
+                use_c8_index_pages
+                or (
+                    block_size == 64
+                    and layer.use_fp8_cache
+                    and layer.fuse_indexpool_select
+                    and (layer.indexer.num_heads, layer.indexer.ratio, layer.indexer.budget) == (16, 4, 511)
+                )
+            )
             and cache.device.type == "npu"
             and layer.decode_index_pages is None
         ):
-            layer.decode_index_pages = torch.zeros(
-                (cache.shape[0] // block_size, block_size // layer.indexer.ratio, 1, INDEX_DIM),
-                dtype=torch.bfloat16,
-                device=cache.device,
-            )
+            shape = (cache.shape[0] // block_size, block_size // layer.indexer.ratio, 1)
+            dtype = torch.float8_e4m3fn if use_c8_index_pages else torch.bfloat16
+            layer.decode_index_pages = torch.zeros((*shape, INDEX_DIM), dtype=dtype, device=cache.device)
+            if use_c8_index_pages:
+                layer.decode_index_scales = torch.ones(shape, dtype=torch.float32, device=cache.device)
         if full_graph:
             _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out)
             return out
@@ -203,9 +225,18 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
         if layer.decode_index_pages is not None:
             from .indexpool_ops import refresh_pages
 
+            scales = layer.decode_index_scales
             for request, length in enumerate(meta.seq_lens):
-                if meta.query_start_loc[request + 1] > meta.query_start_loc[request]:
-                    refresh_pages(cache, layer.decode_index_pages, meta.block_table[request], block_size, length)
+                # Mooncake leaves a prompt token for the consumer to replay.
+                # Seed derived pages here after import, then write only newly
+                # completed groups in eager Decode and captured Decode.
+                if meta.query_start_loc[request + 1] > meta.query_start_loc[request] and (
+                    scales is None or not meta.prefill_reqs or meta.prefill_reqs[request]
+                ):
+                    refresh_pages(
+                        cache, layer.decode_index_pages, meta.block_table[request], block_size, length,
+                        scales=scales, ratio=layer.indexer.ratio,
+                    )
         if index_stream is not None:
             main_stream.wait_stream(index_stream)
             for projection in projected_index:
@@ -466,6 +497,7 @@ def _attend_eager(
             and (query.shape[1] > 0 if layer.use_cann_prefill else supports_c8_qk_heads(query.shape[1]))
         )
         use_cann_sparse = layer.use_cann_prefill and fuse_sparse_prefill
+        use_c8_indexer = all_prefill and layer.use_c8_prefill_li and is_prefill and may_score_groups
         prefill_c8_v2_rows = []
         history_start = max(0, seq_len - num_queries + 1 - layer.window) if layer.indexer is None else 0
         shared_kv = None
@@ -507,7 +539,7 @@ def _attend_eager(
         prefill_query = query[start:loop_stop].float() if reuse_window else None
         first_position = seq_len - num_queries
         end_position = seq_len - (stop - loop_stop)
-        if use_cann_sparse:
+        if use_cann_sparse or use_c8_indexer:
             prefill_logical = logical_positions(first_position, end_position, hidden.device)
         elif reuse_window and not batch_early_window:
             prefill_logical = torch.arange(first_position, end_position, device=hidden.device)
@@ -541,6 +573,8 @@ def _attend_eager(
         cached_groups = -1
         li_cache = None
         li_c8_pool = None
+        li_c8_selected = None
+        li_c8_start = li_c8_end = start
         li_tail = None
         processed_until = start
         if batch_early_window:
@@ -640,7 +674,33 @@ def _attend_eager(
                             pool = layer.indexer.encode_keys(raw_keys[:end], key_pos[..., :end])
                         cached_groups = groups
                     q_index, w_index = index_query[lo:hi], index_weight[lo:hi]
-                    if use_cann_sparse and compressed_indexer.eligible(
+                    c8_rows = min(compressed_indexer.C8_BATCH_ROWS, (loop_stop - lo) // chunk * chunk)
+                    if lo < li_c8_end:
+                        selected = li_c8_selected[lo - li_c8_start : hi - li_c8_start]
+                    elif (
+                        use_c8_indexer
+                        and hi - lo == QUERY_CHUNK
+                        and c8_rows >= compressed_indexer.WIDE_SCORE_ROWS
+                        and visible_len - chunk >= (layer.indexer.budget + 1) * layer.indexer.ratio
+                    ):
+                        end = lo + c8_rows
+                        if li_c8_pool is None:
+                            li_c8_pool = compressed_indexer.pack_c8_li_rows(pool.to(torch.bfloat16).contiguous())
+                        tail = compressed_indexer.prepare_tail(prefill_logical[lo - start : end - start], layer.indexer.ratio)
+                        selected = compressed_indexer.select_many_c8(
+                            index_query[lo:end], index_weight[lo:end], li_c8_pool, visible_len,
+                            tail=tail, tp_shard=layer.shard_prefill_li,
+                            ratio=layer.indexer.ratio, budget=layer.indexer.budget,
+                        )
+                        logger.info_once("HYV4 Prefill uses the CANN C8 Lightning Indexer.")
+                        if use_cann_sparse:
+                            prefill_c8_v2_rows.append(selected)
+                            processed_until = end
+                            continue
+                        # Ordinary attention consumes the same candidates a query tile at a time.
+                        li_c8_selected, li_c8_start, li_c8_end = selected, lo, end
+                        selected = selected[: hi - lo]
+                    elif use_cann_sparse and compressed_indexer.eligible(
                         q_index,
                         w_index,
                         pool,
@@ -661,31 +721,14 @@ def _attend_eager(
                                 ),
                             )
                         # Full Prefill chunks share the same key pool. Only their causal lengths vary.
-                        batch_rows = (
-                            compressed_indexer.C8_BATCH_ROWS
-                            if layer.use_c8_prefill_li and all_prefill
-                            else compressed_indexer.BATCH_ROWS
-                        )
-                        rows = min(batch_rows, (loop_stop - lo) // chunk * chunk)
+                        rows = min(compressed_indexer.BATCH_ROWS, (loop_stop - lo) // chunk * chunk)
                         if rows > chunk:
                             end = lo + rows
                             tail = li_tail[lo - start : end - start]
-                            if layer.use_c8_prefill_li and all_prefill and rows >= compressed_indexer.WIDE_SCORE_ROWS:
-                                if li_c8_pool is None:
-                                    li_c8_pool = compressed_indexer.pack_c8_li_rows(li_cache)
-                                selected = compressed_indexer.select_many_c8(
-                                    index_query[lo:end], index_weight[lo:end], li_c8_pool, visible_len, tail=tail
-                                )
-                                logger.info_once("HYV4 Prefill uses the CANN C8 Lightning Indexer.")
-                            else:
-                                selected = compressed_indexer.select_many(
-                                    index_query[lo:end],
-                                    index_weight[lo:end],
-                                    li_cache,
-                                    visible_len,
-                                    tail=tail,
-                                    tp_shard=layer.shard_prefill_li and all_prefill,
-                                )
+                            selected = compressed_indexer.select_many(
+                                index_query[lo:end], index_weight[lo:end], li_cache, visible_len,
+                                tail=tail, tp_shard=layer.shard_prefill_li and all_prefill,
+                            )
                             prefill_c8_v2_rows.append(selected)
                             processed_until = end
                             continue
@@ -859,6 +902,27 @@ def _attend_decode_request(
     table = meta.block_table[request]
     if layer.indexer is None:
         selected = window_candidates(visible, min(layer.window, layer.max_model_len))
+    elif (
+        layer.decode_index_scales is not None
+        and count <= PAGED_C8_MAX_QUERIES
+        and (seq_len - 1) // layer.indexer.ratio > layer.indexer.budget
+        and index_query.is_contiguous()
+        and index_weight.is_contiguous()
+    ):
+        from .indexpool_ops import select_pages
+
+        selected = select_pages(
+            index_query[start:stop],
+            index_weight[start:stop],
+            layer.decode_index_pages,
+            table.unsqueeze(0),
+            visible.unsqueeze(0),
+            layer.max_model_len // layer.indexer.ratio,
+            scales=layer.decode_index_scales,
+            ratio=layer.indexer.ratio,
+            budget=layer.indexer.budget,
+        )[0]
+        logger.info_once("HYV4 Flash uses paged C8 LightningIndexerV2 for Decode.")
     elif (seq_len - 1) // layer.indexer.ratio > layer.indexer.budget:
         ratio = layer.indexer.ratio
         groups = seq_len // ratio
@@ -1024,6 +1088,8 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and layer.max_model_len > (layer.indexer.budget + 1) * layer.indexer.ratio
     )
     use_paged_pool = False
+    page_scales = layer.decode_index_scales
+    use_c8_pages = page_scales is not None and num_queries <= PAGED_C8_MAX_QUERIES
     if score_groups:
         index_query, index_weight = layer.indexer.encode_queries(
             hidden[:num_tokens],
@@ -1032,16 +1098,19 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             full_graph=True,
         )
         use_paged_pool = (
-            layer.fuse_indexpool_select
+            (use_c8_pages or (page_scales is None and layer.fuse_indexpool_select))
             and layer.incremental_index_pool
             and (layer.use_pd_decode or layer.local_heads == BATCH_VERIFY_SPARSE_SHAPE[0])
             and (
-                num_queries,
-                layer.indexer.num_heads,
-                layer.indexer.ratio,
-                layer.indexer.budget,
+                use_c8_pages
+                or (
+                    num_queries,
+                    layer.indexer.num_heads,
+                    layer.indexer.ratio,
+                    layer.indexer.budget,
+                )
+                == PAGED_POOL_DECODE_SHAPE
             )
-            == PAGED_POOL_DECODE_SHAPE
             and cache.device.type == "npu"
             and meta.block_table.stride(-1) == 1
             and index_query.is_contiguous()
@@ -1054,6 +1123,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and layer.ops is triton_ops
         and cache.shape[-1] % torch.int32.itemsize == 0
         and layer.local_heads == 32
+        and num_queries == BATCH_VERIFY_MAX_QUERIES
         and query.shape[-1] == 576
         and (layer.indexer.budget + 1) * layer.indexer.ratio == 2048
     )
@@ -1061,6 +1131,8 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         logger.info_once("HYV4 Flash batches sparse Decode attention across requests.")
     batched_selected = None
     if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops:
+        from .indexpool_ops import prepare_paged_indexpool_selection, select_pages
+
         logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")
         if batch_size == 8:
             logger.info_once("HYV4 Flash batches Decode IndexPool selection for eight requests.")
@@ -1091,11 +1163,24 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                     scores[request],
                 )
         if layer.decode_index_pages is not None:
-            from .indexpool_ops import select_pages
-
             parts = []
             for requests in _request_tiles(batch_size):
                 slots = slice(requests.start * num_queries, requests.stop * num_queries)
+                options = {}
+                if use_c8_pages:
+                    state_key = (
+                        "c8_paged_indexpool", requests.start, requests.stop, max_groups,
+                        layer.indexer.num_heads, index_query.shape[-1], ratio, budget,
+                    )
+                    state = geometry.get(state_key)
+                    if state is None:
+                        state = prepare_paged_indexpool_selection(
+                            logical[requests], max_groups, quantized=True,
+                            num_heads=layer.indexer.num_heads, head_dim=index_query.shape[-1],
+                            ratio=ratio, budget=budget,
+                        )
+                        geometry[state_key] = state
+                    options = {"scales": page_scales, "selection_state": state}
                 parts.append(
                     select_pages(
                         index_query[slots],
@@ -1104,10 +1189,16 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                         meta.block_table[requests],
                         logical[requests],
                         max_groups,
+                        ratio=ratio,
+                        budget=budget,
+                        **options,
                     )
                 )
             batched_selected = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
-            logger.info_once("HYV4 Flash uses paged CANN LightningIndexerV2 for Decode verification.")
+            if use_c8_pages:
+                logger.info_once("HYV4 Flash uses paged C8 LightningIndexerV2 for Decode.")
+            else:
+                logger.info_once("HYV4 Flash uses paged CANN LightningIndexerV2 for Decode verification.")
         else:
             batched_selected = select_pool_candidates(
                 scores.flatten(0, 1), logical.flatten(), max_groups, ratio, budget
@@ -1256,8 +1347,10 @@ def _update_decode_pool(layer, cache, table, block_size, seq_len, num_queries, p
     history = history.masked_fill(history >= end * ratio, 0)
     raw, key_pos = layer._read_index_rows(cache, table, block_size, history, position_ndim)
     keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True)
-    layer.ops.copy_pool_keys(cache, table, keys, first, block_size, ratio, write=True, end_group=end)
-    if layer.decode_index_pages is not None:
+    scales = layer.decode_index_scales
+    sidecar = {"c8_pages": (layer.decode_index_pages, scales)} if scales is not None else {}
+    layer.ops.copy_pool_keys(cache, table, keys, first, block_size, ratio, write=True, end_group=end, **sidecar)
+    if layer.decode_index_pages is not None and scales is None:
         from .indexpool_ops import write_pages
 
         write_pages(keys, layer.decode_index_pages, table, first, end, block_size)

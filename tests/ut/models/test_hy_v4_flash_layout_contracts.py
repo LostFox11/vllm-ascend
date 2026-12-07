@@ -110,6 +110,7 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     layer.use_fp8_cache = True
     layer.share_swa_c8_reads = False
     layer.indexer = None
+    layer.decode_index_scales = None
     layer.window = window
     layer.max_model_len = 4096
     layer.local_heads = heads
@@ -236,7 +237,8 @@ def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch
     cache = SimpleNamespace(device=SimpleNamespace(type="npu"), shape=(1, 1000))
     request_tiles = []
 
-    def select(q, weights, pages, page_table, visible, max_groups):
+    def select(q, weights, pages, page_table, visible, max_groups, *, ratio, budget):
+        assert (ratio, budget) == (4, 511)
         size = page_table.shape[0]
         request_tiles.append(size)
         assert torch.equal(q.view(size, queries)[:, 0], page_table.flatten() * queries)
@@ -260,6 +262,7 @@ def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch
         fuse_indexpool_select=True,
         incremental_index_pool=True,
         decode_index_pages=object(),
+        decode_index_scales=None,
         ops=attention_backend.triton_ops,
         _short_indexpool_capture=False,
     )
