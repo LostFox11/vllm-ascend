@@ -17,6 +17,8 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from . import cache, indexpool_ops
 from .attention_metadata import PackedC8KV
 from .config import uses_decode_fusions as uses_decode_fusions
+from .sparse_catlass import attend as attend_catlass
+from .sparse_catlass import supports as supports_catlass
 
 gather_c8_qk = cache.gather_c8_qk
 gather_c8_rows = cache.gather_c8_rows
@@ -851,12 +853,31 @@ def _pack_c8_pages(cache, block_table, block_size, num_pages):
 
 
 def attend_c8_v2(
-    query, cache, block_table, block_size, selected, seq_len, sink, scale, *, compact_prefix, packed_pages=None
+    query,
+    cache,
+    block_table,
+    block_size,
+    selected,
+    seq_len,
+    sink,
+    scale,
+    *,
+    compact_prefix,
+    packed_pages=None,
+    full_history=False,
 ):
     # The native paging layout requires a dense C8 row. HY4 caches with
     # appended state need packing, shared by all head groups in this chunk.
     num_pages = (seq_len + block_size - 1) // block_size
     dense_shape = query.size(0) - compact_prefix >= 512 and query.size(2) == 576 and selected.size(-1) == 2048
+    if (
+        selected.ndim == 2
+        and selected.shape == (query.shape[0], 2048)
+        and supports_catlass(
+            query, cache, block_table, block_size, seq_len, sink, compact_prefix, full_history=full_history
+        )
+    ):
+        return attend_catlass(query, cache, block_table, selected, seq_len, sink, scale, block_size)
     direct_paged = (
         not dense_shape
         and not compact_prefix

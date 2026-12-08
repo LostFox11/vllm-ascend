@@ -45,6 +45,7 @@ from .cache import (
     supports_paged_cache_copy,
 )
 from .indexpool_ops import INDEX_DIM, select_pool_candidates, sparse_candidates, write_pool_scores
+from .sparse_catlass import supports as supports_catlass
 
 logger = init_logger_ascend(__name__)
 
@@ -518,11 +519,26 @@ def _attend_eager(layer, meta, cache, block_size, hidden, q_c, positions, query,
                 prefill_c8_v2_rows.append(selected)
                 processed_until += full_recall_rows
         packed_pages = None
+        catlass_full_history = (
+            use_cann_sparse
+            and all_prefill
+            and (layer.indexer.ratio, layer.indexer.budget) == (4, 511)
+            and first_position >= 2048
+        )
         if (
             use_cann_sparse
             and all_prefill
             and processed_until < loop_stop
             and first_position >= (layer.indexer.budget + 1) * layer.indexer.ratio
+            and not supports_catlass(
+                query[start:stop],
+                cache,
+                block_table,
+                block_size,
+                seq_len,
+                layer.learnable_sink_param,
+                full_history=catlass_full_history,
+            )
             and supports_paged_cache_copy(cache, block_table, block_size)
         ):
             num_pages = (seq_len + block_size - 1) // block_size
@@ -689,13 +705,14 @@ def _attend_eager(layer, meta, cache, block_size, hidden, q_c, positions, query,
                     ),
                 ),
                 packed_pages=packed_pages,
+                full_history=catlass_full_history,
             )
             if snapshot is not None:
                 snapshot[start:stop, : selected.size(-1)].copy_(selected)
             value = _head_bmm(context, wv)
             write_output(start, stop, value)
             logger.info_once(
-                "HYV4 Prefill used aclnnKvQuantSparseFlashAttentionV2: queries=%d topk=%d seq_len=%d",
+                "HYV4 sparse prefill dispatched (CANN or guarded CATLASS): queries=%d topk=%d seq_len=%d",
                 num_queries,
                 selected.size(-1),
                 seq_len,
