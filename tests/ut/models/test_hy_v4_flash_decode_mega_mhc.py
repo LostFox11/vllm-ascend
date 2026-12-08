@@ -9,18 +9,20 @@ from vllm_ascend.models.hy_v4_flash import model
 
 
 @pytest.mark.parametrize("tokens", [0, 1, 6, 48, 192, 2048])
-@pytest.mark.parametrize("decode", [False, True])
-def test_mega_mhc_batch_dispatch(tokens, decode, monkeypatch):
+@pytest.mark.parametrize("mode", ["off", "decode", "prefill"])
+def test_mega_mhc_batch_dispatch(tokens, mode, monkeypatch):
+    decode = mode == "decode"
     layer = object.__new__(model.AscendHYV4FlashDecoderLayer)
     torch.nn.Module.__init__(layer)
     layer.sequence_parallel = False
     layer._mega_mhc_params = object()
     layer._use_mega_mhc_decode = decode
+    layer._use_mega_mhc_prefill = mode == "prefill"
     layer.self_attn = SimpleNamespace(layer_name="layer")
     metadata = SimpleNamespace(prefill_reqs=[not decode], decode_seq_lens=torch.tensor([32]) if decode else None)
     monkeypatch.setattr(model, "get_flash_attention_metadata", lambda name: metadata)
     hidden = torch.empty(tokens, 4, 3072, dtype=torch.bfloat16)
-    assert layer._can_use_mega_mhc(hidden) == (decode and tokens >= 1)
+    assert layer._can_use_mega_mhc(hidden) == ((decode and tokens >= 1) or (mode == "prefill" and tokens >= 2048))
     layer.sequence_parallel = True
     assert not layer._can_use_mega_mhc(hidden)
 

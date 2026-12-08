@@ -17,7 +17,7 @@ table layout or arithmetic.
 ## HY4 Flash on Ascend 950DT
 
 HY4 keeps table ownership and checkpoint loading in its model layer. The
-worker schedules native BF16 host lookup and owns the pinned buffers until
+worker schedules native host lookup and owns the pinned buffers until
 the device has consumed them. The model uses the V4.1 host registration
 implementation for private and DP-shared UVA tables.
 
@@ -26,10 +26,51 @@ implementation for private and DP-shared UVA tables.
   hash outside the local vocabulary is clamped to the shard boundary. FP8
   tables use one BF16 scale per row. Contiguous BF16 mappings retain their
   batched and repeated-row paths.
+- `try_gather_flash_engram_int8_rows` serves dedicated A5 Prefill with
+  CPU-offloaded groupwise INT8 checkpoints. It takes strided, two-dimensional
+  int32 or int64 hashes and registered, contiguous INT8 codes and FP32 scales.
+  The scale shape is `[local_vocab_rows, groups]`, with `groups` dividing
+  `width`. It returns FP32 `[tokens, local_heads, width]`, with zero for hashes
+  outside the local vocabulary shard. The model uses its CPU prefetch when
+  the mapped lookup cannot accept the input.
+- The INT8 lookup reuses the existing BF16 planner and checks all local heads
+  before sharing a row. Small or low-reuse batches gather directly. A group
+  that divides the column tile uses one scale load and broadcasts it on the
+  NPU. The INT8 gather grid is capped by the available vector cores and the
+  number of row tiles. The launcher specializes on layout and quantization
+  shapes. Token counts remain runtime values in the reader and the planner's
+  search bound varies with the bit length of the batch.
 - `engram_gate.py` applies HY4's learned per-channel residual scales. The
   single-channel, four-channel and fused-residual Prefill paths use the same
   gate calculation, including BF16 rounding after scaling, square root and sign.
   Decode retains its packed and individual projection paths.
+
+### Four-layer BF16 Decode lookup
+
+On a dedicated HY4 Flash Decode worker with FULL graphs on Ascend 950,
+`enable_decode_engram_uva=true` requests read-only NPU mappings for private
+or DP-shared CPU BF16 tables. The CPU still loads the checkpoint. With all
+tables mapped, the hash kernel writes only the graph hashes. The lookup
+consumes them on the same stream before replay. A missing mapping retains
+the CPU lookup and its compact hash staging buffer. Shared registration
+errors still propagate at startup.
+
+`try_gather_decode_engram_rows` takes INT32 hashes of shape
+`[4, tokens, heads]`, four INT64 pointer tables, four exclusive vocabulary
+ends, and four contiguous FP32 outputs of shape `[tokens, heads, width]`.
+The caller owns each mapping and its graph buffers. Each pointer table
+starts with the device address of a complete contiguous BF16 table of
+shape `[vocab_end, width]`. The hash view may retain a larger layer stride.
+The kernel launches once across four layers, uses 64-bit address offsets,
+zeros negative IDs and clamps large IDs separately for each layer.
+The token count is dynamic. It only writes the active output views.
+
+The wrapper returns true after submission or for an empty prefix.
+Unsupported layouts return false before launch. Sharded tables and other
+layer counts use the individual mapped gathers. The reference is PyTorch
+BF16 indexing followed by the negative-ID mask and FP32 conversion.
+Run `pytest tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_bf16_engram.py`
+on Ascend 950 for bitwise comparison and buffer-boundary checks.
 
 ## Current hardware usage
 
@@ -51,3 +92,14 @@ release host memory.
 Output has shape `[tokens * pad_heads, width]`. Only `local_heads` rows per token
 are written, starting at output head zero; `head_start` selects the corresponding
 input ID columns. These two offsets must not be confused.
+
+## HY4 INT8 accuracy test
+
+The test multiplies the INT8 codes by their group scales in FP32 on the CPU
+and compares exact values after applying the shard mask. It covers the HY4
+16-head, 96-wide layout, high- and low-reuse batches, and strided hashes that
+include invalid IDs and shard offsets above the int32 range.
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_int8_engram.py
+```
