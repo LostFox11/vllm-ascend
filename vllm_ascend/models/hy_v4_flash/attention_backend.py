@@ -119,29 +119,6 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
         if snapshot is not None:
             snapshot[:num_tokens].fill_(-1)
         full_graph = meta.decode_seq_lens is not None
-        projected_index = None
-        index_stream = None
-        if (
-            reuse_prefill_output
-            and layer.use_cann_prefill
-            and layer.fuse_c8_qk
-            and not full_graph
-            and layer.indexer is not None
-            and q_c is not None
-            and hidden.device.type == "npu"
-            and num_tokens >= 2048
-            and any((length - 1) // layer.indexer.ratio > layer.indexer.budget for length in meta.seq_lens)
-        ):
-            from .attention import _prefill_index_projection_stream
-
-            main_stream = torch.npu.current_stream(hidden.device)
-            index_stream = _prefill_index_projection_stream(hidden.device)
-            index_stream.wait_stream(main_stream)
-            with npu_stream_switch(index_stream, enabled=True):
-                hidden.record_stream(index_stream)
-                q_c.record_stream(index_stream)
-                projected_index = layer.indexer.project_queries(hidden[:num_tokens], q_c[:num_tokens])
-            logger.info_once("HYV4 Prefill overlaps index query projections with the cache update.")
         keys = layer._write_cache_rows(
             cache,
             meta,
@@ -152,31 +129,6 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
             num_tokens,
             full_graph=full_graph,
         )
-        if (
-            getattr(layer, "use_expanded_window_prefill", False)
-            and not full_graph
-            and snapshot is None
-            and block_size == 64
-        ):
-            from .window_flash256 import attend_expanded_window
-
-            value = attend_expanded_window(
-                q_nope[:num_tokens],
-                q_pe[:num_tokens],
-                cache,
-                meta,
-                layer.kv_b_proj.weight,
-                layer.learnable_sink_param,
-                layer.scale,
-                projection_weights=layer._expanded_window_kv_projection,
-            )
-            if value is not None:
-                logger.info_once("HYV4 Prefill uses native FlashAttn with expanded 256-wide K/V and sinks.")
-                value = value.reshape_as(out[:num_tokens])
-                if reuse_prefill_output:
-                    return value
-                out[:num_tokens].copy_(value)
-                return out
         query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
         if (
             layer.use_pd_decode
@@ -206,10 +158,6 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
             for request, length in enumerate(meta.seq_lens):
                 if meta.query_start_loc[request + 1] > meta.query_start_loc[request]:
                     refresh_pages(cache, layer.decode_index_pages, meta.block_table[request], block_size, length)
-        if index_stream is not None:
-            main_stream.wait_stream(index_stream)
-            for projection in projected_index:
-                projection.record_stream(main_stream)
         return _attend_eager(
             layer,
             meta,
@@ -222,7 +170,6 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
             wv,
             out,
             reuse_output=reuse_prefill_output,
-            index_projections=projected_index,
         )
 
 
@@ -297,7 +244,6 @@ def _attend_prefill_window_tail(layer, query, cache, block_table, block_size, se
         layer.learnable_sink_param,
         layer.scale,
         window=layer.window,
-        allow_wide_queries=layer.fuse_c8_prefill_window,
     )
     if snapshot is not None:
         logical = torch.arange(seq_len - (stop - loop_stop), seq_len, device=query.device)
@@ -309,10 +255,10 @@ def _needs_index_scores(layer, seq_len):
     return layer.indexer is not None and (seq_len - 1) // layer.indexer.ratio > layer.indexer.budget
 
 
-def _encode_eager_index_queries(layer, meta, cache, hidden, q_c, positions, query, all_prefill, *, projected=None):
+def _encode_eager_index_queries(layer, meta, cache, hidden, q_c, positions, query, all_prefill):
     if layer.indexer is None or not any(_needs_index_scores(layer, length) for length in meta.seq_lens):
         return None, None, False
-    count = meta.query_start_loc[-1] if projected is not None else query.shape[0]
+    count = query.shape[0]
     inputs = (hidden[:count], q_c[:count], positions[..., :count])
     if not all_prefill:
         query_rows, weights = layer.indexer.encode_queries(*inputs)
@@ -328,10 +274,7 @@ def _encode_eager_index_queries(layer, meta, cache, hidden, q_c, positions, quer
         )
     )
     query_rows, weights = layer.indexer.encode_queries(
-        *inputs,
-        shared_positions=positions,
-        output_dtype=torch.bfloat16 if store_bf16 else torch.float32,
-        projected=projected,
+        *inputs, shared_positions=positions, output_dtype=torch.bfloat16 if store_bf16 else torch.float32
     )
     return query_rows, weights, store_bf16
 
@@ -357,21 +300,7 @@ def _window_suffix_start(layer, query, cache, block_table, start, stop, seq_len,
     return stop
 
 
-def _attend_eager(
-    layer,
-    meta,
-    cache,
-    block_size,
-    hidden,
-    q_c,
-    positions,
-    query,
-    wv,
-    out,
-    *,
-    reuse_output=False,
-    index_projections=None,
-):
+def _attend_eager(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out, *, reuse_output=False):
     parts = [] if reuse_output else None
 
     def write_output(start, stop, value):
@@ -384,7 +313,7 @@ def _attend_eager(
     snapshot = layer.topk_snapshot
     all_prefill = layer.use_cann_prefill and is_prefill_batch(meta)
     index_query, index_weight, can_store_bf16 = _encode_eager_index_queries(
-        layer, meta, cache, hidden, q_c, positions, query, all_prefill, projected=index_projections
+        layer, meta, cache, hidden, q_c, positions, query, all_prefill
     )
     for i, seq_len in enumerate(meta.seq_lens):
         start, stop = meta.query_start_loc[i : i + 2]
@@ -540,7 +469,6 @@ def _attend_eager(
         # for each verification query. Keep the batched projection and MoE.
         cached_groups = -1
         li_cache = None
-        li_c8_pool = None
         li_tail = None
         processed_until = start
         if batch_early_window:
@@ -651,7 +579,6 @@ def _attend_eager(
                     ):
                         if li_cache is None or li_cache.shape[0] != pool.shape[0]:
                             li_cache = pool.to(torch.bfloat16).contiguous()
-                            li_c8_pool = None
                         if li_tail is None:
                             li_tail = reuse_prefill_metadata(
                                 hidden.device,
@@ -661,31 +588,20 @@ def _attend_eager(
                                 ),
                             )
                         # Full Prefill chunks share the same key pool. Only their causal lengths vary.
-                        batch_rows = (
-                            compressed_indexer.C8_BATCH_ROWS
-                            if layer.use_c8_prefill_li and all_prefill
-                            else compressed_indexer.BATCH_ROWS
+                        rows = min(
+                            compressed_indexer.BATCH_ROWS,
+                            (loop_stop - lo) // chunk * chunk,
                         )
-                        rows = min(batch_rows, (loop_stop - lo) // chunk * chunk)
                         if rows > chunk:
                             end = lo + rows
-                            tail = li_tail[lo - start : end - start]
-                            if layer.use_c8_prefill_li and all_prefill and rows >= compressed_indexer.WIDE_SCORE_ROWS:
-                                if li_c8_pool is None:
-                                    li_c8_pool = compressed_indexer.pack_c8_li_rows(li_cache)
-                                selected = compressed_indexer.select_many_c8(
-                                    index_query[lo:end], index_weight[lo:end], li_c8_pool, visible_len, tail=tail
-                                )
-                                logger.info_once("HYV4 Prefill uses the CANN C8 Lightning Indexer.")
-                            else:
-                                selected = compressed_indexer.select_many(
-                                    index_query[lo:end],
-                                    index_weight[lo:end],
-                                    li_cache,
-                                    visible_len,
-                                    tail=tail,
-                                    tp_shard=layer.shard_prefill_li and all_prefill,
-                                )
+                            selected = compressed_indexer.select_many(
+                                index_query[lo:end],
+                                index_weight[lo:end],
+                                li_cache,
+                                visible_len,
+                                tail=li_tail[lo - start : end - start],
+                                tp_shard=layer.shard_prefill_li and all_prefill,
+                            )
                             prefill_c8_v2_rows.append(selected)
                             processed_until = end
                             continue
@@ -773,7 +689,6 @@ def _attend_eager(
                     ),
                 ),
                 packed_pages=packed_pages,
-                allow_wide_queries=all_prefill and layer.fuse_c8_qk,
             )
             if snapshot is not None:
                 snapshot[start:stop, : selected.size(-1)].copy_(selected)

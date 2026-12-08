@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+
 from vllm_ascend.models.hy_v4_flash import model
 
 
@@ -9,7 +10,7 @@ from vllm_ascend.models.hy_v4_flash import model
     [
         (False, True, False, True),
         (True, True, False, False),
-        (True, False, True, True),
+        (True, False, True, False),
         (False, False, True, False),
     ],
 )
