@@ -463,6 +463,11 @@ Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
 
-## Experimental sparse prefill CATLASS
+## Experimental direct-paged sparse prefill
 
-enable_sparse_prefill_catlass is a boolean, default false. It selects the experimental HY4 Flash BF16 Q, 32-head, 576/512-dimensional C8 sparse prefill kernel for 64-token packed pages and at most 4096 pages per request. Requires ascend-catlass 2.3.0. Other shapes retain the existing CANN path. Model accuracy qualification is pending.
+| Key | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `enable_sparse_prefill_catlass` | boolean | `false` | Experimental Ascend 950 BF16 [T,32,576] C8 prefill, T>=2048, explicit ratio=4/budget=511 full-history proof. Reads 64/128-token paged cache directly; requires isolated ascend-catlass 2.3.0. Other inputs retain CANN. |
+
+This opt-in backend changes no model weights or cache-transfer format. Complete
+operator and model accuracy qualification before enabling it for serving.
