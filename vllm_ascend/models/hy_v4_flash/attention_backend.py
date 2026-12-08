@@ -874,26 +874,71 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and query.dtype == torch.bfloat16
         and query.device.type == "npu"
     ):
-        if getattr(layer, "decode_data_fusions", False):
-            from .attention_ops import window_c8_selection
-
-            selected, metadata = window_c8_selection(logical, window)
-        else:
-            lane = torch.arange(window, device=query.device)
-            lengths = (logical + 1).clamp(0, window)
-            selected = (logical + 1 - window).clamp_min(0)[..., None] + lane
-            selected.masked_fill_(lane >= lengths[..., None], -1)
-            metadata = None
-        context = _compact_c8_context(
-            layer, query, cache, meta.block_table[:batch_size], block_size, selected, metadata
+        table = meta.block_table[:batch_size]
+        direct_paged = (
+            cache.ndim == 2
+            and cache.dtype == torch.uint8
+            and cache.shape[1] == C8_ROW_BYTES
+            and cache.is_contiguous()
+            and 0 < block_size <= 1024
+            and block_size % 16 == 0
+            and cache.shape[0] % block_size == 0
+            and table.dtype == torch.int32
+            and table.is_contiguous()
         )
-        selected = selected.flatten(0, 1)
+        shared_paged = cache.ndim == 2 and cache.dtype == torch.uint8 and cache.shape[1] > C8_ROW_BYTES
+        selected = None
+        if direct_paged or shared_paged:
+            from .attention_ops import attend_paged_swa_c8, prepare_shared_swa_c8
+
+            lengths = (logical + 1).clamp(0, window)
+            starts = (logical + 1 - window).clamp_min(0)
+            if direct_paged:
+                context = attend_paged_swa_c8(
+                    query, cache, table, block_size, starts, lengths, window, layer.learnable_sink_param, layer.scale
+                )
+                logger.info_once("HYV4 Flash Decode uses native paged SWA C8 attention")
+            else:
+                layout = geometry.get("shared_native_swa_c8")
+                if layout is None:
+                    layout = prepare_shared_swa_c8(starts, lengths, seq_lens, window)
+                    geometry["shared_native_swa_c8"] = layout
+                read, local_starts, local_table, local_page_size = layout
+                packed = layer._gather(cache, table, block_size, read, slice(C8_ROW_BYTES))
+                context = attend_paged_swa_c8(
+                    query,
+                    packed.view(-1, C8_ROW_BYTES),
+                    local_table,
+                    local_page_size,
+                    local_starts,
+                    lengths,
+                    window,
+                    layer.learnable_sink_param,
+                    layer.scale,
+                )
+                logger.info_once("HYV4 Flash Decode uses shared paged SWA C8 windows")
+            if snapshot is not None:
+                lane = torch.arange(window, device=query.device)
+                selected = (starts[..., None] + lane).masked_fill(lane >= lengths[..., None], -1)
+        else:
+            if getattr(layer, "decode_data_fusions", False):
+                from .attention_ops import window_c8_selection
+
+                selected, metadata = window_c8_selection(logical, window)
+            else:
+                lane = torch.arange(window, device=query.device)
+                lengths = (logical + 1).clamp(0, window)
+                selected = (logical + 1 - window).clamp_min(0)[..., None] + lane
+                selected.masked_fill_(lane >= lengths[..., None], -1)
+                metadata = None
+            context = _compact_c8_context(layer, query, cache, table, block_size, selected, metadata)
+            logger.info_once("HYV4 Flash uses compact CANN C8 attention for sliding-window Decode.")
         value = _head_bmm(context, wv)
         out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
         out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
         if snapshot is not None:
-            snapshot[:num_tokens, :window].copy_(selected)
-        logger.info_once("HYV4 Flash uses compact CANN C8 attention for sliding-window Decode.")
+            assert selected is not None
+            snapshot[:num_tokens, :window].copy_(selected.flatten(0, 1))
         return
     if (
         shared_positions is not None

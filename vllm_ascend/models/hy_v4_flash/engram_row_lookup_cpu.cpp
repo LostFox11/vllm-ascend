@@ -28,3 +28,38 @@ extern "C" __attribute__((visibility("default"))) int hy4_engram_rows(
   }
   return 0;
 }
+
+// Uses the same shard clamp and FP32 INT8 dequantization as FlashEmbedding.forward.
+extern "C" __attribute__((visibility("default"))) int hy4_engram_int8_rows(
+    const int32_t* hashes, const int8_t* const* weights, const float* const* scales, const int64_t* metadata,
+    float* output, int64_t layers, int64_t tokens, int64_t total_heads, int64_t local_heads, int64_t dim,
+    int64_t group_size) {
+  if (!hashes || !weights || !scales || !metadata || !output || layers != 4 || tokens < 0 || total_heads <= 0 ||
+      local_heads <= 0 || dim <= 0 || group_size <= 0 || dim % group_size)
+    return -1;
+  const int64_t groups = dim / group_size;
+  for (int64_t layer = 0; layer < layers; ++layer) {
+    const auto* shard = metadata + layer * 4;
+    if (!weights[layer] || !scales[layer] || shard[0] < 0 || shard[1] > total_heads ||
+        shard[1] - shard[0] != local_heads || shard[3] <= shard[2])
+      return -2;
+  }
+  for (int64_t layer = 0; layer < layers; ++layer) {
+    const auto* shard = metadata + layer * 4;
+    for (int64_t token = 0; token < tokens; ++token) {
+      const auto* hash = hashes + (layer * tokens + token) * total_heads + shard[0];
+      for (int64_t head = 0; head < local_heads; ++head) {
+        const int64_t index = std::clamp(int64_t(hash[head]) - shard[2], int64_t(0), shard[3] - shard[2] - 1);
+        const auto* codes = weights[layer] + index * dim;
+        const auto* group_scales = scales[layer] + index * groups;
+        auto* dst = output + ((layer * tokens + token) * local_heads + head) * dim;
+        for (int64_t group = 0; group < groups; ++group) {
+          const float scale = group_scales[group];
+          for (int64_t column = group * group_size; column < (group + 1) * group_size; ++column)
+            dst[column] = static_cast<float>(codes[column]) * scale;
+        }
+      }
+    }
+  }
+  return 0;
+}

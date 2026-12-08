@@ -505,8 +505,24 @@ def _lookup_library():
         return None
 
 
+@lru_cache(maxsize=1)
+def _int8_lookup_function(library):
+    fn = getattr(library, "hy4_engram_int8_rows", None)
+    if fn is not None:
+        fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_void_p,
+            *([ctypes.c_int64] * 6),
+        ]
+        fn.restype = ctypes.c_int
+    return fn
+
+
 class _RowWorkspace:
-    def __init__(self, hashes, rows, embeddings, capacity, signature):
+    def __init__(self, hashes, rows, embeddings, capacity, signature, scales):
         self.signature = signature
         self.capacity = capacity
         layers, _, heads = hashes.shape
@@ -514,10 +530,13 @@ class _RowWorkspace:
         self.hash_host = torch.empty(layers * capacity * heads, dtype=torch.int32, pin_memory=True)
         self.hash_device = torch.empty_like(self.hash_host, device=hashes.device)
         size = layers * capacity * local_heads * dim
-        self.row_host = torch.empty(size, dtype=torch.bfloat16, pin_memory=True)
-        self.row_device = torch.empty(size, dtype=torch.bfloat16, device=hashes.device)
+        row_dtype = torch.float32 if scales else torch.bfloat16
+        self.row_host = torch.empty(size, dtype=row_dtype, pin_memory=True)
+        self.row_device = torch.empty(size, dtype=row_dtype, device=hashes.device)
         self.weights = tuple(e.embedding.weight for e in embeddings)
         self.pointers = (ctypes.c_void_p * layers)(*(w.data_ptr() for w in self.weights))
+        self.scales = scales
+        self.scale_pointers = (ctypes.c_void_p * layers)(*(t.data_ptr() for t in scales)) if scales else None
         self.metadata = (ctypes.c_int64 * (layers * METADATA_FIELDS))(
             *(value for e in embeddings for value in (e.head_start, e.head_end, e.vocab_start, e.vocab_end))
         )
@@ -580,6 +599,8 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None, *, executor
     shape = tuple(rows[0].shape)
     if len(shape) != 3 or shape[0] != tokens:
         return False
+    int8 = all(getattr(embedding, "int8", False) for embedding in embeddings)
+    weight_dtype = torch.int8 if int8 else torch.bfloat16
     for embedding, out in zip(embeddings, rows, strict=True):
         weight = embedding.embedding.weight
         if (
@@ -587,7 +608,7 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None, *, executor
             or out.dtype != torch.float32
             or out.device != hashes.device
             or weight.device.type != "cpu"
-            or weight.dtype != torch.bfloat16
+            or weight.dtype != weight_dtype
             or not weight.is_contiguous()
             or weight.ndim != 2
             or embedding.fp8
@@ -600,6 +621,23 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None, *, executor
             or weight.shape[0] < embedding.vocab_end - embedding.vocab_start
         ):
             return False
+    scales = ()
+    group_size = 0
+    if int8:
+        group_size = embeddings[0].scale_group
+        if group_size is None or group_size <= 0 or shape[2] % group_size:
+            return False
+        scales = tuple(e.embedding.scale for e in embeddings)
+        if any(
+            e.scale_group != group_size
+            or scale is None
+            or scale.device.type != "cpu"
+            or scale.dtype != torch.float32
+            or not scale.is_contiguous()
+            or tuple(scale.shape) != (e.embedding.weight.shape[0], shape[2] // group_size)
+            for e, scale in zip(embeddings, scales, strict=True)
+        ):
+            return False
     if packed_hashes is not None and (
         packed_hashes.shape != hashes.shape
         or packed_hashes.dtype != hashes.dtype
@@ -610,13 +648,17 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None, *, executor
     library = _lookup_library()
     if library is None:
         return False
-    fn = library[1]
+    fn = _int8_lookup_function(library[0]) if int8 else library[1]
+    if fn is None:
+        return False
     if tokens == 0:
         return True
     signature = (
         heads,
         shape[1:],
         hashes.device,
+        group_size,
+        tuple(scale.data_ptr() for scale in scales),
         tuple(
             (
                 e.embedding.weight.data_ptr(),
@@ -635,7 +677,7 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None, *, executor
         if workspace is not None and workspace.pending:
             workspace.consumed.synchronize()
         capacity = max(tokens, state._graph_hashes.shape[1])
-        workspace = state._engram_row_workspace = _RowWorkspace(hashes, rows, embeddings, capacity, signature)
+        workspace = state._engram_row_workspace = _RowWorkspace(hashes, rows, embeddings, capacity, signature, scales)
     if workspace.pending:
         # CPU pinned buffers cannot be overwritten while the previous H2D reads them.
         workspace.consumed.synchronize()
@@ -662,6 +704,9 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None, *, executor
         shape[1],
         shape[2],
     )
+    if int8:
+        args = (*args[:2], workspace.scale_pointers, *args[2:], group_size)
+        graph_logger.info_once("HYV4 batches INT8 Engram CPU lookup with FP32 output")
     if executor is not None:
         future = executor.submit(_lookup_engram_rows_after_download, workspace.download, fn, args)
         return _PendingEngramRows(future, workspace, rows, row_count, shape)
@@ -993,7 +1038,7 @@ class FlashModelState(AscendModelState):
             if rows and all(
                 output.shape == rows[0].shape
                 and embedding.embedding.weight.device.type == "cpu"
-                and embedding.embedding.weight.dtype == torch.bfloat16
+                and (embedding.embedding.weight.dtype == torch.bfloat16 or getattr(embedding, "int8", False))
                 and not embedding.fp8
                 for embedding, output in zip(self._engram_embeddings, rows, strict=True)
             ):
