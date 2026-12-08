@@ -277,7 +277,9 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
             hc_pre_eps=pre.hc_eps,
             hc_post_scale=pre.magnitude,
         )
-        return hidden_states, post.squeeze(-1), residual
+        # MegaMHC adds hc_pre_eps only to the pre gate. HY4's two-scale
+        # iHC also adds hc_eps to the post gate before the next residual.
+        return hidden_states, post.squeeze(-1).add_(pre.hc_eps), residual
 
     def _finish_mega_mhc_mlp(self, positions, hidden_states, post_gates, residual):
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
