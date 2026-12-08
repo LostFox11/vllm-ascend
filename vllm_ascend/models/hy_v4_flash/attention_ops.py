@@ -99,6 +99,45 @@ def attend_compact_c8(query, packed, selected, sink, scale, *, fuse_metadata=Fal
     return context[:, 0].masked_fill(lengths[:, None, None] == 0, 0)
 
 
+def attend_paged_swa_c8(query, cache, table, block_size, starts, lengths, window, sink, scale):
+    """Read each SWA verification window directly from the original FP8 KV pages."""
+    batch, queries = lengths.shape
+    starts = starts.reshape(-1, 1).to(torch.int32)
+    lanes = torch.arange(window, device=query.device, dtype=torch.int32)
+    indices = (starts + lanes).clamp_max_(table.shape[-1] * block_size - 1)
+    # Keep one logical query per batch so CANN applies each window's own KV bound.
+    query_ends = starts.flatten() + lengths.reshape(-1).to(torch.int32)
+    result = c8_sparse_attention(
+        query[:, None].contiguous(),
+        cache.view(-1, block_size, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn),
+        indices.view(batch * queries, 1, 1, window),
+        sink.contiguous(),
+        scale,
+        block_table=table.repeat_interleave(queries, dim=0),
+        actual_seq_lengths_kv=query_ends.clamp_min(1),
+        sparse_block_size=1,
+        layout_query="BSND",
+        layout_kv="PA_BSND",
+    )
+    return result[:, 0].masked_fill(lengths.reshape(-1, 1, 1) == 0, 0)
+
+
+_SHARED_SWA_C8_PAGE_SIZE = 64
+
+
+def prepare_shared_swa_c8(starts, lengths, seq_lens, window):
+    """Map all adjacent SWA verification windows to one dense C8 region per request."""
+    batch, queries = starts.shape
+    page_size = _SHARED_SWA_C8_PAGE_SIZE
+    pages = (window + queries - 2 + page_size) // page_size
+    first = (seq_lens - queries + 1 - window).clamp_min(0)
+    lanes = torch.arange(pages * page_size, device=starts.device)
+    positions = torch.minimum(first[:, None] + lanes, (seq_lens - 1).clamp_min(0)[:, None])
+    local_starts = (starts - first[:, None]).masked_fill(lengths == 0, 0)
+    table = torch.arange(batch * pages, device=starts.device, dtype=torch.int32).view(batch, pages)
+    return positions, local_starts, table, page_size
+
+
 def _head_bmm(tokens: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     # [tokens, heads, in] x [heads, in, out] -> [tokens, heads, out].
     if (

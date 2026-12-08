@@ -1,0 +1,4 @@
+pr: 34
+entries:
+  - category: performance
+    text: HY4 Flash disaggregated Decode on Ascend 950 shares packed C8 KV rows across adjacent sliding-window verification queries.
