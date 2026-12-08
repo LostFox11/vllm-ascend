@@ -39,7 +39,7 @@ RESIDUAL_BLOCK = 1024
 
 @triton.jit
 def _compact_c8_indices_kernel(
-    selected, order, indices, lengths, active, candidates: tl.constexpr, block: tl.constexpr
+    selected, order, indices, lengths, active, queries: tl.constexpr, candidates: tl.constexpr, block: tl.constexpr
 ):
     row = tl.program_id(0)
     col = tl.arange(0, block)
@@ -47,9 +47,10 @@ def _compact_c8_indices_kernel(
     valid = live & (tl.load(selected + row * candidates + col, live, -1) >= 0)
     rank = tl.cumsum(valid.to(tl.int32), 0) - 1
     count = tl.sum(valid.to(tl.int32), 0)
-    # The two store masks address disjoint output ranges.
-    tl.store(order + row * candidates + rank, col.to(tl.int64), valid)
-    tl.store(order + row * candidates + col, 0, live & (col >= count))
+    # Select complete C8 rows from flattened [batch, candidates, row_bytes].
+    base = (row // queries) * candidates
+    tl.store(order + row * candidates + rank, base + col, valid)
+    tl.store(order + row * candidates + col, base, live & (col >= count))
     native_index = tl.where(col < count, col, -1)
     # A fully padded row uses one safe physical KV row and is zeroed below.
     native_index = tl.where((count == 0) & (col == 0), 0, native_index)
@@ -63,16 +64,14 @@ def compact_draft_c8_rows(rows, selected):
     batch, candidates, row_bytes = rows.shape
     queries = selected.shape[1] if selected.ndim == 3 else 1
     count = batch * queries
-    order = torch.empty((count, candidates), device=rows.device, dtype=torch.int64)
+    order = torch.empty(count * candidates, device=rows.device, dtype=torch.int32)
     indices = torch.empty((count, candidates), device=rows.device, dtype=torch.int32)
     lengths = torch.empty(count, device=rows.device, dtype=torch.int32)
     active = torch.empty(count, device=rows.device, dtype=torch.bool)
     _compact_c8_indices_kernel[(count,)](
-        selected.contiguous(), order, indices, lengths, active, candidates, triton.next_power_of_2(candidates)
+        selected.contiguous(), order, indices, lengths, active, queries, candidates, triton.next_power_of_2(candidates)
     )
-    source = rows[:, None].expand(batch, queries, candidates, row_bytes)
-    gather = order.view(batch, queries, candidates, 1).expand(-1, -1, -1, row_bytes)
-    packed = source.gather(2, gather).reshape(count, candidates, row_bytes)
+    packed = rows.flatten(0, 1).index_select(0, order).view(count, candidates, row_bytes)
     return packed, indices[:, None, None, :], lengths, active
 
 
@@ -299,8 +298,7 @@ class DFlyAttention(AscendHYV4FlashAttention):
         query_kv = self._pack_kv(kv_c, k_pe).reshape(batch, width, -1)
         flat_query_kv = query_kv.flatten(0, 1)
         share_history = (
-            source.use_pd_decode
-            and is_950()
+            is_950()
             and query.device.type == "npu"
             and self.use_fp8_cache
             and cache.dtype == torch.uint8
@@ -312,8 +310,8 @@ class DFlyAttention(AscendHYV4FlashAttention):
             selected = indices[first:last]
             tokens = slice(first * width, last * width)
             if share_history:
-                # build_reuse_indices repeats history across the query axis;
-                # only the causal tail changes. Keep that history shared in KV.
+                # Draft metadata shares history across queries in both deployment
+                # modes. Only the causal tail changes for each query.
                 history = selected[:, 0, :-width].clamp_min(0)
                 history_rows = self._gather(cache, block_table[first:last], block_size, history, slice(C8_ROW_BYTES))
                 rows = torch.cat((history_rows, query_kv[first:last]), dim=1)
