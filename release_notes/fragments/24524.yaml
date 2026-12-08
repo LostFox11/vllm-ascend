@@ -19,7 +19,11 @@ entries:
     text: >-
       HY4 Flash PD Decode on Ascend 950DT processes up to eight requests per tile for
       paged IndexPool selection and compact C8 attention to reduce score and
-      KV intermediates. Dedicated eager Prefill selects fused input preparation
+      KV intermediates. Set `enable_decode_engram_uva` to true in the Decode
+      service's additional config to read CPU-offloaded BF16 Engram weights
+      directly from mapped host memory with full graphs. TP1 can gather four
+      layers in one launch. The option defaults to false.
+      Dedicated eager Prefill selects fused input preparation
       and W4A8_MXFP routed-expert activation quantization for eligible batches.
       It shares compatible Q/KV projection inputs, widens native C8 attention
       head groups and reuses repeated Engram rows on mapped BF16 and groupwise
