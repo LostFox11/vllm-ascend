@@ -1,0 +1,4 @@
+pr: 34
+entries:
+  - category: performance
+    text: HY4 Flash Decode on Ascend 950 batches CPU-offloaded INT8 Engram lookup and reuses C8 KV reads across sliding windows. Rebuild the native Engram library to enable the INT8 path.
