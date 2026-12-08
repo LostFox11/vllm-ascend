@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -48,3 +49,34 @@ def test_prefill_indexer_uses_precomputed_projections():
     assert output is queries
     assert uses_bf16
     assert indexer.encode_queries.call_args.kwargs["projected"] is projections
+
+
+def test_mega_mhc_post_gate_keeps_hy4_ihc_epsilon(monkeypatch):
+    from vllm_ascend.models.hy_v4_flash import model
+
+    tokens, channels, width = 2, 4, 3
+    hidden = torch.zeros(tokens, width)
+    residual = torch.zeros(tokens, channels, width)
+    raw_post_gate = torch.full((tokens, channels, 1), 0.5)
+    eps = 1e-6
+    ops = ModuleType("cann_ops_transformer.ops")
+
+    def mega_mhc(*args, **kwargs):
+        assert kwargs["hc_pre_eps"] == eps
+        return residual, raw_post_gate.clone(), None, None, hidden, None, None
+
+    ops.mega_mhc = mega_mhc
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
+    stream = SimpleNamespace(npu_stream=0)
+    monkeypatch.setattr(model.torch, "npu", SimpleNamespace(current_stream=lambda device: stream), raising=False)
+    monkeypatch.setattr(model, "_mega_mhc_identity", lambda *args: None)
+    pre = SimpleNamespace(layernorm_epsilon=1e-5, hc_eps=eps, magnitude=2.0)
+    norm = SimpleNamespace(variance_epsilon=1e-5)
+
+    result, gates, result_residual = model.AscendHYV4FlashDecoderLayer._mega_mhc_boundary(
+        hidden, residual, raw_post_gate.squeeze(-1), (), pre, norm
+    )
+
+    assert result is hidden
+    assert result_residual is residual
+    torch.testing.assert_close(gates, raw_post_gate.squeeze(-1) + eps, rtol=0, atol=0)
