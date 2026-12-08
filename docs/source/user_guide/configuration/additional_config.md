@@ -462,3 +462,12 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## Experimental direct-paged sparse prefill
+
+| Key | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `enable_sparse_prefill_catlass` | boolean | `false` | Experimental Ascend 950 BF16 [T,32,576] C8 prefill, T>=2048, explicit ratio=4/budget=511 full-history proof. Reads 64/128-token paged cache directly; requires isolated ascend-catlass 2.3.0. Other inputs retain CANN. |
+
+This opt-in backend changes no model weights or cache-transfer format. Complete
+operator and model accuracy qualification before enabling it for serving.
