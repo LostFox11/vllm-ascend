@@ -10,7 +10,6 @@ from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
@@ -18,6 +17,8 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from . import cache, indexpool_ops
 from .attention_metadata import PackedC8KV
 from .config import uses_decode_fusions as uses_decode_fusions
+from .sparse_catlass import attend as attend_catlass
+from .sparse_catlass import supports as supports_catlass
 
 gather_c8_qk = cache.gather_c8_qk
 gather_c8_rows = cache.gather_c8_rows
@@ -69,13 +70,19 @@ def c8_sparse_attention(query, kv, indices, sink, scale, **layout):
     return context
 
 
-def attend_compact_c8(query, packed, selected, sink, scale):
+def attend_compact_c8(query, packed, selected, sink, scale, *, fuse_metadata=False, prepared_metadata=None):
     """Treat each verification slot as one independent sparse-attention batch."""
     queries, heads, _ = query.shape
     width = selected.shape[-1]
-    lengths = (selected >= 0).sum(dim=-1, dtype=torch.int32)
-    indices = torch.arange(width, device=query.device, dtype=torch.int32)
-    indices = indices.view(1, 1, 1, width).expand(queries, 1, 1, width).contiguous()
+    if prepared_metadata is not None:
+        lengths, used_lengths, indices = prepared_metadata
+    elif fuse_metadata:
+        lengths, used_lengths, indices = compact_c8_metadata(selected)
+    else:
+        lengths = (selected >= 0).sum(dim=-1, dtype=torch.int32)
+        used_lengths = lengths.clamp_min(1)
+        indices = torch.arange(width, device=query.device, dtype=torch.int32)
+        indices = indices.view(1, 1, 1, width).expand(queries, 1, 1, width).contiguous()
     # Valid candidates precede padding in both the sorted sparse history and
     # current partial group. Explicit lengths exclude padded tail positions.
     kv = packed.view(queries, width, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
@@ -85,7 +92,7 @@ def attend_compact_c8(query, packed, selected, sink, scale):
         indices,
         sink.contiguous(),
         scale,
-        actual_seq_lengths_kv=lengths.clamp_min(1),
+        actual_seq_lengths_kv=used_lengths,
         layout_query="BSND",
         layout_kv="BSND",
     )
@@ -447,6 +454,10 @@ def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
         packed_sin,
         rotary_mode="half",
     ).reshape_as(packed)
+    if fuse_layout and torch.npu.is_current_stream_capturing():
+        from .rope import pack_indexpool_rope_output
+
+        return pack_indexpool_rope_output(nope, rotated)
     return torch.cat((nope, rotated.to(dtype)), -1)
 
 
@@ -454,10 +465,8 @@ def prepare_indexpool_selection(visible, query_rows, pool_rows):
     """Prepare layer-independent selection metadata once per request/forward."""
     import cann_ops_transformer  # noqa: F401 - registers the CANN 9.3 operators
 
-    ratio, budget = 4, 511
-    cutoff = visible // ratio
-    used = cutoff[-1:].to(torch.int32).clamp_min(budget + 1)
-    residual = (visible[-1:] % ratio).to(torch.int32)
+    ratio, budget = _SELECTION_RATIO, _SELECTION_BUDGET
+    used, residual, cutoff, offsets = _indexpool_selection_geometry(visible)
     metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
         16,
         1,
@@ -473,7 +482,6 @@ def prepare_indexpool_selection(visible, query_rows, pool_rows):
         mask_mode=3,
         cmp_ratio=ratio,
     )
-    offsets = torch.arange(ratio, device=visible.device)
     return used, residual, metadata, cutoff, offsets
 
 
@@ -498,9 +506,12 @@ def native_indexpool_select(query, weights, pool, visible, selection_state=None,
         cmp_ratio=ratio,
         return_value=0,
     )
-    groups = groups.reshape(query.shape[0], budget).long().sort(-1).values
+    groups = groups.reshape(query.shape[0], budget)
     if fuse_postprocess:
-        return expand_decode_candidates(groups, visible)
+        # Expansion casts each selected group to INT64 before arithmetic.
+        # Keep the smaller native integer tensor through the value-only sort.
+        return expand_decode_candidates(groups.sort(-1).values, visible)
+    groups = groups.long().sort(-1).values
     history = (
         (groups[..., None] * ratio + offsets)
         .masked_fill(((groups < 0) | (groups >= cutoff[:, None]))[..., None], -1)
@@ -824,9 +835,7 @@ BANDED_HEADS = 16
 BANDED_FUSED_HEADS = 4 * BANDED_HEADS
 BANDED_MIN_QUERIES = 512
 BANDED_MAX_QUERIES = 4096
-BANDED_FULL_HEAD_MAX_QUERIES = 8192
 C8_DENSE_NATIVE_HEAD_GROUPS = (64, 32)
-C8_DENSE_MAX_QUERIES = 8192
 
 
 def _pack_c8_pages(cache, block_table, block_size, num_pages):
@@ -855,12 +864,20 @@ def attend_c8_v2(
     *,
     compact_prefix,
     packed_pages=None,
-    allow_wide_queries=False,
+    full_history=False,
 ):
     # The native paging layout requires a dense C8 row. HY4 caches with
     # appended state need packing, shared by all head groups in this chunk.
     num_pages = (seq_len + block_size - 1) // block_size
     dense_shape = query.size(0) - compact_prefix >= 512 and query.size(2) == 576 and selected.size(-1) == 2048
+    if (
+        selected.ndim == 2
+        and selected.shape == (query.shape[0], 2048)
+        and supports_catlass(
+            query, cache, block_table, block_size, seq_len, sink, compact_prefix, full_history=full_history
+        )
+    ):
+        return attend_catlass(query, cache, block_table, selected, seq_len, sink, scale, block_size)
     direct_paged = (
         not dense_shape
         and not compact_prefix
@@ -883,24 +900,6 @@ def attend_c8_v2(
         if packed_pages is None:
             packed_pages = _pack_c8_pages(cache, block_table, block_size, num_pages)
         packed = packed_pages.view(num_pages, block_size, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
-    if (
-        get_ascend_config().enable_sparse_prefill_catlass
-        and dense_shape
-        and not compact_prefix
-        and block_size == 64
-        and query.shape[1:] == (32, 576)
-        and query.dtype == torch.bfloat16
-        and sink.dtype == torch.float32
-        and query.device.type == "npu"
-        and is_950()
-        and packed.is_contiguous()
-        and num_pages <= 4096
-        and selected.ndim == 2
-        and sink.shape == (32,)
-    ):
-        from .sparse_catlass import attend
-
-        return attend(query, packed, selected.to(torch.int32).unsqueeze(1), sink, scale, seq_len)
     context = []
     if compact_prefix:
         early_kv_len = seq_len - query.size(0) + compact_prefix
@@ -947,16 +946,9 @@ def attend_c8_v2(
                 layout = paged_layout
             # Explicit sparse indices make query rows independent. Reuse the
             # same packed KV while keeping each native head group within the query tile limit.
-            # Long-context 32-head prefill accepts up to 8192 explicit query rows.
-            # Each selected index still addresses the same packed KV row.
             tiles = 1
             if native_group:
-                max_queries = (
-                    C8_DENSE_MAX_QUERIES
-                    if allow_wide_queries and heads == 32 and not compact_prefix
-                    else BANDED_MAX_QUERIES
-                )
-                tiles = (q.size(0) + max_queries - 1) // max_queries
+                tiles = (q.size(0) + BANDED_MAX_QUERIES - 1) // BANDED_MAX_QUERIES
             query_tiles = q.tensor_split(tiles) if tiles > 1 else (q,)
             index_tiles = indices.tensor_split(tiles) if tiles > 1 else (indices,)
             head_sink = sink[head_start:head_stop].contiguous()
@@ -1010,17 +1002,12 @@ def _prepare_banded_c8(cache, block_table, block_size, seq_len):
 
 
 def supports_banded_window(query, sink, window):
-    max_queries = (
-        BANDED_FULL_HEAD_MAX_QUERIES
-        if HAS_TRITON and query.ndim == 3 and query.shape[1] == BANDED_FUSED_HEADS
-        else BANDED_MAX_QUERIES
-    )
     return (
         query.device.type == "npu"
         and query.dtype == torch.bfloat16
         and query.ndim == 3
         and query.shape[-1] == 576
-        and BANDED_MIN_QUERIES <= query.shape[0] <= max_queries
+        and BANDED_MIN_QUERIES <= query.shape[0] <= BANDED_MAX_QUERIES
         and window == 512
         and query.shape[1] >= BANDED_HEADS
         and sink.dtype == torch.float32
@@ -1081,12 +1068,9 @@ def _attend_c8_banded(query, cache, block_table, block_size, seq_len, sink, scal
     return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1)
 
 
-def attend_c8_window(query, cache, block_table, block_size, seq_len, sink, scale, *, window, allow_wide_queries=False):
+def attend_c8_window(query, cache, block_table, block_size, seq_len, sink, scale, *, window):
     """Attend to full causal windows, limiting each launch to its local KV pages."""
-    num_queries = query.size(0)
-    if num_queries <= BANDED_MAX_QUERIES or (
-        allow_wide_queries and seq_len - num_queries >= window - 1 and supports_banded_window(query, sink, window)
-    ):
+    if query.size(0) <= BANDED_MAX_QUERIES:
         return _attend_c8_window_chunk(query, cache, block_table, block_size, seq_len, sink, scale, window)
     contexts = []
     start = seq_len - query.size(0)
@@ -1164,3 +1148,163 @@ class PrefillAttentionOps:
             product, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT
         )
         return quantized, scale.view(torch.uint8)
+
+
+@triton.jit
+def _prepare_indexpool_geometry(
+    visible,
+    used,
+    residual,
+    cutoff,
+    offsets,
+    ROWS: tl.constexpr,
+    STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    LOG2_RATIO: tl.constexpr,
+    RATIO: tl.constexpr,
+    MIN_USED: tl.constexpr,
+):
+    lane = tl.arange(0, BLOCK)
+    index = tl.program_id(0) * BLOCK + lane
+    position = tl.load(visible + index * STRIDE, index < ROWS, other=0)
+    # Arithmetic shift is floor division for signed integers, including -1
+    # padding. Keep the original int32 cast BEFORE the used-length clamp.
+    quotient = position >> LOG2_RATIO
+    tl.store(cutoff + index, quotient, index < ROWS)
+    if tl.program_id(0) == 0:
+        last_position = tl.load(visible + (ROWS - 1) * STRIDE)
+        last_cutoff = (last_position >> LOG2_RATIO).to(tl.int32)
+        tl.store(used, tl.maximum(last_cutoff, MIN_USED))
+        tl.store(residual, (last_position & (RATIO - 1)).to(tl.int32))
+        tl.store(offsets + lane, lane.to(tl.int64), lane < RATIO)
+
+
+def _indexpool_selection_geometry(visible):
+    if (
+        visible.device.type == "npu"
+        and is_950()
+        and visible.ndim == 1
+        and 0 < visible.numel() <= _SELECTION_BLOCK
+        and visible.dtype in (torch.int32, torch.int64)
+    ):
+        cutoff = torch.empty_like(visible)
+        used = torch.empty(1, dtype=torch.int32, device=visible.device)
+        residual = torch.empty_like(used)
+        offsets = torch.empty(_SELECTION_RATIO, dtype=torch.int64, device=visible.device)
+        _prepare_indexpool_geometry[(1,)](
+            visible,
+            used,
+            residual,
+            cutoff,
+            offsets,
+            visible.numel(),
+            visible.stride(0),
+            _SELECTION_BLOCK,
+            _SELECTION_LOG2_RATIO,
+            _SELECTION_RATIO,
+            _SELECTION_BUDGET + 1,
+            num_warps=1,
+        )
+        return used, residual, cutoff, offsets
+    cutoff = visible // _SELECTION_RATIO
+    used = cutoff[-1:].to(torch.int32).clamp_min(_SELECTION_BUDGET + 1)
+    residual = (visible[-1:] % _SELECTION_RATIO).to(torch.int32)
+    offsets = torch.arange(_SELECTION_RATIO, device=visible.device)
+    return used, residual, cutoff, offsets
+
+
+@triton.jit
+def _compact_c8_metadata(
+    selected,
+    lengths,
+    used_lengths,
+    indices,
+    WIDTH: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    COLUMN_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    lane = tl.arange(0, BLOCK)
+    position = tl.load(selected + row * ROW_STRIDE + lane * COLUMN_STRIDE, lane < WIDTH, other=-1)
+    length = tl.sum((position >= 0).to(tl.int32), 0)
+    tl.store(lengths + row, length)
+    tl.store(used_lengths + row, tl.maximum(length, 1))
+    tl.store(indices + row * WIDTH + lane, lane, lane < WIDTH)
+
+
+def compact_c8_metadata(selected):
+    queries, width = selected.shape
+    lengths = torch.empty((queries,), dtype=torch.int32, device=selected.device)
+    used_lengths = torch.empty_like(lengths)
+    indices = torch.empty((queries, 1, 1, width), dtype=torch.int32, device=selected.device)
+    _compact_c8_metadata[(queries,)](
+        selected,
+        lengths,
+        used_lengths,
+        indices,
+        width,
+        *selected.stride(),
+        triton.next_power_of_2(width),
+        num_warps=4,
+    )
+    return lengths, used_lengths, indices
+
+
+@triton.jit
+def _window_c8_selection(
+    logical,
+    selected,
+    lengths,
+    used_lengths,
+    indices,
+    QUERIES: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    COLUMN_STRIDE: tl.constexpr,
+    WINDOW: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    lane = tl.arange(0, BLOCK)
+    position = tl.load(logical + row // QUERIES * ROW_STRIDE + row % QUERIES * COLUMN_STRIDE).to(tl.int64)
+    length = tl.minimum(tl.maximum(position + 1, 0), WINDOW).to(tl.int32)
+    start = tl.maximum(position + 1 - WINDOW, 0)
+    value = tl.where(lane < length, start + lane, -1)
+    tl.store(selected + row * WINDOW + lane, value, lane < WINDOW)
+    tl.store(indices + row * WINDOW + lane, lane, lane < WINDOW)
+    tl.store(lengths + row, length)
+    tl.store(used_lengths + row, tl.maximum(length, 1))
+
+
+def window_c8_selection(logical, window):
+    batch, queries = logical.shape
+    selected = torch.empty((batch, queries, window), dtype=torch.int64, device=logical.device)
+    lengths = torch.empty((batch * queries,), dtype=torch.int32, device=logical.device)
+    used_lengths = torch.empty_like(lengths)
+    indices = torch.empty((batch * queries, 1, 1, window), dtype=torch.int32, device=logical.device)
+    _window_c8_selection[(batch * queries,)](
+        logical,
+        selected,
+        lengths,
+        used_lengths,
+        indices,
+        queries,
+        *logical.stride(),
+        window,
+        triton.next_power_of_2(window),
+        num_warps=4,
+    )
+    return selected, (lengths, used_lengths, indices)
+
+
+BANDED_HEADS = 16
+BANDED_FUSED_HEADS = 4 * BANDED_HEADS
+BANDED_MIN_QUERIES = 512
+BANDED_MAX_QUERIES = 4096
+C8_DENSE_NATIVE_HEAD_GROUPS = (64, 32)
+
+GATE_BLOCK_SIZE = 1024
+_SELECTION_RATIO = 4
+_SELECTION_LOG2_RATIO = 2
+_SELECTION_BUDGET = 511
+_SELECTION_BLOCK = 128

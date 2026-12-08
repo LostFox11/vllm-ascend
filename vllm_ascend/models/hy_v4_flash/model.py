@@ -26,13 +26,26 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_sh
 from .attention import AscendHYV4FlashAttention, FlashAttentionBackend
 from .attention_metadata import get_flash_attention_metadata
 from .attention_ops import is_prefill_batch
-from .config import has_cann_prefill_operators, is_decode_consumer, uses_eager_prefill_fusions, uses_prefill_ops
+from .config import (
+    is_decode_consumer,
+    uses_decode_fusions,
+    uses_prefill_ops,
+)
 from .engram import FlashEngram, FlashNgramHashState
 from .ihc import FlashHCHeadLayer, FlashHCLayer
 from .moe import AscendFlashMoE
 
 FLASHCOMM_950_PEER_BYTES = 768 * 1024
 logger = init_logger_ascend(__name__)
+
+
+@lru_cache
+def _has_mega_mhc_operator():
+    try:
+        from cann_ops_transformer import ops
+    except ImportError:
+        return False
+    return hasattr(ops, "mega_mhc")
 
 
 @lru_cache(maxsize=8)
@@ -88,14 +101,15 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
             raise ValueError("HYV4 Flash Ascend requires FP8 weights with 128x128 block scales")
     elif model.quantization == "ascend":
         description = getattr(vllm_config.quant_config, "quant_description", {})
-        if (
-            not is_950()
-            or description.get("model_quant_type") != "W4A8_MXFP"
-            or description.get("group_size", 32) != 32
-        ):
-            raise ValueError("HYV4 Flash ModelSlim requires W4A8_MXFP with group size 32 on Ascend 950")
+        recipe = description.get("model_quant_type")
+        supported = recipe == "W4A8_MXFP" or (recipe == "W4A4_MXFP4" and uses_prefill_ops(vllm_config))
+        if not is_950() or not supported or description.get("group_size", 32) != 32:
+            raise ValueError(
+                "HYV4 Flash ModelSlim requires W4A8_MXFP with group size 32 on Ascend 950. "
+                "Dedicated prefill also supports W4A4_MXFP4 with the same constraints."
+            )
     elif model.quantization is not None:
-        raise ValueError("HYV4 Flash Ascend accepts BF16, block-wise FP8, or ModelSlim W4A8_MXFP checkpoints")
+        raise ValueError("HYV4 Flash Ascend accepts BF16, block-wise FP8, or supported ModelSlim checkpoints")
     if get_ascend_config().enable_fused_mc2:
         raise ValueError("HYV4 Flash Ascend requires fused MC2 disabled")
     spec = vllm_config.speculative_config
@@ -166,12 +180,13 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
         self.defer_reduction = False
         self.ihc_attn_boundary = self.ihc_mlp_boundary = None
         parallel = vllm_config.parallel_config
+        self._use_mega_mhc_decode = uses_decode_fusions(vllm_config)
         self._use_mega_mhc = (
-            uses_eager_prefill_fusions(vllm_config)
+            self._use_mega_mhc_decode
             and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
             and config.enable_ihc
             and config.hidden_size == 3072
-            and has_cann_prefill_operators("mega_mhc")
+            and _has_mega_mhc_operator()
         )
         self._mega_mhc_params = None
         self._mega_mhc_attention_params = None
@@ -276,7 +291,8 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
             hc_pre_eps=pre.hc_eps,
             hc_post_scale=pre.magnitude,
         )
-        return hidden_states, post.squeeze(-1), residual
+        # MegaMHC adds epsilon to pre gates only; HY4 also offsets post gates.
+        return hidden_states, post.squeeze(-1) + pre.hc_eps, residual
 
     def _finish_mega_mhc_mlp(self, positions, hidden_states, post_gates, residual):
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
@@ -288,22 +304,28 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
             self.hc_mlp_layer.hc_pre,
             self.post_attention_layernorm,
         )
-        logger.info_once("HYV4 Prefill uses CANN MegaMHC for the attention-to-MLP boundary.")
+        logger.info_once("HYV4 Flash uses CANN MegaMHC for the attention-to-MLP boundary.")
         return self.mlp(hidden_states), residual, post_gates
 
-    def _has_mega_mhc_prefill(self):
+    def _has_mega_mhc_batch(self):
         if self.sequence_parallel or self._mega_mhc_params is None:
             return False
-        return is_prefill_batch(get_flash_attention_metadata(self.self_attn.layer_name))
+        meta = get_flash_attention_metadata(self.self_attn.layer_name)
+        return (
+            getattr(self, "_use_mega_mhc_decode", False)
+            and meta is not None
+            and meta.decode_seq_lens is not None
+            and not is_prefill_batch(meta)
+        )
 
     def _can_use_mega_mhc(self, hidden_states):
         return (
             hidden_states.ndim == 3
-            and hidden_states.shape[0] >= 2048
+            and hidden_states.shape[0] >= 1
             and hidden_states.shape[1:] == (4, 3072)
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.is_contiguous()
-            and self._has_mega_mhc_prefill()
+            and self._has_mega_mhc_batch()
         )
 
     def _forward_ihc(self, positions, hidden_states):
@@ -495,9 +517,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
             layer_name = self.layers[self.start_layer].self_attn.layer_name
             hashes = self._prepare_engram_hashes(input_ids, lookback_token_ids, layer_name)
         cross_layer_mega_mhc = (
-            not self.pipeline_parallel
-            and hidden.shape[0] >= 2048
-            and self.layers[self.start_layer]._has_mega_mhc_prefill()
+            not self.pipeline_parallel and hidden.shape[0] >= 1 and self.layers[self.start_layer]._has_mega_mhc_batch()
         )
         pending = None
         for layer_index in range(self.start_layer, self.end_layer):
@@ -516,7 +536,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                     layer.hc_attn_layer.hc_pre,
                     layer.input_layernorm,
                 )
-                logger.info_once("HYV4 Prefill uses cross-layer CANN MegaMHC boundaries.")
+                logger.info_once("HYV4 Flash uses cross-layer CANN MegaMHC boundaries.")
             elif cross_layer_mega_mhc and layer._can_use_mega_mhc(hidden):
                 attention = layer._prepare_mega_mhc_attention(hidden)
             else:
