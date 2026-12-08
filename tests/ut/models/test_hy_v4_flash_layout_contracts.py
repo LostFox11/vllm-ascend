@@ -97,7 +97,7 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
     calls = []
 
-    def compact(query, packed, selected, sink, scale):
+    def compact(query, packed, selected, sink, scale, **kwargs):
         calls.append(selected.clone())
         assert packed.shape == (3 * queries, window, C8_ROW_BYTES)
         return torch.ones(3 * queries, heads, 512, dtype=torch.bfloat16)
@@ -205,7 +205,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
     cache[:, 0] = torch.arange(cache.shape[0]).to(torch.uint8)
     observed = []
 
-    def compact(q, packed, selected, sink, scale):
+    def compact(q, packed, selected, sink, scale, **kwargs):
         observed.append(q.shape[0] // queries)
         return torch.stack((q.flatten(), packed[:, -1, 0], selected[:, -1]), dim=1)
 
@@ -237,7 +237,7 @@ def test_sparse_verification_keeps_c8_batched_for_both_indexpool_routes(monkeypa
     request_tiles = []
     single_requests = []
 
-    def select(q, weights, pages, page_table, visible, max_groups):
+    def select(q, weights, pages, page_table, visible, max_groups, **kwargs):
         size = page_table.shape[0]
         request_tiles.append(size)
         assert torch.equal(q.view(size, queries)[:, 0], page_table.flatten() * queries)
@@ -251,7 +251,7 @@ def test_sparse_verification_keeps_c8_batched_for_both_indexpool_routes(monkeypa
         assert visible.shape == (queries,)
         return q
 
-    def compact(layer, q, kv, page_table, block_size, selected):
+    def compact(layer, q, kv, page_table, block_size, selected, prepared_metadata=None, **kwargs):
         assert selected.shape == (batch, queries, 1)
         torch.testing.assert_close(selected.view(-1, 1), rows)
         return selected.view(-1, 1)
