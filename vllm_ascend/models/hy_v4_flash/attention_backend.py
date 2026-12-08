@@ -750,10 +750,16 @@ def _attend_eager(layer, meta, cache, block_size, hidden, q_c, positions, query,
     return out
 
 
-def _compact_c8_context(layer, query, cache, table, block_size, selected, prepared_metadata=None):
+def _compact_c8_context(layer, query, cache, table, block_size, selected, prepared_metadata=None, seq_lens=None):
     from .attention_ops import attend_compact_c8
 
     batch, queries, width = selected.shape
+    if seq_lens is not None:
+        from .sparse_catlass_decode import attend
+
+        context = attend(query, cache, table, block_size, selected, seq_lens, layer.learnable_sink_param, layer.scale)
+        if context is not None:
+            return context
     contexts = []
     for requests in _request_tiles(batch):
         size = requests.stop - requests.start
@@ -902,7 +908,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             selected.masked_fill_(lane >= lengths[..., None], -1)
             metadata = None
         context = _compact_c8_context(
-            layer, query, cache, meta.block_table[:batch_size], block_size, selected, metadata
+            layer, query, cache, meta.block_table[:batch_size], block_size, selected, metadata, seq_lens=seq_lens
         )
         selected = selected.flatten(0, 1)
         value = _head_bmm(context, wv)
@@ -1106,7 +1112,9 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         selected = batched_selected
         if snapshot is not None:
             snapshot[:num_tokens, : selected.shape[-1]].copy_(selected.flatten(0, 1))
-        context = _compact_c8_context(layer, query, cache, meta.block_table[:batch_size], block_size, selected)
+        context = _compact_c8_context(
+            layer, query, cache, meta.block_table[:batch_size], block_size, selected, seq_lens=seq_lens
+        )
         value = _head_bmm(context, wv)
         out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
         logger.info_once("HYV4 Flash uses batched compact CANN C8 attention for sparse Decode verification.")
@@ -1183,6 +1191,23 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                 selected = candidates[request]
         if snapshot is not None:
             snapshot[start:stop, : selected.shape[-1]].copy_(selected)
+        if not layer.use_pd_decode:
+            from .sparse_catlass_decode import attend
+
+            context = attend(
+                query[start:stop],
+                cache,
+                table.unsqueeze(0),
+                block_size,
+                selected.unsqueeze(0),
+                seq_lens[request : request + 1],
+                layer.learnable_sink_param,
+                layer.scale,
+            )
+            if context is not None:
+                value = _head_bmm(context, wv)
+                out[start:stop].copy_(value.reshape_as(out[start:stop]))
+                continue
         if (
             layer.use_pd_decode
             and layer.native_decode_attention
