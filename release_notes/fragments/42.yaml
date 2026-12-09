@@ -1,0 +1,7 @@
+pr: 42
+entries:
+  - category: performance
+    text: >-
+      HY4-Flash with BF16 IndexPool on four Ascend 950DT Decode ranks processed
+      2.07 requests/s at concurrency 64, up from 1.62 requests/s, in a
+      128K-input, 1,024-output-token workload with a warm local prefix cache.

@@ -9,7 +9,7 @@ pytest.importorskip("cann_ops_transformer")
 
 from vllm_ascend.device.device_config import is_950  # noqa: E402
 from vllm_ascend.hisparse.c8 import dequantize_c8_rows  # noqa: E402
-from vllm_ascend.models.hy_v4_flash.attention_ops import attend_compact_c8  # noqa: E402
+from vllm_ascend.models.hy_v4_flash.attention_ops import attend_compact_c8, native_indexpool_select  # noqa: E402
 from vllm_ascend.models.hy_v4_flash.compressed_indexer import (  # noqa: E402
     pack_c8_li_rows,
     prepare_tail,
@@ -17,6 +17,7 @@ from vllm_ascend.models.hy_v4_flash.compressed_indexer import (  # noqa: E402
 )
 from vllm_ascend.models.hy_v4_flash.indexpool_ops import (  # noqa: E402
     copy_pool_keys,
+    prepare_paged_indexpool_selection,
     refresh_pages,
     select_pages,
     select_pool_candidates,
@@ -72,6 +73,31 @@ def test_c8_graph_replay_matches_fp32_attention(rows, heads, width):
         assert torch.isfinite(actual).all()
         assert relative_l2 < 0.01
         assert torch.count_nonzero(actual[lengths == 0]) == 0
+
+
+def test_bf16_verify_tile_matches_contiguous_selection_with_trailing_padding():
+    batch, queries, groups = 8, 6, 4096
+    pages = torch.randn(groups // 16, 16, 1, 128, device="npu", dtype=torch.bfloat16)
+    tables = torch.stack([torch.randperm(len(pages), device="npu").int() for _ in range(batch)])
+    query = torch.randn(batch, queries, 16, 128, device="npu", dtype=torch.bfloat16)
+    weights = torch.rand(batch, queries, 16, device="npu")
+    visible = (
+        torch.arange(queries, device="npu")
+        + torch.tensor([6000, 8101, 9200, 13314, 2042, 3, 0, 12101], device="npu")[:, None]
+    )
+    visible[1, -2:] = -1
+    visible[6] = -1
+    state = prepare_paged_indexpool_selection(visible, groups, quantized=False, match_contiguous=True)
+    actual = select_pages(
+        query.flatten(0, 1), weights.flatten(0, 1), pages, tables, visible, groups, selection_state=state
+    )
+    for row in range(batch):
+        pool = pages.index_select(0, tables[row].long()).reshape(groups, 128)
+        sparse = native_indexpool_select(query[row], weights[row], pool, visible[row], fuse_postprocess=True)
+        dense = torch.arange(2048, device="npu").expand(queries, -1)
+        dense = dense.masked_fill(dense > visible[row, :, None], -1)
+        expected = torch.where((visible[row] // 4 > 511)[:, None], sparse, dense)
+        assert torch.equal(actual[row], expected)
 
 
 @pytest.mark.parametrize("batch", [2, 4, 8])

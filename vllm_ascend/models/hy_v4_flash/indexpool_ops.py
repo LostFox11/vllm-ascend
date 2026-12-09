@@ -761,6 +761,7 @@ def prepare_paged_indexpool_selection(
     ratio=RATIO,
     budget=BUDGET,
     fuse_postprocess=False,
+    match_contiguous=False,
 ):
     from cann_ops_transformer import ops
 
@@ -770,8 +771,13 @@ def prepare_paged_indexpool_selection(
     if fuse_postprocess:
         lengths, residual = paged_indexer_lengths(visible)
     else:
-        offsets = torch.arange(queries - 1, -1, -1, device=visible.device)
-        right_edge = (visible + offsets).masked_fill(visible < 0, 0).amax(dim=1)
+        if match_contiguous:
+            # The contiguous BF16 scorer takes the last captured query slot,
+            # including its padding sentinel, to form its sequence metadata.
+            right_edge = visible[:, -1]
+        else:
+            offsets = torch.arange(queries - 1, -1, -1, device=visible.device)
+            right_edge = (visible + offsets).masked_fill(visible < 0, 0).amax(dim=1)
         lengths = (right_edge // ratio).to(torch.int32).clamp_min(budget + 1)
         residual = (right_edge % ratio).to(torch.int32) if ratio != 1 else None
     metadata_op = ops.quant_lightning_indexer_metadata if quantized else ops.lightning_indexer_metadata
