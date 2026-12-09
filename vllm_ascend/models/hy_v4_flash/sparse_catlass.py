@@ -8,25 +8,42 @@ import torch
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 
+SPARSE_TOPK = 2048
+MIN_QUERY_ROWS = 2048  # Performance threshold for direct-paged CATLASS.
+_PAGE_SIZE = 64
+_MAX_PHYSICAL_PAGES = (1 << 32) // _PAGE_SIZE
 
-def supports(query, cache, table, block_size, seq_len, sink, compact_prefix=0, *, full_history=False):
-    """Shared predicate for skipping the asynchronous pack and selecting attention."""
+
+def validate_backend() -> None:
+    """Check the optional kernel at producer initialization, before the first request."""
+    if not is_950() or not get_ascend_config().enable_sparse_prefill_catlass:
+        return
+    try:
+        from . import sparse_catlass_kernel as kernel
+    except (ImportError, OSError) as exc:
+        raise RuntimeError(
+            "enable_sparse_prefill_catlass requires ascend-catlass 2.3.0 in the HY4 producer environment. "
+            "Install a compatible ascend-catlass runtime or disable the option to use CANN."
+        ) from exc
+    if not callable(getattr(kernel, "_run_quant_mode2", None)):
+        raise RuntimeError("HY4 CATLASS is missing its quant_mode=2 kernel entry point.")
+
+
+def supports_layout(query, cache, table, block_size, seq_len, sink):
+    """Check the direct-paged CATLASS layout before gathering sparse indices."""
     return (
         query.device.type == "npu"
         and is_950()
         and get_ascend_config().enable_sparse_prefill_catlass
         and query.dtype == torch.bfloat16
-        and full_history
         and query.ndim == 3
         and query.shape[1:] == (32, 576)
-        and query.shape[0] >= 2048
-        and seq_len - query.shape[0] >= 2048
-        and not compact_prefix
         and block_size in (64, 128)
         and cache.dtype == torch.uint8
         and cache.ndim == 2
         and cache.is_contiguous()
         and cache.shape[0] % block_size == 0
+        and 0 < cache.shape[0] // _PAGE_SIZE < _MAX_PHYSICAL_PAGES
         and cache.shape[1] >= 656
         and cache.shape[1] % 4 == 0
         and cache.storage_offset() % 4 == 0

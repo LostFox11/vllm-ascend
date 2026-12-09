@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from contextlib import ExitStack
-
 import pytest
 import torch
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.models.deepseek_v41.engram.npu import HostUvaBuffer
-from vllm_ascend.ops.triton.engram_lookup import try_gather_flash_engram_int8_rows
+from vllm_ascend.models.hy_v4_flash.engram import FlashEmbedding
 
 
 @pytest.mark.parametrize(
@@ -20,9 +17,9 @@ from vllm_ascend.ops.triton.engram_lookup import try_gather_flash_engram_int8_ro
         (137, 120, 12, False, 23, 2),
     ],
 )
-def test_hy4_mapped_int8_engram(tokens, width, group, repeated, vocab_start, head_stride):
+def test_hy4_int8_engram_prefetch_fallback(tokens, width, group, repeated, vocab_start, head_stride):
     if not is_950():
-        pytest.skip("HY4 mapped Prefill lookup requires Ascend A5")
+        pytest.skip("This HY4 Engram test targets Ascend A5")
 
     device = torch.device("npu", torch.npu.current_device())
     rows, heads = 8192, 16
@@ -52,24 +49,18 @@ def test_hy4_mapped_int8_engram(tokens, width, group, repeated, vocab_start, hea
     expected = (codes[local].float().unflatten(-1, (width // group, group)) * scales[local].unsqueeze(-1)).flatten(-2)
     expected.masked_fill_(~((selected >= vocab_start) & (selected < vocab_end)).unsqueeze(-1), 0)
 
-    owner = torch.nn.Module()
-    with ExitStack() as stack:
-        weight = HostUvaBuffer(codes.shape, codes.dtype, device, "test_weight", owner)
-        stack.callback(weight.close)
-        scale = HostUvaBuffer(scales.shape, scales.dtype, device, "test_scale", owner)
-        stack.callback(scale.close)
-        weight.tensor.copy_(codes)
-        scale.tensor.copy_(scales)
-        actual = try_gather_flash_engram_int8_rows(
-            hashes,
-            weight.ptrs,
-            scale.ptrs,
-            head_start,
-            head_end,
-            vocab_start,
-            vocab_end,
-            codes=weight.tensor,
-            scales=scale.tensor,
-        )
-        assert actual is not None
-        torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+    embedding = FlashEmbedding.__new__(FlashEmbedding)
+    torch.nn.Module.__init__(embedding)
+    embedding.embedding = torch.nn.Module()
+    embedding.embedding.weight = torch.nn.Parameter(codes, requires_grad=False)
+    embedding.embedding.scale = torch.nn.Parameter(scales, requires_grad=False)
+    embedding.int8 = True
+    embedding.dim = width
+    embedding.scale_group = group
+    embedding.head_start, embedding.head_end = head_start, head_end
+    embedding.vocab_start, embedding.vocab_end = vocab_start, vocab_end
+
+    actual = embedding.prefetch_rows(hashes)
+    assert actual.dtype == torch.float32
+    assert actual.device == hashes.device
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)

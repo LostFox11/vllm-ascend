@@ -1,5 +1,3 @@
-# 上板运行：kernel 命令在最终执行环境内加 timeout -k 5 60s；单例运行（一个 case/shape）>60s 视为失败，不得原样重试。
-# 每次运行后更新 ITERATIONS.md 的 Run Log（Timeout / Wall / Exit）。
 # ---------------------------------------------------------------------------
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
 # This program is free software, you can redistribute it and/or modify it under
