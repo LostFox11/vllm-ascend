@@ -1,5 +1,13 @@
 pr: 24524
 entries:
+  - category: bugfix
+    text: >-
+      HY4 Flash Decode retains constants used by every captured ACLGraph
+      bucket, preventing invalid outputs and lost speculative decoding
+      throughput when using larger request batches.
+    model: hy4-flash
+    hardware:
+      - 950DT
   - category: feature
     text: >-
       HY4 Flash supports text and vision-language serving on Ascend 950DT with
@@ -18,8 +26,10 @@ entries:
   - category: performance
     text: >-
       HY4 Flash PD Decode on Ascend 950DT processes up to eight requests per tile for
-      paged IndexPool selection and compact C8 attention to reduce score and
-      KV intermediates. Set `enable_decode_engram_uva` to true in the Decode
+      paged IndexPool selection and compact C8 attention for all request counts,
+      including partial final tiles, to reduce score and KV intermediates without
+      falling back to per-request IndexPool selection for larger batches.
+      Set `enable_decode_engram_uva` to true in the Decode
       service's additional config to read CPU-offloaded BF16 Engram weights
       directly from mapped host memory with full graphs. TP1 can gather four
       layers in one launch. The option defaults to false.
