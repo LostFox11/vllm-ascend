@@ -861,7 +861,7 @@ def scatter_engram_rows(source, outputs):
     # HY4 model has four Engram layers; other layouts retain the original copies.
     if len(outputs) != 4 or source.ndim != 4 or not source.is_contiguous():
         return False
-    if source.dtype != torch.bfloat16 or source.device.type != "npu":
+    if source.dtype not in (torch.bfloat16, torch.float32) or source.device.type != "npu":
         return False
     if source.shape[0] != len(outputs):
         return False
