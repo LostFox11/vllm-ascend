@@ -479,7 +479,8 @@ class FlashEmbedding(nn.Module):
 
     def _allocate_storage(self, shape, dtype, leaf):
         read_only = self.map_decode_bf16 and leaf == "weight" and dtype == torch.bfloat16
-        map_weight = self.map_host_weight or read_only
+        map_prefill_weight = self.map_host_weight and dtype != torch.int8 and leaf != "scale"
+        map_weight = map_prefill_weight or read_only
         if self._shared_group is not None and shape[0]:
             if not map_weight:
                 buffer = PageableEngramBuffer(shape, dtype, self._shared_group)
@@ -533,7 +534,7 @@ class FlashEmbedding(nn.Module):
         if self.cpu_offload:
             storage = {
                 "device": "cpu",
-                "pin_memory": self.map_host_weight,
+                "pin_memory": map_prefill_weight and self.map_host_weight,
             }
         return torch.empty(shape, dtype=dtype, **storage)
 
@@ -640,28 +641,6 @@ class FlashEmbedding(nn.Module):
         return (codes * scales).flatten(-2)
 
     def _prefetch_int8(self, hashes):
-        if self.map_host_weight:
-            from vllm_ascend.models.deepseek_v41.engram.npu import HostUvaBuffer, SharedUvaBuffer
-            from vllm_ascend.ops.triton.engram_lookup import try_gather_flash_engram_int8_rows
-
-            weight = self._host_buffers.get("weight")
-            scale = self._host_buffers.get("scale")
-            mapped_types = (HostUvaBuffer, SharedUvaBuffer)
-            if isinstance(weight, mapped_types) and isinstance(scale, mapped_types):
-                rows = try_gather_flash_engram_int8_rows(
-                    hashes,
-                    weight.ptrs,
-                    scale.ptrs,
-                    self.head_start,
-                    self.head_end,
-                    self.vocab_start,
-                    self.vocab_end,
-                    codes=weight.tensor,
-                    scales=scale.tensor,
-                )
-                if rows is not None:
-                    logger.info_once("HYV4 Flash Engram uses mapped NPU INT8 groupwise lookup.")
-                    return rows
         local_hashes = hashes[:, self.head_start : self.head_end]
         rows, flat_local = self.gather_rows(hashes)
         rows = self._dequant_int8(rows, flat_local)

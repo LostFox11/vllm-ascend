@@ -15,6 +15,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbed
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+from vllm_ascend.ascend_forward_context import enable_read_only_prefill_mc2_mask
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
@@ -32,6 +33,7 @@ from .attention_metadata import flash_metadata_batch
 from .attention_ops import uses_decode_fusions
 from .config import uses_eager_prefill_fusions, uses_prefill_ops
 from .rope import Hy4PrefillRopeState, has_prefill_rope_row, prefill_rope_position
+from .sparse_catlass import validate_backend as validate_catlass_backend
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -688,6 +690,8 @@ class FlashModelState(AscendModelState):
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
+        if device.type == "npu" and uses_prefill_ops(vllm_config):
+            validate_catlass_backend()
         self._decode_optimizations = uses_decode_fusions(vllm_config) and device.type == "npu"
         self._graph_decode = False
         self._skip_decode_cpu_length_wait = False
@@ -759,8 +763,16 @@ class FlashModelState(AscendModelState):
                 for embedding in self._engram_embeddings
             )
 
+    def create_prefill_batch_preparer(self, max_num_reqs, device, padding):
+        if type(self) is FlashModelState and uses_eager_prefill_fusions(self.vllm_config):
+            from .prefill import FlashPrefill
+
+            enable_read_only_prefill_mc2_mask()
+            return FlashPrefill(max_num_reqs, device, padding)
+        return None
+
     def _prepare_prefill_inputs(self, input_batch: "AscendInputBatch", req_states):
-        prefill = input_batch.hy4_prefill
+        prefill = input_batch.prepared_prefill
         rope_positions = prefill.rope_positions if prefill is not None else None
         if rope_positions is None:
             inputs = super().prepare_inputs(input_batch, req_states)
@@ -770,8 +782,8 @@ class FlashModelState(AscendModelState):
         indices = prefill.vocab_indices if prefill is not None else None
         if indices is not None and not self.supports_mm_inputs:
             inputs["inputs_embeds"] = self._prefill_vocab_embedding.embed_hy4_local_indices(indices)
-            input_batch.hy4_text_vocab_embeddings = True
-        if input_batch.hy4_text_vocab_embeddings:
+            prefill.text_vocab_embeddings = True
+        if prefill is not None and prefill.text_vocab_embeddings:
             inputs["first_ihc_vocab"] = True
         worker = self.prompt_logprobs_worker
         if (
@@ -794,16 +806,6 @@ class FlashModelState(AscendModelState):
         if self._defer_hc_head and hidden_states.ndim == 3:
             hidden_states = self._flash_model.finish_hidden_states(hidden_states)
         return super().compute_sample_logits(hidden_states)
-
-    def custom_sampler(self, sampler):
-        if self._use_prefill_fusions:
-            from vllm.v1.worker.gpu.sample.sampler import Sampler
-
-            if type(sampler) is Sampler:
-                from .prefill import PrefillSampler
-
-                return PrefillSampler(sampler), None
-        return super().custom_sampler(sampler)
 
     def can_skip_decode_cpu_length_wait(self, batch, desc, manager):
         # Prompt lengths and completed-prefill state are exact scheduler data;
@@ -915,12 +917,12 @@ class FlashModelState(AscendModelState):
         input_ids = input_batch.input_ids[:num_tokens]
         self.execute_mm_encoder(scheduled_encoder_inputs)
         mm_embeds, is_mm_embed = self.gather_mm_embeddings(input_batch)
-        prefill = input_batch.hy4_prefill
+        prefill = input_batch.prepared_prefill
         indices = prefill.vocab_indices if prefill is not None else None
         needs_mm_token_mask = is_mm_embed is not None and getattr(self.model, "_has_oov_mm_tokens", False)
         if indices is not None and not mm_embeds and not needs_mm_token_mask:
             embeddings = self._prefill_vocab_embedding.embed_hy4_local_indices(indices)
-            input_batch.hy4_text_vocab_embeddings = True
+            prefill.text_vocab_embeddings = True
         else:
             embeddings = self.model.embed_input_ids(
                 input_ids,
@@ -951,7 +953,7 @@ class FlashModelState(AscendModelState):
             and self.model.token_lookback_depth > 0
             and input_batch.num_tokens_after_padding > 0
             and self.rope_state is not None
-            and (input_batch.hy4_prefill is None or input_batch.hy4_prefill.lookback_token_ids is None)
+            and (input_batch.prepared_prefill is None or input_batch.prepared_prefill.lookback_token_ids is None)
             # Original RopeState launches once for every mapping entry, while
             # hash uses num_reqs. Fall back if those scopes differ (padding).
             and input_batch.idx_mapping.ndim == 1
@@ -979,7 +981,7 @@ class FlashModelState(AscendModelState):
         depth = self.model.token_lookback_depth
         if depth == 0:
             return {}
-        prefill = input_batch.hy4_prefill
+        prefill = input_batch.prepared_prefill
         history = prefill.lookback_token_ids if prefill is not None else None
         if history is not None:
             return {"lookback_token_ids": history}

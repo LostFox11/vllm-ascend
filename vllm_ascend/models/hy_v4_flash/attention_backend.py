@@ -19,7 +19,7 @@ from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
 from . import attention_ops as triton_ops
-from . import compressed_indexer
+from . import compressed_indexer, sparse_catlass
 from .attention_metadata import FlashAttentionMetadata, flash_request_fields
 from .attention_ops import (
     BATCH_VERIFY_MAX_QUERIES,
@@ -51,7 +51,6 @@ from .indexpool_ops import (
     supports_c8_page_layout,
     write_pool_scores,
 )
-from .sparse_catlass import supports as supports_catlass
 
 logger = init_logger_ascend(__name__)
 
@@ -325,7 +324,7 @@ def _write_early_prefill_windows(
 
 
 def _attend_prefill_window_tail(layer, query, cache, block_table, block_size, seq_len, loop_stop, stop, snapshot, wv):
-    context = layer.ops.attend_c8_window(
+    context = triton_ops.attend_c8_window(
         query[loop_stop:stop],
         cache,
         block_table,
@@ -392,6 +391,105 @@ def _window_suffix_start(layer, query, cache, block_table, start, stop, seq_len,
         if num_queries - early >= QUERY_CHUNK:
             return start + early
     return stop
+
+
+class _SparsePrefillAttention:
+    """Collect C8 candidates and own the cache packing and backend dispatch for one request."""
+
+    def __init__(self, layer, query, cache, block_table, block_size, seq_len, all_prefill):
+        self.query = query
+        self.cache = cache
+        self.block_table = block_table
+        self.block_size = block_size
+        self.seq_len = seq_len
+        self.all_prefill = all_prefill
+        self.allow_wide_queries = all_prefill and layer.fuse_c8_qk
+        self.sink = layer.learnable_sink_param
+        self.scale = layer.scale
+        self.ratio = layer.indexer.ratio
+        self.budget = layer.indexer.budget
+        self.first_position = seq_len - query.shape[0]
+        self.full_history = self.first_position >= (self.budget + 1) * self.ratio
+        self.rows: list[torch.Tensor] = []
+        self.packed_pages = None
+        self.catlass_candidate = (
+            all_prefill
+            and (self.ratio, self.budget) == (4, 511)
+            and self.full_history
+            and query.shape[0] >= sparse_catlass.MIN_QUERY_ROWS
+            and sparse_catlass.supports_layout(query, cache, block_table, block_size, seq_len, self.sink)
+        )
+
+    def collect_full_recall(self, available_rows, chunk):
+        from .indexpool_ops import build_full_recall_rows
+
+        full_recall_end = (self.budget + 1) * self.ratio
+        rows = max(0, min(available_rows, full_recall_end - self.first_position))
+        if rows != available_rows:
+            # Preserve the original 16-row groups at the LI boundary.
+            rows = rows // chunk * chunk
+        if rows:
+            dtype = torch.int32 if self.first_position >= self.budget * self.ratio else torch.int64
+            device = self.query.device
+            selected = reuse_prefill_metadata(
+                device,
+                ("full_recall", self.first_position, rows, self.budget, self.ratio, dtype),
+                partial(build_full_recall_rows, self.first_position, rows, self.budget, self.ratio, device, dtype),
+            )
+            self.rows.append(selected)
+        return rows
+
+    def prepare_pages(self):
+        if (
+            not self.all_prefill
+            or not self.full_history
+            or self.catlass_candidate
+            or not supports_paged_cache_copy(self.cache, self.block_table, self.block_size)
+        ):
+            return
+        num_pages = (self.seq_len + self.block_size - 1) // self.block_size
+        if not 0 < num_pages <= self.block_table.numel():
+            return
+        # Wait for this step's KV write, then overlap packing with index selection.
+        compute_stream = torch.npu.current_stream(self.cache.device)
+        self.copy_stream = attention_calculation_stream()
+        self.copy_stream.wait_stream(compute_stream)
+        with npu_stream_switch(self.copy_stream, enabled=True):
+            self.cache.record_stream(self.copy_stream)
+            self.block_table.record_stream(self.copy_stream)
+            self.packed_pages = copy_paged_cache_lanes(
+                self.cache, self.block_table, num_pages * self.block_size, 0, C8_ROW_BYTES
+            )
+
+    def attend(self):
+        selected = self.rows[0] if len(self.rows) == 1 else torch.cat(self.rows, dim=0)
+        num_queries = self.query.shape[0]
+        if self.catlass_candidate and selected.shape == (num_queries, sparse_catlass.SPARSE_TOPK):
+            context = sparse_catlass.attend(
+                self.query, self.cache, self.block_table, selected, self.seq_len, self.sink, self.scale, self.block_size
+            )
+            logger.info_once("HYV4 sparse prefill used CATLASS: queries=%d seq_len=%d", num_queries, self.seq_len)
+            return selected, context
+
+        if self.packed_pages is not None:
+            compute_stream = torch.npu.current_stream(self.cache.device)
+            compute_stream.wait_stream(self.copy_stream)
+            self.packed_pages.record_stream(compute_stream)
+        context = triton_ops.attend_c8_v2(
+            self.query,
+            self.cache,
+            self.block_table,
+            self.block_size,
+            selected,
+            self.seq_len,
+            self.sink,
+            self.scale,
+            compact_prefix=max(0, min(num_queries, self.budget * self.ratio - self.first_position)),
+            packed_pages=self.packed_pages,
+            allow_wide_queries=self.allow_wide_queries,
+        )
+        logger.info_once("HYV4 sparse prefill used CANN: queries=%d seq_len=%d", num_queries, self.seq_len)
+        return selected, context
 
 
 def _attend_eager(
@@ -488,7 +586,7 @@ def _attend_eager(
             and query.dtype == torch.bfloat16
             and query.is_contiguous()
             and cache.dtype == torch.uint8
-            and layer.fuse_prefill_causal_prefix
+            and layer.use_eager_prefill_fusions
         )
         fuse_sparse_prefill = (
             is_prefill
@@ -505,7 +603,6 @@ def _attend_eager(
         )
         use_cann_sparse = layer.use_cann_prefill and fuse_sparse_prefill
         use_c8_indexer = all_prefill and layer.use_c8_prefill_li and is_prefill and may_score_groups
-        prefill_c8_v2_rows = []
         history_start = max(0, seq_len - num_queries + 1 - layer.window) if layer.indexer is None else 0
         shared_kv = None
         if (
@@ -600,70 +697,17 @@ def _attend_eager(
             processed_until = loop_stop
         chunk = 1 if verify else QUERY_CHUNK
         early_fusion = (
-            layer.fuse_prefill_causal_prefix and is_prefill and snapshot is None and query.device.type == "npu"
+            layer.use_eager_prefill_fusions and is_prefill and snapshot is None and query.device.type == "npu"
         )
-        if early_fusion and use_cann_sparse:
-            from .indexpool_ops import build_full_recall_rows
-
-            history_budget = layer.indexer.budget
-            ratio = layer.indexer.ratio
-            first = seq_len - num_queries
-            full_recall_end = (history_budget + 1) * ratio
-            full_recall_rows = max(0, min(loop_stop - start, full_recall_end - first))
-            if full_recall_rows != loop_stop - start:
-                # Preserve the original 16-row groups at the LI boundary.
-                full_recall_rows = full_recall_rows // chunk * chunk
-            if full_recall_rows:
-                dtype = torch.int32 if first >= history_budget * ratio else torch.int64
-                selected = reuse_prefill_metadata(
-                    query.device,
-                    ("full_recall", first, full_recall_rows, history_budget, ratio, dtype),
-                    partial(
-                        build_full_recall_rows,
-                        first,
-                        full_recall_rows,
-                        history_budget,
-                        ratio,
-                        query.device,
-                        dtype,
-                    ),
-                )
-                prefill_c8_v2_rows.append(selected)
-                processed_until += full_recall_rows
-        packed_pages = None
-        catlass_full_history = (
-            use_cann_sparse
-            and all_prefill
-            and (layer.indexer.ratio, layer.indexer.budget) == (4, 511)
-            and first_position >= 2048
-        )
-        if (
-            use_cann_sparse
-            and all_prefill
-            and processed_until < loop_stop
-            and first_position >= (layer.indexer.budget + 1) * layer.indexer.ratio
-            and not supports_catlass(
-                query[start:stop],
-                cache,
-                block_table,
-                block_size,
-                seq_len,
-                layer.learnable_sink_param,
-                full_history=catlass_full_history,
+        sparse_prefill = None
+        if use_cann_sparse:
+            sparse_prefill = _SparsePrefillAttention(
+                layer, query[start:stop], cache, block_table, block_size, seq_len, all_prefill
             )
-            and supports_paged_cache_copy(cache, block_table, block_size)
-        ):
-            num_pages = (seq_len + block_size - 1) // block_size
-            if 0 < num_pages <= block_table.numel():
-                # The current step's KV write runs on main. The pack can
-                # overlap index selection once its source pages are ready.
-                compute_stream = torch.npu.current_stream(cache.device)
-                copy_stream = attention_calculation_stream()
-                copy_stream.wait_stream(compute_stream)
-                with npu_stream_switch(copy_stream, enabled=True):
-                    cache.record_stream(copy_stream)
-                    block_table.record_stream(copy_stream)
-                    packed_pages = copy_paged_cache_lanes(cache, block_table, num_pages * block_size, 0, C8_ROW_BYTES)
+            if early_fusion:
+                processed_until += sparse_prefill.collect_full_recall(loop_stop - start, chunk)
+            if processed_until < loop_stop:
+                sparse_prefill.prepare_pages()
 
         for lo in range(processed_until, loop_stop, chunk):
             if lo < processed_until:
@@ -723,7 +767,7 @@ def _attend_eager(
                         )
                         logger.info_once("HYV4 Prefill uses the CANN C8 Lightning Indexer.")
                         if use_cann_sparse:
-                            prefill_c8_v2_rows.append(selected)
+                            sparse_prefill.rows.append(selected)
                             processed_until = end
                             continue
                         # Ordinary attention consumes the same candidates a query tile at a time.
@@ -762,7 +806,7 @@ def _attend_eager(
                                 tail=tail,
                                 tp_shard=layer.shard_prefill_li and all_prefill,
                             )
-                            prefill_c8_v2_rows.append(selected)
+                            sparse_prefill.rows.append(selected)
                             processed_until = end
                             continue
                         selected = compressed_indexer.select(
@@ -794,7 +838,7 @@ def _attend_eager(
                     visible = torch.arange(visible_len, device=hidden.device)
                     selected = visible.expand(hi - lo, -1).masked_fill(visible > logical[:, None], -1)
                 if use_cann_sparse:
-                    prefill_c8_v2_rows.append(selected)
+                    sparse_prefill.rows.append(selected)
                     continue
                 if fuse_sparse_prefill:
                     scores, kv_selected = layer.ops.gather_c8_qk(query[lo:hi], cache, block_table, block_size, selected)
@@ -827,41 +871,11 @@ def _attend_eager(
                 num_queries,
                 stop - loop_stop,
             )
-        if prefill_c8_v2_rows:
-            selected = prefill_c8_v2_rows[0] if len(prefill_c8_v2_rows) == 1 else torch.cat(prefill_c8_v2_rows, dim=0)
-            if packed_pages is not None:
-                compute_stream.wait_stream(copy_stream)
-                packed_pages.record_stream(compute_stream)
-            context = layer.ops.attend_c8_v2(
-                query[start:stop],
-                cache,
-                block_table,
-                block_size,
-                selected,
-                seq_len,
-                layer.learnable_sink_param,
-                layer.scale,
-                compact_prefix=max(
-                    0,
-                    min(
-                        num_queries,
-                        layer.indexer.budget * layer.indexer.ratio - (seq_len - num_queries),
-                    ),
-                ),
-                packed_pages=packed_pages,
-                allow_wide_queries=all_prefill and layer.fuse_c8_qk,
-                full_history=catlass_full_history,
-            )
+        if sparse_prefill is not None and sparse_prefill.rows:
+            selected, context = sparse_prefill.attend()
             if snapshot is not None:
                 snapshot[start:stop, : selected.size(-1)].copy_(selected)
-            value = _head_bmm(context, wv)
-            write_output(start, stop, value)
-            logger.info_once(
-                "HYV4 sparse prefill dispatched (CANN or guarded CATLASS): queries=%d topk=%d seq_len=%d",
-                num_queries,
-                selected.size(-1),
-                seq_len,
-            )
+            write_output(start, stop, _head_bmm(context, wv))
         if batch_sparse:
             selected = torch.cat(candidate_rows, dim=0)
             valid_indices = selected.clamp_min(0)
