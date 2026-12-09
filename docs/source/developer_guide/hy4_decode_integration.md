@@ -30,8 +30,9 @@ Mooncake's `kv_connector_extra_config.ascend_local_comm_res_path` must point
 to that host's per-device transport descriptors. Start the PD proxy separately.
 
 For native CPU Engram lookup, compile `engram_row_lookup_cpu.cpp` with
-`g++ -O3 -std=c++17 -shared -fPIC -fvisibility=hidden` and install the resulting
+`g++ -O3 -std=c++17 -fopenmp -shared -fPIC -fvisibility=hidden` and install the resulting
 `engram_row_lookup_cpu.so` beside its source before starting workers.
+With OpenMP enabled, group-16 INT8 lookup distributes the four layers across two CPU threads for batches of at least 48 tokens. Smaller batches and builds without OpenMP use serial lookup.
 An absent library retains host gather. CPU offload and DP shared tables
 remain controlled by `--engram-config`.
 

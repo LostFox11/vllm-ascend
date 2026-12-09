@@ -39,6 +39,13 @@ extern "C" __attribute__((visibility("default"))) int hy4_engram_int8_rows(
     const auto* m = metadata + layer * 4;
     if (!weights[layer] || !scales[layer] || m[0] < 0 || m[1] > total_heads ||
         m[1] - m[0] != local_heads || m[3] <= m[2]) return -2;
+  }
+  // Small decode batches do not amortize dispatch to a second CPU thread.
+#ifdef _OPENMP
+#pragma omp parallel for if(tokens >= 48) num_threads(2) schedule(static)
+#endif
+  for (int64_t layer = 0; layer < layers; ++layer) {
+    const auto* m = metadata + layer * 4;
     for (int64_t token = 0; token < tokens; ++token) {
       const auto* ids = hashes + (layer * tokens + token) * total_heads + m[0];
       auto* dst = output + (layer * tokens + token) * local_heads * dim;
