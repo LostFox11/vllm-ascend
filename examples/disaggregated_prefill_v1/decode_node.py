@@ -50,7 +50,12 @@ class NodeScheduler:
                     if not self.ready:
                         raise ConnectionError("Decode expert-parallel group is unavailable")
                     if self.line[0] is ticket:
-                        replica = min(self.replicas, key=lambda r: (r.active, r.completed))
+                        # Reuse the first rank for serial requests. Once requests
+                        # overlap, spread work by load and then completion count.
+                        if any(r.active for r in self.replicas):
+                            replica = min(self.replicas, key=lambda r: (r.active, r.completed))
+                        else:
+                            replica = self.replicas[0]
                         if replica.active < self.slots:
                             replica.active += 1
                             replica.peak = max(replica.peak, replica.active)

@@ -69,6 +69,9 @@ When four KV consumers form one expert-parallel group, the PD proxy can send all
 Decode traffic to a node endpoint. This endpoint admits a fixed number of requests
 per rank. Requests that arrive while all slots are occupied wait in FIFO order.
 Each request keeps its slot through the end of the backend stream.
+When the whole group is idle, the next request goes to the first configured rank.
+Overlapping requests go to the rank with the fewest active requests, with ties
+broken by completed request count.
 
 For example, start the following process on the Decode host with its existing four
 vLLM servers. Point the PD proxy's `--decoder-hosts` and `--decoder-ports` at this
@@ -85,3 +88,5 @@ before Decode can improve output throughput while increasing time to first token
 One process owns the admissions for the group. Send all traffic for its backends
 through that endpoint to enforce the configured limit. `/healthcheck` reports the
 queue depth and per-rank occupancy. All EP ranks must be healthy for admission.
+The waiting queue has no size or time limit. Bound the number of incoming
+requests upstream when clients can submit work faster than the group can serve it.

@@ -14,6 +14,28 @@ class Connected:
         return False
 
 
+def test_serial_affinity_and_overlapping_requests():
+    async def run():
+        scheduler = NodeScheduler(["a", "b", "c"], 2)
+        a, b, c = scheduler.replicas
+        for replica in scheduler.replicas:
+            replica.ready = True
+        request = Connected()
+        for _ in range(3):
+            assert await scheduler.acquire(request) is a
+            await scheduler.release(a)
+        assert await scheduler.acquire(request) is a
+        assert await scheduler.acquire(request) is b
+        await scheduler.release(b)
+        assert await scheduler.acquire(request) is c
+        await scheduler.release(c)
+        await scheduler.release(a)
+        assert await scheduler.acquire(request) is a
+        await scheduler.release(a)
+
+    asyncio.run(run())
+
+
 def test_backpressure_and_cancelled_waiter():
     async def run():
         scheduler = NodeScheduler(["a", "b"], 1)
