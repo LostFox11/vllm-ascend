@@ -26,20 +26,9 @@ implementation for private and DP-shared UVA tables.
   hash outside the local vocabulary is clamped to the shard boundary. FP8
   tables use one BF16 scale per row. Contiguous BF16 mappings retain their
   batched and repeated-row paths.
-- `try_gather_flash_engram_int8_rows` serves dedicated A5 Prefill with
-  CPU-offloaded groupwise INT8 checkpoints. It takes strided, two-dimensional
-  int32 or int64 hashes and registered, contiguous INT8 codes and FP32 scales.
-  The scale shape is `[local_vocab_rows, groups]`, with `groups` dividing
-  `width`. It returns FP32 `[tokens, local_heads, width]`, with zero for hashes
-  outside the local vocabulary shard. The model uses its CPU prefetch when
-  the mapped lookup cannot accept the input.
-- The INT8 lookup reuses the existing BF16 planner and checks all local heads
-  before sharing a row. Small or low-reuse batches gather directly. A group
-  that divides the column tile uses one scale load and broadcasts it on the
-  NPU. The INT8 gather grid is capped by the available vector cores and the
-  number of row tiles. The launcher specializes on layout and quantization
-  shapes. Token counts remain runtime values in the reader and the planner's
-  search bound varies with the bit length of the batch.
+- HY4 groupwise INT8 checkpoints use the model lookup fallback. It gathers
+  the INT8 codes, multiplies by their FP32 group scales and zeroes hashes
+  outside the local vocabulary shard before returning rows on the input device.
 - `engram_gate.py` applies HY4's learned per-channel residual scales. The
   single-channel, four-channel and fused-residual Prefill paths use the same
   gate calculation, including BF16 rounding after scaling, square root and sign.
@@ -95,8 +84,9 @@ input ID columns. These two offsets must not be confused.
 
 ## HY4 INT8 accuracy test
 
-The test multiplies the INT8 codes by their group scales in FP32 on the CPU
-and compares exact values after applying the shard mask. It covers the HY4
+The test exercises the model prefetch fallback with CPU-resident INT8 codes
+and FP32 group scales. It compares exact values on the output device against
+a CPU reference with the shard mask. It covers the HY4
 16-head, 96-wide layout, high- and low-reuse batches, and strided hashes that
 include invalid IDs and shard offsets above the int32 range.
 
