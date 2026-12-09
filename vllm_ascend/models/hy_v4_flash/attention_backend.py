@@ -56,6 +56,7 @@ logger = init_logger_ascend(__name__)
 
 # Keep the CANN invocation shape and temporary KV storage bounded as a rank grows.
 _DECODE_REQUEST_TILE = 8
+_BF16_PAGED_VERIFY_BATCH = 16
 
 
 # Validated paged QLI width, independent of the compact attention verification shape.
@@ -1184,11 +1185,14 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     if batch_sparse:
         logger.info_once("HYV4 Flash batches sparse Decode attention across requests.")
     batched_selected = None
-    # Keep the upstream accuracy boundary for both paged IndexPool formats.
-    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and batch_size in (2, 4, 8):
+    # Reuse the BF16 physical pages with the contiguous scorer's query geometry.
+    # Keep the existing C8 cutoff and scoring behavior for other graph shapes.
+    bf16_batch = batch_size == _BF16_PAGED_VERIFY_BATCH and layer.decode_index_pages is not None and page_scales is None
+    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and (batch_size in (2, 4, 8) or bf16_batch):
         from .indexpool_ops import prepare_paged_indexpool_selection, select_pages
 
-        logger.info_once("HY4_CHECK_ROUTE paged select for 2/4/8")
+        if not bf16_batch:
+            logger.info_once("HY4_CHECK_ROUTE paged select for 2/4/8")
         logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")
         if batch_size == 8:
             logger.info_once("HYV4 Flash batches Decode IndexPool selection for eight requests.")
@@ -1223,9 +1227,9 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             for requests in _request_tiles(batch_size):
                 slots = slice(requests.start * num_queries, requests.stop * num_queries)
                 options = {}
-                if use_c8_pages:
+                if use_c8_pages or bf16_batch:
                     state_key = (
-                        "c8_paged_indexpool",
+                        "bf16_paged_indexpool" if bf16_batch else "c8_paged_indexpool",
                         requests.start,
                         requests.stop,
                         max_groups,
@@ -1239,7 +1243,8 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                         state = prepare_paged_indexpool_selection(
                             logical[requests],
                             max_groups,
-                            quantized=True,
+                            quantized=use_c8_pages,
+                            match_contiguous=bf16_batch,
                             num_heads=layer.indexer.num_heads,
                             head_dim=index_query.shape[-1],
                             ratio=ratio,
@@ -1257,12 +1262,15 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                         max_groups,
                         ratio=ratio,
                         budget=budget,
-                        fuse_postprocess=not use_c8_pages and getattr(layer, "decode_data_fusions", False),
+                        fuse_postprocess=not (bf16_batch or use_c8_pages)
+                        and getattr(layer, "decode_data_fusions", False),
                         **options,
                     )
                 )
             batched_selected = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
-            if use_c8_pages:
+            if bf16_batch:
+                logger.info_once("HYV4 Flash uses paged BF16 verification for sixteen request slots.")
+            elif use_c8_pages:
                 logger.info_once("HYV4 Flash uses paged C8 LightningIndexerV2 for Decode.")
             else:
                 logger.info_once("HYV4 Flash uses paged CANN LightningIndexerV2 for Decode verification.")
