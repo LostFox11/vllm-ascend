@@ -472,3 +472,21 @@ Validate correctness, quality and performance on the deployment hardware before 
 
 This opt-in backend changes no model weights or cache-transfer format. Complete
 operator and model accuracy qualification before enabling it for serving.
+
+## Experimental direct-paged sparse Decode
+
+| Key | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `enable_sparse_decode_catlass` | boolean | `false` | Opt in to Ascend 950 HY4 C8 sparse Decode with BF16 Q, 32 local heads, head dimension 576, and TopK 2048. Requires `ascend-catlass==2.3.0`. Reads 64/128-token paged KV directly. Unsupported inputs retain CANN. |
+
+This switch is independent of `enable_sparse_prefill_catlass`: enabling a
+Prefill backend does not qualify the small-query Decode workload. The Decode
+path keeps per-query causal visibility, learned sinks, invalid-index masking,
+and zero-length graph-padding requests. It changes no weights, candidate
+selection, or KV-transfer format. Kernel and dependency failures propagate;
+only unsupported input contracts fall back.
+
+CATLASS compilation cache misses are serialized across local workers to avoid
+races in its temporary LLVM files. Cache hits and graph replay do not take this
+lock. The backend remains experimental: validate numerical accuracy and model
+quality on the deployment workload before enabling it.
