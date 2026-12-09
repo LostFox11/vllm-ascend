@@ -243,6 +243,8 @@ def test_sparse_verification_tiles_indexpool_for_every_request_count(monkeypatch
     meta = SimpleNamespace(decode_seq_lens=torch.full((batch,), 5120), slot_mapping=rows.flatten(), block_table=table)
     cache = SimpleNamespace(device=SimpleNamespace(type="npu"), shape=(1, 1000))
     request_tiles = []
+    update_tiles = []
+    updated_requests = []
     single_requests = []
     page_scales = object() if quantized else None
     paged_state = object()
@@ -267,6 +269,7 @@ def test_sparse_verification_tiles_indexpool_for_every_request_count(monkeypatch
         assert selection_state is (paged_state if quantized else None)
         assert (ratio, budget) == expected_geometry
         assert fuse_postprocess is (not quantized)
+        assert updated_requests == list(range(batch))
         size = page_table.shape[0]
         request_tiles.append(size)
         assert torch.equal(q.view(size, queries)[:, 0], page_table.flatten() * queries)
@@ -312,7 +315,18 @@ def test_sparse_verification_tiles_indexpool_for_every_request_count(monkeypatch
         ops=attention_backend.triton_ops,
         _short_indexpool_capture=False,
     )
-    monkeypatch.setattr(attention_backend, "_update_decode_pool", lambda *args: None)
+
+    def update_pool(layer, cache, page_table, block_size, seq_lens, num_queries, position_ndim):
+        assert (block_size, num_queries, position_ndim) == (64, queries, 2)
+        assert torch.equal(seq_lens, meta.decode_seq_lens[page_table.flatten()])
+        update_tiles.append(page_table.shape[0])
+        updated_requests.extend(page_table.flatten().tolist())
+
+    def update_one(*args):
+        pytest.fail("Paged IndexPool should update one tile at a time")
+
+    monkeypatch.setattr(attention_backend, "_update_decode_pool_batched", update_pool)
+    monkeypatch.setattr(attention_backend, "_update_decode_pool", update_one)
     monkeypatch.setattr(attention_backend, "_compact_c8_context", compact)
     monkeypatch.setattr(indexpool_ops, "select_pages", select)
     monkeypatch.setattr(attention_backend, "sparse_candidates", select_generic)
@@ -325,8 +339,46 @@ def test_sparse_verification_tiles_indexpool_for_every_request_count(monkeypatch
     query = torch.zeros(batch * queries, 1, 576)
     attention_backend._forward_decode_graph(layer, meta, cache, 64, rows, rows, rows.T, query, None, out)
     assert request_tiles == [min(8, batch - first) for first in range(0, batch, 8)]
+    assert update_tiles == request_tiles
     assert not single_requests
     assert torch.equal(out, rows)
+
+
+@pytest.mark.parametrize("num_queries", [1, 6])
+@pytest.mark.parametrize("position_ndim", [1, 2])
+def test_batched_indexpool_encoding_preserves_scalar_page_write_order(monkeypatch, num_queries, position_ndim):
+    ratio, block_size = 4, 8
+    tables = torch.tensor([[2, 0], [2, 1], [2, 3], [1, 3]], dtype=torch.int32)
+    lengths = torch.tensor([0, 7, 8, 13])
+    encodes, writes = [], []
+
+    def read_rows(cache, table, size, history, ndim):
+        rows = (table[..., :1] * size + history).flatten()
+        positions = rows if ndim == 1 else torch.stack((rows, rows + 1, rows + 2))
+        return rows[:, None], positions
+
+    def encode(raw, positions, *, full_graph):
+        assert full_graph and positions.ndim == position_ndim
+        encodes.append(raw.shape[0])
+        axes = positions if position_ndim == 1 else positions[-1]
+        return raw.reshape(-1, ratio).sum(dim=1, keepdim=True) + axes[::ratio, None]
+
+    def write_pool(layer, cache, table, keys, first, end, size):
+        assert size == block_size
+        writes.append((table.tolist(), keys.tolist(), int(first), int(end)))
+
+    layer = SimpleNamespace(indexer=SimpleNamespace(ratio=ratio, encode_keys=encode), _read_index_rows=read_rows)
+    monkeypatch.setattr(attention_backend, "_write_decode_pool", write_pool)
+    for table, length in zip(tables, lengths, strict=True):
+        attention_backend._update_decode_pool(layer, None, table, block_size, length, num_queries, position_ndim)
+    expected_writes, expected_rows = writes[:], sum(encodes)
+    writes.clear()
+    encodes.clear()
+
+    attention_backend._update_decode_pool_batched(layer, None, tables, block_size, lengths, num_queries, position_ndim)
+
+    assert encodes == [expected_rows]
+    assert writes == expected_writes
 
 
 @pytest.mark.parametrize("batch", [1, 3, 9, 17])
