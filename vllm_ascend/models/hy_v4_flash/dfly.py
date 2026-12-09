@@ -78,13 +78,19 @@ def _compact_c8_indices_kernel(
 def compact_draft_c8_rows(rows, selected, *, share_history=False):
     """Pack valid candidate rows before calling the native sparse attention API."""
     batch, candidates, row_bytes = rows.shape
+    order, indices, lengths, active = _compact_draft_c8_indices(selected, batch, candidates, share_history)
+    packed = rows.flatten(0, 1).index_select(0, order).view(-1, candidates, row_bytes)
+    return packed, indices, lengths, active
+
+
+def _compact_draft_c8_indices(selected, batch, candidates, share_history):
     queries = selected.shape[1] if selected.ndim == 3 else 1
     count = batch * queries
     packed_rows = batch if share_history else count
-    order = torch.empty(packed_rows * candidates, device=rows.device, dtype=torch.int32)
-    indices = torch.empty((count, candidates), device=rows.device, dtype=torch.int32)
-    lengths = torch.empty(count, device=rows.device, dtype=torch.int32)
-    active = torch.empty(count, device=rows.device, dtype=torch.bool)
+    order = torch.empty(packed_rows * candidates, device=selected.device, dtype=torch.int32)
+    indices = torch.empty((count, candidates), device=selected.device, dtype=torch.int32)
+    lengths = torch.empty(count, device=selected.device, dtype=torch.int32)
+    active = torch.empty(count, device=selected.device, dtype=torch.bool)
     _compact_c8_indices_kernel[(packed_rows,)](
         selected.contiguous(),
         order,
@@ -96,8 +102,51 @@ def compact_draft_c8_rows(rows, selected, *, share_history=False):
         triton.next_power_of_2(candidates),
         share_history,
     )
-    packed = rows.flatten(0, 1).index_select(0, order).view(packed_rows, candidates, row_bytes)
-    return packed, indices[:, None, None, :], lengths, active
+    return order, indices[:, None, None, :], lengths, active
+
+
+@triton.jit
+def _gather_draft_c8_rows(
+    cache,
+    block_table,
+    selected,
+    query_kv,
+    order,
+    lengths,
+    output,
+    queries: tl.constexpr,
+    candidates: tl.constexpr,
+    capacity: tl.constexpr,
+    page_size: tl.constexpr,
+    table_stride: tl.constexpr,
+    cache_width: tl.constexpr,
+    row_words: tl.constexpr,
+    rows: tl.constexpr,
+    cols: tl.constexpr,
+):
+    req = tl.program_id(0)
+    row = tl.program_id(1) * rows + tl.arange(0, rows)
+    col = tl.arange(0, cols)
+    length = tl.load(lengths + req * queries + queries - 1)
+    active_row = row < length
+    candidate = tl.load(order + req * candidates + row, active_row, req * candidates) - req * candidates
+    history_width: tl.constexpr = candidates - queries
+    use_history = active_row & (candidate < history_width)
+    use_local = active_row & (candidate >= history_width)
+    pos = tl.maximum(tl.load(selected + req * queries * candidates + candidate, use_history, 0), 0)
+    page = tl.load(block_table + req * table_stride + pos // page_size, use_history, 0)
+    slot = page.to(tl.int64) * page_size + pos % page_size
+    valid_col = col[None, :] < row_words
+    history_kv = tl.load(
+        cache + slot[:, None] * cache_width + col[None, :], use_history[:, None] & valid_col, 0
+    )
+    local_row = req * queries + candidate - history_width
+    local_kv = tl.load(query_kv + local_row[:, None] * row_words + col[None, :], use_local[:, None] & valid_col, 0)
+    tl.store(
+        output + (req * capacity + row[:, None]) * row_words + col[None, :],
+        tl.where(use_history[:, None], history_kv, local_kv),
+        (row[:, None] < capacity) & valid_col,
+    )
 
 
 @triton.jit
@@ -273,9 +322,50 @@ def draft_c8_attention(query, rows, selected, sink, scale, *, block_size=None):
         pages_per_req = triton.cdiv(width, block_size)
         rows = F.pad(rows, (0, 0, 0, pages_per_req * block_size - width))
         packed = rows.view(-1, block_size, 1, C8_ROW_BYTES)
-        block_table = torch.arange(batch * pages_per_req, dtype=torch.int32, device=rows.device)
-        block_table = block_table.view(batch, pages_per_req).repeat_interleave(selected.shape[1], dim=0)
+        block_table = _draft_c8_block_table(batch, selected.shape[1], pages_per_req, query.device)
         layout_kv = "PA_BSND"
+    return _run_draft_c8_attention(query, packed, indices, lengths, active, sink, scale, layout_kv, block_table)
+
+
+def _draft_c8_block_table(batch, queries, pages_per_req, device):
+    table = torch.arange(batch * pages_per_req, dtype=torch.int32, device=device)
+    return table.view(batch, pages_per_req).repeat_interleave(queries, dim=0)
+
+
+def draft_paged_c8_attention(query, cache, block_table, block_size, query_kv, selected, sink, scale):
+    batch, queries, candidates = selected.shape
+    pages_per_req = triton.cdiv(candidates, block_size)
+    capacity = pages_per_req * block_size
+    packed = torch.empty((batch * pages_per_req, block_size, 1, C8_ROW_BYTES), dtype=cache.dtype, device=cache.device)
+    order, indices, lengths, active = _compact_draft_c8_indices(selected, batch, candidates, True)
+    word_size = torch.int32.itemsize
+    row_words = C8_ROW_BYTES // word_size
+    rows = 16
+    # Read only the selected physical rows into the layout required by CANN.
+    # Temporary draft KV is already packed and uses the same byte format.
+    _gather_draft_c8_rows[(batch, triton.cdiv(capacity, rows))](
+        cache.view(torch.int32),
+        block_table,
+        selected,
+        query_kv.view(torch.int32),
+        order,
+        lengths,
+        packed.view(torch.int32),
+        queries,
+        candidates,
+        capacity,
+        block_size,
+        block_table.stride(0),
+        cache.shape[-1] // word_size,
+        row_words,
+        rows,
+        triton.next_power_of_2(row_words),
+    )
+    staging_table = _draft_c8_block_table(batch, queries, pages_per_req, cache.device)
+    return _run_draft_c8_attention(query, packed, indices, lengths, active, sink, scale, "PA_BSND", staging_table)
+
+
+def _run_draft_c8_attention(query, packed, indices, lengths, active, sink, scale, layout_kv, block_table):
     result = c8_sparse_attention(
         query[:, None].contiguous(),
         packed.view(FP8),
@@ -350,11 +440,15 @@ class DFlyAttention(AscendHYV4FlashAttention):
             if share_history:
                 # Draft metadata shares history across queries in both deployment
                 # modes. Only the causal tail changes for each query.
-                history = selected[:, 0, :-width].clamp_min(0)
-                history_rows = self._gather(cache, block_table[first:last], block_size, history, slice(C8_ROW_BYTES))
-                rows = torch.cat((history_rows, query_kv[first:last]), dim=1)
-                context = draft_c8_attention(
-                    query[tokens], rows, selected, self.learnable_sink_param, self.scale, block_size=block_size
+                context = draft_paged_c8_attention(
+                    query[tokens],
+                    cache,
+                    block_table[first:last],
+                    block_size,
+                    query_kv[first:last],
+                    selected,
+                    self.learnable_sink_param,
+                    self.scale,
                 )
                 out[tokens].copy_(_head_bmm(context, wv).reshape_as(out[tokens]))
                 continue
