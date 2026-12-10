@@ -62,3 +62,31 @@ Affinity does not move a conversation away from a busy prefill endpoint, so it
 can trade load balance for cache reuse. It does not reserve cache space or
 guarantee hits after eviction, service restart or prompt-prefix changes. Decode
 requests still use the existing KV-transfer flow and load-based scheduler.
+
+## Single endpoint for a Decode node
+
+When four KV consumers form one expert-parallel group, the PD proxy can send all
+Decode traffic to a node endpoint. This endpoint admits a fixed number of requests
+per rank. Requests that arrive while all slots are occupied wait in FIFO order.
+Each request keeps its slot through the end of the backend stream.
+When the whole group is idle, the next request goes to the first configured rank.
+Overlapping requests go to the rank with the fewest active requests, with ties
+broken by completed request count.
+
+For example, start the following process on the Decode host with its existing four
+vLLM servers. Point the PD proxy's `--decoder-hosts` and `--decoder-ports` at this
+process. Use `--host` to select the listen address when the proxy runs on another host.
+
+```bash
+python examples/disaggregated_prefill_v1/decode_node.py --port 8317 --slots-per-rank 8 \
+  --backend http://127.0.0.1:8200 --backend http://127.0.0.1:8201 \
+  --backend http://127.0.0.1:8202 --backend http://127.0.0.1:8203
+```
+
+Choose the slot count using the target model, workload and latency budget. Queuing
+before Decode can improve output throughput while increasing time to first token.
+One process owns the admissions for the group. Send all traffic for its backends
+through that endpoint to enforce the configured limit. `/healthcheck` reports the
+queue depth and per-rank occupancy. All EP ranks must be healthy for admission.
+The waiting queue has no size or time limit. Bound the number of incoming
+requests upstream when clients can submit work faster than the group can serve it.

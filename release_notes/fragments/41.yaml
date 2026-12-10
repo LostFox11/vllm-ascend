@@ -1,0 +1,4 @@
+pr: 41
+entries:
+  - category: feature
+    text: An optional Decode node proxy can queue requests and limit concurrent streams per rank in a disaggregated expert-parallel deployment. Set the per-rank slot count to balance output throughput and time to first token.
