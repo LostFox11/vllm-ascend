@@ -301,7 +301,7 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --compilation-config '{
             "mode": 0,
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            "decode_cudagraph_capture_request_sizes": [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128],
+            "decode_cudagraph_capture_request_sizes": [1, 2, 4, 8, 16, 32, 64, 128],
             "max_decode_cudagraph_capture_tokens": 512
         }' \
         --speculative-config '{
