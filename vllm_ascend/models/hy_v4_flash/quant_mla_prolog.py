@@ -2,13 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Decode MLA prolog with private padded MXFP8 weights and BF16 current KV.
 
-CANN accepts Hcq=2048; the checkpoint uses 1024. Zero padding preserves
-RMSNorm when epsilon is multiplied by r=1024/2048 and gamma by sqrt(r).
+CANN accepts Hcq=2048; the checkpoint uses 1024. Repeat Q-A and its gamma
+to preserve RMSNorm without rounding a rescaled BF16 gamma. Q-B ignores
+the repeated half through zero weights.
 The existing C8 writer and interleaved multimodal RoPE keep ownership of
 persistent KV and positional semantics.
 """
-
-import math
 
 import torch
 import torch_npu
@@ -54,23 +53,21 @@ def prepare(layer, previous=None):
         w = torch_npu.npu_format_cast(p.weight.data, ACL_FORMAT_ND).contiguous()
         scale = p.weight_scale.data.transpose(0, 1).reshape(p.weight.shape[1], -1).contiguous()
         if i == 0 and padded != rank:
-            w = torch.nn.functional.pad(w.view(torch.uint8), (0, padded - rank)).view(torch.float8_e4m3fn)
-            scale = torch.nn.functional.pad(scale, (0, 0, 0, padded - rank), value=MXFP8_UNIT_SCALE)
+            w = w.view(torch.uint8).repeat(1, padded // rank).view(torch.float8_e4m3fn)
+            scale = scale.repeat(padded // rank, 1)
         elif i == 1 and padded != rank:
             w = torch.nn.functional.pad(w.view(torch.uint8), (0, 0, 0, padded - rank)).view(torch.float8_e4m3fn)
             scale = torch.nn.functional.pad(scale, (0, (padded - rank) // MXFP8_GROUP_SIZE), value=MXFP8_UNIT_SCALE)
         weights.append(torch_npu.npu_format_cast(w.contiguous(), ACL_FORMAT_FRACTAL_NZ))
         scales.append(scale.view(torch.float8_e8m0fnu))
-    gamma = torch.nn.functional.pad(
-        layer.q_a_layernorm.weight.data.float() * math.sqrt(rank / padded), (0, padded - rank)
-    ).to(torch.bfloat16)
+    gamma = layer.q_a_layernorm.weight.data.repeat(padded // rank).contiguous()
     device = projections[0].weight.device
     capacity = PROLOG_TOKEN_CAPACITY
     state = dict(
         weights=weights,
         scales=scales,
         gamma=gamma,
-        epsilon=layer.q_a_layernorm.variance_epsilon * rank / padded,
+        epsilon=layer.q_a_layernorm.variance_epsilon,
         scale_alg=schemes[0].dynamic_mx_quant_scale_alg,
         slots=torch.arange(capacity, device=device, dtype=torch.int64),
         kv=torch.empty(
@@ -99,7 +96,7 @@ def prepare(layer, previous=None):
     return state
 
 
-def project(layer, hidden):
+def _project_fused(layer, hidden):
     s = layer._hy4_quant_prolog
     n = hidden.shape[0]
     if n > s["slots"].numel():
@@ -136,3 +133,28 @@ def project(layer, hidden):
     qc = layer.q_a_layernorm(layer.q_a_proj(hidden)[0]) if layer.indexer is not None else None
     logger.info_once("HYV4 decode executes CANN quant MLA Prolog (MXFP8); preserving IndexPool Q input.")
     return q, qr, s["kv"].view(-1, layer.latent_dim)[:n], s["kr"].view(-1, layer.rope_dim)[:n], qc
+
+
+def project(layer, hidden):
+    """Preserve the model's BF16 projection boundaries before normalization.
+
+    CANN's FP8 Prolog feeds FP32 Q-A/KV-A accumulators into RMSNorm.
+    Casting its final outputs cannot recover the original BF16 rounding or
+    the MXFP8 Q-B input codes. Use the canonical projection path until the
+    fused operator can represent those intermediate stores.
+    """
+    if layer.q_a_layernorm.weight.dtype != torch.bfloat16:
+        return _project_fused(layer, hidden)
+    q, q_c = layer._project_query(hidden)
+    q = q.reshape(-1, layer.local_heads, layer.nope_dim + layer.rope_dim)
+    q_nope, q_pe = q.split((layer.nope_dim, layer.rope_dim), dim=-1)
+    kv = layer.kv_a_proj_with_mqa(hidden)[0]
+    kv_c, k_pe = kv.split((layer.latent_dim, layer.rope_dim), dim=-1)
+    kv_c = layer.kv_a_layernorm(kv_c)
+    logger.info_once(
+        "HYV4 quant Prolog preserves native BF16 projection/RMSNorm boundaries; "
+        "CANN FP32-intermediate fusion is bypassed."
+    )
+    # Return the unabsorbed query. The caller's existing _absorb_query applies
+    # Uk once, after the canonical BF16 Q-B output and external rotary path.
+    return q_nope, q_pe, kv_c, k_pe, q_c
