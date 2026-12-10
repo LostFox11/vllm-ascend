@@ -57,7 +57,12 @@ Manager = load_class(
 State = load_class(
     ROOT / STATE, "FlashModelState", {"can_skip_decode_cpu_length_wait", "prepare_attn", "_prepare_attn_metadata"}, ENV
 )
-Runner = load_class(ROOT / RUNNER, "NPUModelRunner", {"_can_skip_decode_cpu_length_wait", "_update_seq_lens_cpu"}, ENV)
+Runner = load_class(
+    ROOT / RUNNER,
+    "NPUModelRunner",
+    {"_can_skip_decode_cpu_length_wait", "_sync_num_computed_tokens", "_update_seq_lens_cpu"},
+    ENV,
+)
 
 
 def setup():
@@ -73,6 +78,7 @@ def setup():
     batch = NS(
         req_ids=["a", "b"],
         has_prefill=False,
+        num_scheduled_tokens=np.array([6, 6]),
         idx_mapping_np=np.array([1, 0]),
         prefill_len_np=np.array([131072, 131072]),
         num_computed_prefill_tokens_np=np.array([131072, 131072]),
@@ -99,8 +105,9 @@ def setup():
     runner.model_state = state
     runner.cudagraph_manager = manager
     runner.req_states = NS(num_computed_tokens_np=np.array([131091, 131092]), req_id_to_index={"a": 1, "b": 0})
-    runner.req_states.num_computed_tokens_cpu = runner.req_states.num_computed_tokens_np
+    runner.req_states.num_computed_tokens_cpu = NS(numpy=lambda: runner.req_states.num_computed_tokens_np)
     runner.input_buffers = NS(seq_lens_cpu=np.zeros(2, dtype=np.int32))
+    runner.input_buffers.seq_lens_np = runner.input_buffers.seq_lens_cpu
     runner._can_skip_spec_cpu_length_sync = lambda: False
     return runner, state, manager, batch, desc
 
@@ -169,10 +176,14 @@ def test_skip_then_eager_consumes_latest_snapshot_with_reordered_requests(reject
     ready, waits, copies = [False], [], []
 
     class Snapshot:
+        def numpy(self):
+            assert ready[0], "reading an in-flight D2H snapshot"
+            return self
+
         def __getitem__(self, i):
             assert ready[0], "reading an in-flight D2H snapshot"
-            copies.append(i)
-            return [131091 - rejected, 131092 - rejected][i]
+            copies.extend(i.tolist())
+            return np.array([131091 - rejected, 131092 - rejected])[i]
 
     def synchronize():
         waits.append(True)
@@ -182,14 +193,16 @@ def test_skip_then_eager_consumes_latest_snapshot_with_reordered_requests(reject
     r.num_computed_tokens_event = NS(synchronize=synchronize)
     scheduler = NS(num_scheduled_tokens={"a": 6, "b": 6}, scheduled_cached_reqs=NS(req_ids=["a", "b"]))
     assert r._can_skip_decode_cpu_length_wait(b, d)
-    r._update_seq_lens_cpu(scheduler, b.req_ids, skip_wait=True)
+    r._update_seq_lens_cpu(scheduler, b, skip_wait=True)
     assert not waits and not copies
     np.testing.assert_array_equal(r.input_buffers.seq_lens_cpu, [131098, 131097])
     # Return to eager/mixed with a newer rejection-corrected snapshot. The
     # retained producer/event must be consumed before any exact CPU length.
     d.cg_mode = "NONE"
     assert not r._can_skip_decode_cpu_length_wait(b, d)
-    r._update_seq_lens_cpu(scheduler, ["b", "a"])
+    b.req_ids = ["b", "a"]
+    b.idx_mapping_np = np.array([0, 1])
+    r._update_seq_lens_cpu(scheduler, b)
     assert len(waits) == 1 and copies == [1, 0]
     np.testing.assert_array_equal(r.input_buffers.seq_lens_cpu, [131097 - rejected, 131098 - rejected])
 

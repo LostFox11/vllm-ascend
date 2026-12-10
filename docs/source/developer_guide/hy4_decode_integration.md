@@ -7,13 +7,14 @@ TP2/PP2 in eager mode; match its topology at both connector endpoints.
 
 ## Dependencies and launch
 
-This branch uses upstream vLLM `65ada0c40e18d1100deee9c3deb351326a309e82` and the Ascend plugin.
+This branch uses upstream vLLM `5799338f25e53178765f3878425e29b81eedd6ad` and the Ascend plugin.
 Install vLLM from that revision directly, then install the plugin.
 
-The recorded environment uses Python 3.12, CANN/HIXL 9.3, torch-npu
-2.10.0.post7, triton-ascend 3.6.0.post2 and CANN transformer custom operators.
-These native dependencies are external. Register torch-npu before probing
-Triton or loading RoPE kernels.
+Use Python 3.12 and the native dependencies pinned by this revision's
+[requirements.txt](../../../requirements.txt) and A5 image. The aligned main
+requires torch 2.13.0, torch-npu 2.13.0.post1 and triton-ascend 3.6.0.post2.
+CANN/HIXL and CANN transformer custom operators are external dependencies.
+Register torch-npu before probing Triton or loading RoPE kernels.
 
 For one service handling both prefill and decode, pass the checkpoint as the
 first launcher argument. Subsequent arguments are passed directly to vLLM.

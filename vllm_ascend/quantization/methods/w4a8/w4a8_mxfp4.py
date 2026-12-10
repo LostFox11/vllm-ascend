@@ -28,13 +28,14 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import (
     AscendRoutedExperts,  # noqa: F401
     EplbExpertTensorList,
 )
 from vllm_ascend.quantization.nz import NzCastSpec, fp4_packed_nz, fp4_semantic_nz
-from vllm_ascend.utils import FP8_METHOD, dispose_tensor
+from vllm_ascend.utils import FP8_METHOD, dispose_tensor, is_deepseek_v41
 
 from ..base import (
     AscendLinearScheme,
@@ -190,6 +191,13 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
 
             self.fused_clamped_silu = uses_prefill_ops(vllm_config) or uses_decode_fusions(vllm_config)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
+        text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+        # This adapter owns the checkpoint layout used by V4.1 target and DSpark.
+        self.deepgemm_packed_weights = (
+            DeepGemmPackedWeights(num_shared_experts=getattr(text, "n_shared_experts", None) or 0)
+            if self.group_size == 32 and is_deepseek_v41(text)
+            else None
+        )
 
     def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
         # With 32-channel MXFP groups, routed GMM2 requires a reduction width
@@ -307,6 +315,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
 
     @classmethod
     def get_eplb_weight_views(cls, layer: torch.nn.Module) -> list:
+        if getattr(layer, "_deepgemm_mega_moe", None) is not None:
+            return [layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale]
         if hasattr(layer, "w13_weight_list"):
             # The expert weights are cast with parameters, so EPLB cannot
             # rebuild them without the same cast. The scales stay ND.
@@ -331,6 +341,14 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         Expert-list weights are intentionally not reversible for RL reload.
         """
         if getattr(layer, "_mxfp4_transformed", False):
+            return
+        moe_config = getattr(layer, "moe_config", None)
+        if getattr(moe_config, "deepgemm_mega_moe", False) is True:
+            from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
+
+            # The native packer consumes the original checkpoint weights and scales.
+            layer._deepgemm_mega_moe = DeepGemmExperts(layer)
+            layer._mxfp4_transformed = True
             return
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.
         # Evaluate after distributed initialization, when the EP group exists.
@@ -408,6 +426,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         """
         if not getattr(layer, "_mxfp4_transformed", False):
             return
+        if hasattr(layer, "_deepgemm_mega_moe"):
+            raise RuntimeError("RL weight reload cannot restore packed DeepGEMM MXFP4 weights.")
         if self.use_expert_weight_list:
             raise RuntimeError("RL weight reload is not supported with W4A8-MXFP expert lists (EPLB or MegaMoe).")
         layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
@@ -530,8 +550,9 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         if mlp_compute_input.activation == MoEActivation.SITU:
             # SituAndMul: run the dequantized gmm1 first, then fuse the situ
             # activation with MXFP output quantization (Kimi K3 SITU activation).
+            from cann_ops_nn import situ_mx_quant
 
-            hidden_states, swiglu_out_scale = torch.ops._C_ascend.situ_mx_quant(
+            hidden_states, swiglu_out_scale = situ_mx_quant(
                 x=hidden_states,
                 beta=1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta,
                 linear_beta=mlp_compute_input.activation_situ_linear_beta or 0.0,
