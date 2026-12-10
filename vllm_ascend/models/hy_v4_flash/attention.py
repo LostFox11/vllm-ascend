@@ -23,6 +23,7 @@ from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
@@ -101,6 +102,14 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         self._prefill_shared_input_schemes = None
         self.use_pd_decode = is_decode_consumer(vllm_config)
         self._short_indexpool_capture = False
+        self._hy4_quant_prolog = None
+        self._hy4_quant_prolog_enabled = (
+            not reuse_target
+            and uses_decode_fusions(vllm_config)
+            and "enable_mlapo" in vllm_config.additional_config
+            and get_ascend_config().enable_mlapo
+            and has_cann_prefill_operators("mla_prolog")
+        )
         self.native_decode_attention = not reuse_target and uses_decode_fusions(vllm_config)
         self.decode_data_fusions = self.native_decode_attention and HAS_TRITON
         self.decode_index_pages = None
@@ -483,34 +492,45 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             and is_prefill_batch(meta)
             and meta.query_start_loc[0] == 0
         )
-        q_a = None
-        kv = None
-        if full_prefill and hidden_states.ndim == 2 and hidden_states.dtype == torch.bfloat16:
-            if self._prefill_input_projection is not None:
-                q_a, kv = self._project_prefill_input(hidden_states, self._prefill_input_projection)
-            elif self._prefill_shared_input_schemes is not None:
-                q_a, kv = self._project_prefill_shared_input(hidden_states)
-        q, q_c = self._project_query(hidden_states) if q_a is None else self._project_query(hidden_states, q_a=q_a)
-        if kv is None:
-            kv = self.kv_a_proj_with_mqa(hidden_states)[0]
-        q = q.reshape(-1, self.local_heads, self.nope_dim + self.rope_dim)
-        if (
-            full_prefill
-            and meta.query_start_loc[-1] == q.shape[0] > 0
-            and self.use_eager_prefill_rotary
-            and HAS_TRITON
-            and q.device.type == "npu"
-            and q.dtype == kv.dtype == torch.bfloat16
-            and q.is_contiguous()
-            and kv.is_contiguous()
-            and 512 <= q.shape[0] <= MAX_NATIVE_PREFILL_ROTARY_ROWS
-            and (self.nope_dim, self.latent_dim, self.rope_dim) == (192, 512, 64)
-        ):
-            q_nope, q_pe, kv_c, k_pe = triton_ops.pack_attention_projections(q, kv, self.rope_dim)
+        use_quant_prolog = (
+            self._hy4_quant_prolog is not None
+            and graph_decode
+            and hidden_states.shape[0] <= self._hy4_quant_prolog["slots"].numel()
+        )
+        if use_quant_prolog:
+            from .quant_mla_prolog import project
+
+            q_nope, q_pe, kv_c, k_pe, q_c = project(self, hidden_states)
+            q = q_nope
         else:
-            kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
-            q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
-        kv_c = self.kv_a_layernorm(kv_c)
+            q_a = None
+            kv = None
+            if full_prefill and hidden_states.ndim == 2 and hidden_states.dtype == torch.bfloat16:
+                if self._prefill_input_projection is not None:
+                    q_a, kv = self._project_prefill_input(hidden_states, self._prefill_input_projection)
+                elif self._prefill_shared_input_schemes is not None:
+                    q_a, kv = self._project_prefill_shared_input(hidden_states)
+            q, q_c = self._project_query(hidden_states) if q_a is None else self._project_query(hidden_states, q_a=q_a)
+            if kv is None:
+                kv = self.kv_a_proj_with_mqa(hidden_states)[0]
+            q = q.reshape(-1, self.local_heads, self.nope_dim + self.rope_dim)
+            if (
+                full_prefill
+                and meta.query_start_loc[-1] == q.shape[0] > 0
+                and self.use_eager_prefill_rotary
+                and HAS_TRITON
+                and q.device.type == "npu"
+                and q.dtype == kv.dtype == torch.bfloat16
+                and q.is_contiguous()
+                and kv.is_contiguous()
+                and 512 <= q.shape[0] <= MAX_NATIVE_PREFILL_ROTARY_ROWS
+                and (self.nope_dim, self.latent_dim, self.rope_dim) == (192, 512, 64)
+            ):
+                q_nope, q_pe, kv_c, k_pe = triton_ops.pack_attention_projections(q, kv, self.rope_dim)
+            else:
+                kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
+                q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
+            kv_c = self.kv_a_layernorm(kv_c)
         from .rope import pack_decode_rotary_inputs
 
         rotary_inputs = (
@@ -989,6 +1009,10 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             # Captured graphs retain these addresses across weight reloads.
             self._decode_key_projection.copy_(wk)
             self._decode_value_projection.copy_(wv)
+        if self._hy4_quant_prolog_enabled:
+            from .quant_mla_prolog import prepare
+
+            self._hy4_quant_prolog = prepare(self, previous=self._hy4_quant_prolog)
 
     def _absorb_query(self, q_nope, q_pe):
         wk = self._decode_key_projection
@@ -997,7 +1021,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             wk, wv = self._kv_b_weights()
             wk = wk.contiguous()
             wv = wv.transpose(1, 2).contiguous()
-        q_latent = _head_bmm(q_nope, wk)
+        q_latent = q_nope if q_nope.shape[-1] == self.latent_dim else _head_bmm(q_nope, wk)
         return torch.cat((q_latent, q_pe), dim=-1), wv
 
     def _attend(self, query, selected, kv_selected, wv, out):

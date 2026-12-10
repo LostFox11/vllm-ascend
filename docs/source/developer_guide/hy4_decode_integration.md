@@ -140,3 +140,7 @@ set output length to one and retain raw TTFT. For pure Decode, warm the prefix
 through P, retain the P-to-D route, then measure steady-state ITL at the
 requested concurrency. Pin P and D to the same revision and record graph
 replay and the optimized operator paths actually executed.
+
+## 可选 Decode 算子组合
+
+量化 MLA Prolog、FlashMLA、CATLASS 与 MegaMoe 的接入条件及测量结果见 [Decode 融合算子说明](hy4_decode_fusions.md)。

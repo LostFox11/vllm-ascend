@@ -11,3 +11,12 @@ entries:
     model: hy4-flash
     hardware:
       - 950DT
+  - category: performance
+    text: >-
+      HY4 Flash Decode on Ascend 950 supports CANN quantized MLA Prolog
+      with enable_mlapo=true and routed MegaMoe with enable_fused_mc2=2.
+      Compact attention uses FlashMLA, while enable_sparse_decode_catlass=true
+      selects eligible paged sparse attention for INT32 and INT64 indices.
+    model: hy4-flash
+    hardware:
+      - 950DT
