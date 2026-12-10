@@ -29,11 +29,12 @@ Prefill and Decode services. Update model, source and CANN paths for your host.
 Mooncake's `kv_connector_extra_config.ascend_local_comm_res_path` must point
 to that host's per-device transport descriptors. Start the PD proxy separately.
 
-For native CPU Engram lookup, compile `engram_row_lookup_cpu.cpp` with
+For native CPU Engram lookup, use `engram_row_lookup_cpu.cpp` from the source
+checkout and compile it with
 `g++ -O3 -std=c++17 -shared -fPIC -fvisibility=hidden` and install the resulting
-`engram_row_lookup_cpu.so` beside its source before starting workers.
-Platform wheels can include a prebuilt library. Source-only wheels include the
-C++ source for compilation on the deployment host. An absent library retains host gather. CPU offload and DP shared tables
+`engram_row_lookup_cpu.so` beside `model_state.py` before starting workers.
+Deploy the optional library separately; no HY4-specific package-data rule is
+added. An absent library retains host gather. CPU offload and DP shared tables
 remain controlled by `--engram-config`.
 
 ### ModelSlim checkpoints
@@ -87,7 +88,8 @@ bucket, including masked idle ranks. A request bound outside the capture
 sizes takes the eager path on all ranks in the group.
 
 The MRV2 DFly speculator and ACLGraph manager live under
-`vllm_ascend/worker/v2/spec_decode/dfly/`. The draft layers and weight mapping
+`vllm_ascend/models/hy_v4_flash/dfly_speculator.py` and
+`dfly_aclgraph.py`. The draft layers and weight mapping
 live in `vllm_ascend/models/hy_v4_flash/dfly.py`.
 
 ## Mixed serving
@@ -108,6 +110,9 @@ that a prefill and a decode ran in the same iteration.
 
 | Additional-config key | Default | Supported path |
 | --- | --- | --- |
+| `enable_sparse_prefill_catlass` | `true` | Eligible Ascend 950 HY4 sparse Prefill; requires `ascend-catlass==2.3.0`. |
+| `enable_sparse_decode_catlass` | `true` | Eligible Ascend 950 HY4 sparse Decode; requires `ascend-catlass==2.3.0`. |
+| `enable_decode_engram_uva` | `true` | Eligible BF16 Engram tables on dedicated Ascend 950 Decode with FULL graphs. |
 | `hy4flash_dfly_dp_graph` | `false` | TP1/DP draft graph with DFly and `FULL_DECODE_ONLY`, including fine-grained LM head TP. |
 
 Paged IndexPool selection and compact C8 sparse/sliding-window attention are
