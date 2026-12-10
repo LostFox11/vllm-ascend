@@ -6,7 +6,12 @@ entries:
       Model Runner V2, FP8 KV caching, Mooncake disaggregated serving and
       DFly speculative decoding. ModelSlim W4A8 weights support both Prefill
       and Decode. Dedicated Prefill also supports W4A4 weights with a W4A8
-      Decode service.
+      Decode service. Eligible Ascend 950 HY4 sparse Prefill and Decode use
+      CATLASS by default and require ascend-catlass 2.3.0; set
+      enable_sparse_prefill_catlass or enable_sparse_decode_catlass to false
+      to use CANN for that phase. Dedicated Decode uses read-only UVA for
+      eligible offloaded BF16 Engram tables by default; set
+      enable_decode_engram_uva to false to use CPU gather.
     highlight: true
     model: hy4-flash
     hardware:

@@ -9,17 +9,24 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 
+from vllm_ascend.models.hy_v4_flash import dfly_aclgraph, dfly_speculator
+from vllm_ascend.models.hy_v4_flash.dfly_config import AscendFlashDFlyConfig
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
-from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
-from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
-from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
+from vllm_ascend.worker.v2.spec_decode import _UPSTREAM_TO_ASCEND_SPECULATOR, lmhead_tp_utils
 
 requires_triton_interpreter = pytest.mark.skipif(
     os.environ.get("TRITON_INTERPRET") != "1", reason="requires CPU Triton interpreter"
 )
+
+
+def test_dfly_config_and_registry_resolve_the_relocated_runtime():
+    name = AscendFlashDFlyConfig.speculator_class
+    assert resolve_obj_by_qualname(name) is dfly_speculator.AscendFlashDFlySpeculator
+    assert _UPSTREAM_TO_ASCEND_SPECULATOR[name] == name
 
 
 def make_speculator(capacity=3):

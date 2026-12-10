@@ -23,7 +23,7 @@ from vllm_ascend.models.hy_v4_flash.dfly import CHECKPOINT_PREFIX, MODEL_PREFIX,
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 
-from .aclgraph import DFlyAclGraphManager
+from .dfly_aclgraph import DFlyAclGraphManager
 
 logger = init_logger_ascend(__name__)
 

@@ -88,7 +88,8 @@ bucket, including masked idle ranks. A request bound outside the capture
 sizes takes the eager path on all ranks in the group.
 
 The MRV2 DFly speculator and ACLGraph manager live under
-`vllm_ascend/worker/v2/spec_decode/dfly/`. The draft layers and weight mapping
+`vllm_ascend/models/hy_v4_flash/dfly_speculator.py` and
+`dfly_aclgraph.py`. The draft layers and weight mapping
 live in `vllm_ascend/models/hy_v4_flash/dfly.py`.
 
 ## Mixed serving
@@ -109,6 +110,9 @@ that a prefill and a decode ran in the same iteration.
 
 | Additional-config key | Default | Supported path |
 | --- | --- | --- |
+| `enable_sparse_prefill_catlass` | `true` | Eligible Ascend 950 HY4 sparse Prefill; requires `ascend-catlass==2.3.0`. |
+| `enable_sparse_decode_catlass` | `true` | Eligible Ascend 950 HY4 sparse Decode; requires `ascend-catlass==2.3.0`. |
+| `enable_decode_engram_uva` | `true` | Eligible BF16 Engram tables on dedicated Ascend 950 Decode with FULL graphs. |
 | `hy4flash_dfly_dp_graph` | `false` | TP1/DP draft graph with DFly and `FULL_DECODE_ONLY`, including fine-grained LM head TP. |
 
 Paged IndexPool selection and compact C8 sparse/sliding-window attention are

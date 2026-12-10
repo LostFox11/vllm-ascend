@@ -12,7 +12,7 @@ from vllm_ascend.worker.v2.aclgraph_utils import model_capture_wrapper
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 if TYPE_CHECKING:
-    from .speculator import AscendFlashDFlySpeculator
+    from .dfly_speculator import AscendFlashDFlySpeculator
 
 
 class DFlyAclGraphManager(CudaGraphManager):
