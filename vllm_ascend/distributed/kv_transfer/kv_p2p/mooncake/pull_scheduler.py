@@ -25,7 +25,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layout
+from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     GET_META_MSG,
     MooncakeBaseConnectorScheduler,
@@ -231,8 +231,9 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
                 request_id,
             )
         else:
-            logger.error(
+            logger.warning(
                 "Force freed expired Mooncake request %s after KV lease expired; "
+                "coordinator retries may also leave KV from an earlier attempt pending cleanup until lease expiry; "
                 "MooncakeHeartbeat event=lease_finish engine_id=%s request_id=%s "
                 "reason=expired expired_by_s=%.3f action=queued_for_release",
                 request_id,
@@ -511,7 +512,10 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         self,
         metadata: Mapping[int | tuple[int, ...], KVConnectorHandshakeMetadata],
     ) -> None:
-        if not self.kv_transfer_config.is_kv_producer or not metadata or self._sending_thread is not None:
+        if not self.kv_transfer_config.is_kv_producer or not metadata:
+            return
+        if self._sending_thread is not None:
+            self._sending_thread.update_metadata(metadata)
             return
 
         ready_event = threading.Event()
@@ -656,21 +660,16 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         return meta
 
     def _get_transfer_block_ids(self, block_ids: BlockIds, prompt_len: int) -> BlockIds:
-        """Publish only the retained SWA tail, after trimming speculative blocks."""
-        prompt_block_ids = super()._get_transfer_block_ids(block_ids, prompt_len)
-        if self._hy4_cache_layout is not None:
-            # The consumer indexes a packed group's retained pages by absolute
-            # logical page number. Preserve the leading evicted-page placeholders.
-            return prompt_block_ids
-        transfer_block_ids = []
-        for blocks, block_size, group_specs in zip(prompt_block_ids, self.group_block_size, self.group_unique_specs):
-            if all(isinstance(spec, SlidingWindowSpec) for spec in group_specs):
-                # A uniform group may contain different windows; keep enough
-                # replay history for every layer, including an unaligned boundary page.
-                window = max(spec.sliding_window + spec.extra_retained_tokens for spec in group_specs)
-                blocks = blocks[-(cdiv(window, block_size) + 1) :]
-            transfer_block_ids.append(blocks)
-        return tuple(transfer_block_ids)
+        if self._hy4_cache_layout is None:
+            return super()._get_transfer_block_ids(block_ids, prompt_len)
+        if not block_ids:
+            return block_ids
+        assert len(block_ids) == len(self.group_block_size), "Number of KV cache groups must match"
+        # HY4 uses absolute logical page indices, including evicted-page
+        # placeholders. The common SWA suffix publication removes those slots.
+        return tuple(
+            blocks[: cdiv(prompt_len, block_size)] for blocks, block_size in zip(block_ids, self.group_block_size)
+        )
 
     def request_finished(
         self,
