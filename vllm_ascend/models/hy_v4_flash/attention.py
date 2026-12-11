@@ -32,7 +32,7 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows, pack_c8_components
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
 from vllm_ascend.models.hy_v4_flash.config import (
@@ -54,11 +54,13 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     is_decode_batch,
     is_prefill_batch,
     mla_attention_probs,
-    native_mla_context,
+    mla_context,
     native_rms_norm,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.cache import (
+    PackedC8KV,
     cache_slots,
+    dequantize_c8_rows,
     gather_paged_field,
     supports_paged_cache_copy,
     write_packed_cache_rows,
@@ -73,12 +75,9 @@ from vllm_ascend.utils import attention_calculation_stream, maybe_trans_nz, npu_
 from .attention_backend import FlashAttentionBackend, FlashAttentionImpl
 from .attention_backend import FlashMetadataBuilder as FlashMetadataBuilder
 from .attention_metadata import (
-    FIALengthProvider,
-    get_flash_attention_metadata,
-)
-from .attention_metadata import (
     FlashAttentionMetadata as FlashAttentionMetadata,
 )
+from .attention_metadata import get_flash_attention_metadata
 from .compressed_indexer import FlashIndexPool as FlashIndexPool
 
 logger = init_logger_ascend(__name__)
@@ -1014,18 +1013,6 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             kv_selected = dequantize_c8_rows(kv_selected)
         self._attend_decoded(query, selected, kv_selected, wv, out)
 
-    def _fia_length_provider(self, selected, token_start, graph_queries=None):
-        return FIALengthProvider(
-            self.layer_name,
-            token_start,
-            selected.shape[0],
-            selected.shape[1],
-            min(self.window, self.max_model_len) if self.indexer is None else None,
-            self.indexer.ratio if self.indexer is not None else 4,
-            self.indexer.budget if self.indexer is not None else 511,
-            graph_queries,
-        )
-
     def _attend_decoded(
         self,
         query,
@@ -1038,13 +1025,9 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         scores=None,
         query_fp32=None,
         fuse_prefill_logits=False,
-        token_start=0,
-        graph_queries=None,
     ):
-        if getattr(self, "native_decode_attention", False) and is_decode_batch(
-            get_flash_attention_metadata(self.layer_name)
-        ):
-            context = native_mla_context(
+        if isinstance(kv_selected, (PackedC8KV, tuple)):
+            context = mla_context(
                 query,
                 selected,
                 kv_selected,
@@ -1052,8 +1035,6 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 self.scale,
                 scores=scores,
                 query_fp32=query_fp32,
-                length_provider=self._fia_length_provider(selected, token_start, graph_queries),
-                metadata=get_flash_attention_metadata(self.layer_name),
             )
             value = _head_bmm(context, wv)
             if out is None:

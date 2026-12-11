@@ -13,7 +13,7 @@ import torch
 from vllm_ascend.models.deepseek_v41.engram import npu
 from vllm_ascend.models.deepseek_v41.engram.npu import SharedUvaBuffer
 from vllm_ascend.models.hy_v4_flash import engram
-from vllm_ascend.models.hy_v4_flash.engram import FlashEngram, batched_hashes
+from vllm_ascend.models.hy_v4_flash.engram import FlashEngram, ReadOnlySharedUvaBuffer, batched_hashes
 
 
 class NpuOutput:
@@ -251,7 +251,8 @@ def shared_embedding(monkeypatch):
     monkeypatch.setattr(engram, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(engram, "get_dp_group", lambda: group)
     monkeypatch.setattr(engram, "in_the_same_node_as", lambda _: [True, True])
-    monkeypatch.setattr(npu, "SharedUvaBuffer", SharedBuffer)
+    monkeypatch.setattr(engram, "SharedUvaBuffer", SharedBuffer)
+    monkeypatch.setattr(engram, "ReadOnlySharedUvaBuffer", SharedBuffer)
     monkeypatch.setattr(engram, "PageableEngramBuffer", SharedBuffer)
     monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
     original = engram.FlashEmbedding._allocate_storage
@@ -379,7 +380,7 @@ def test_private_mapped_table_registration_fallback(shared_embedding, monkeypatc
         assert not read_only
         raise RuntimeError(message)
 
-    monkeypatch.setattr(npu, "HostUvaBuffer", fail)
+    monkeypatch.setattr(engram, "HostUvaBuffer", fail)
     original_empty = torch.empty
 
     def cpu_empty(*args, **kwargs):
@@ -447,21 +448,40 @@ def test_shared_storage_follows_mapping_requirements(
         assert buffer_name == "_host_weight" and module is embedding
         calls.append("ro" if read_only else "uva")
         # Use the real V4.1 allocation and ownership code with a CPU pointer table.
-        return SharedUvaBuffer(shape, dtype, "cpu", group, buffer_name, module, read_only=read_only)
+        buffer_cls = ReadOnlySharedUvaBuffer if read_only else SharedUvaBuffer
+        return buffer_cls(shape, dtype, "cpu", group, buffer_name, module)
 
-    monkeypatch.setattr(npu, "SharedUvaBuffer", mapped_buffer)
+    monkeypatch.setattr(engram, "SharedUvaBuffer", mapped_buffer)
+    monkeypatch.setattr(engram, "ReadOnlySharedUvaBuffer", lambda *args: mapped_buffer(*args, read_only=True))
     monkeypatch.setattr(engram, "PageableEngramBuffer", Buffer)
     embedding = engram.FlashEmbedding([3, 4], 2, None, True, True, map_host_weight=mapped, map_decode_bf16=decode_uva)
     embedding.load_weight("weight", torch.zeros(7, 2, dtype=dtype))
     assert calls == [expected]
     assert embedding.has_decode_bf16_mapping == (expected == "ro")
     if expected != "pageable":
-        assert flags == [
-            npu.DeviceOperator.host_register_flags() | (npu.ACL_HOST_REG_READONLY if expected == "ro" else 0)
-        ]
+        assert flags == [npu.DeviceOperator.host_register_flags() | (0x8 if expected == "ro" else 0)]
         ptrs = embedding._host_buffers["weight"].ptrs
         assert dict(embedding.named_buffers())["_host_weight_ptrs"] is ptrs
         assert "_host_weight_ptrs" not in embedding.state_dict()
         embedding.close_host_offload()
         assert "_host_weight_ptrs" not in dict(embedding.named_buffers())
         assert not embedding.has_decode_bf16_mapping
+
+
+@pytest.mark.parametrize("buffer_cls", [engram.ReadOnlyHostUvaBuffer, engram.ReadOnlySharedUvaBuffer])
+def test_readonly_registration_is_private_to_hy4_instance(buffer_cls):
+    register = Mock(return_value=17)
+    unregister = Mock(return_value=0)
+    library = SimpleNamespace(aclrtHostRegisterV2=register, aclrtHostUnregister=unregister)
+    buffer = buffer_cls.__new__(buffer_cls)
+    # The inherited constructor makes this same assignment. It must not
+    # replace the callable used by other models sharing this library.
+    buffer.lib = library
+    flags = npu.DeviceOperator.host_register_flags()
+    assert library.aclrtHostRegisterV2(1, 64, flags) == 17
+    assert buffer.lib.aclrtHostRegisterV2(2, 64, flags) == 17
+    assert library.aclrtHostRegisterV2(3, 64, flags) == 17
+    assert [call.args[2] for call in register.call_args_list] == [flags, flags | 0x8, flags]
+    assert library.aclrtHostRegisterV2 is register
+    assert buffer.lib.aclrtHostUnregister(2) == 0
+    unregister.assert_called_once_with(2)

@@ -29,8 +29,8 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     _head_bmm,
     is_prefill_batch,
     logical_positions,
+    mla_context,
     native_indexpool_select,
-    native_mla_context,
     prepare_indexpool_selection,
     reuse_prefill_metadata,
     window_candidates,
@@ -109,6 +109,34 @@ class FlashAttentionBackend(CacheOnlyAttentionBackend):
     @staticmethod
     def get_impl_cls():
         return FlashAttentionImpl
+
+    @staticmethod
+    def allocate_kv_cache(config, device, allocate, *, vllm_config):
+        """Use vLLM's allocator without changing the packed C8 page contract."""
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+        from vllm.v1.worker.utils import allocate_kv_cache
+
+        from vllm_ascend.ascend_config import KVPPConfig
+        from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+            get_layerwise_reuse_layout,
+        )
+
+        from .config import validate_packed_cache_layout
+
+        if KVPPConfig.from_vllm_config(vllm_config).size != 1:
+            return None
+        if get_layerwise_reuse_layout(config) is not None:
+            return None
+        specs = {
+            name: spec for group in config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
+        }
+        validate_packed_cache_layout(config, specs)
+        return allocate_kv_cache(config, device, KVCacheLayout.LBHNC, allocate=allocate)
+
+    @staticmethod
+    def reshape_kv_cache(raw_cache, spec, num_blocks):
+        return raw_cache.view(spec.dtype).view(num_blocks, spec.num_kv_heads, spec.block_size, spec.head_size)
 
 
 class FlashAttentionImpl(CacheOnlyAttentionImpl):
@@ -662,7 +690,7 @@ def _attend_eager(
             kv_selected = cast(torch.Tensor, shared_kv).unfold(0, layer.window, 1).transpose(1, 2)
             if snapshot is not None:
                 snapshot[start:stop, : layer.window].copy_(selected)
-            value = layer._attend_decoded(query[start:stop], selected, kv_selected, wv, token_start=start)
+            value = layer._attend_decoded(query[start:stop], selected, kv_selected, wv)
             write_output(start, stop, value)
             continue
         batch_sparse = (
@@ -858,7 +886,6 @@ def _attend_eager(
                 scores=scores,
                 query_fp32=cast(torch.Tensor, prefill_query)[lo - start : hi - start] if reuse_window else None,
                 fuse_prefill_logits=early_fusion and reuse_window,
-                token_start=lo,
             )
             write_output(lo, hi, value)
         if loop_stop < stop:
@@ -886,9 +913,7 @@ def _attend_eager(
                 kv_selected = shared_kv.index_select(0, valid_indices.flatten()).view(*selected.shape, -1)
             if snapshot is not None:
                 snapshot[start:stop, : selected.shape[-1]].copy_(selected)
-            value = layer._attend_decoded(
-                query[start:stop], selected, kv_selected, wv, split_pv=True, token_start=start
-            )
+            value = layer._attend_decoded(query[start:stop], selected, kv_selected, wv, split_pv=True)
             write_output(start, stop, value)
 
     if parts:
@@ -1002,14 +1027,12 @@ def _attend_decode_request(
         rows = gather_compact_c8_packed_rows(cache, table, block_size, selected)
     else:
         rows = layer._gather_attention_rows(cache, table, block_size, selected, mask_padding=True)
-    context = native_mla_context(
+    context = mla_context(
         query[start:stop],
         selected,
         rows,
         layer.learnable_sink_param,
         layer.scale,
-        length_provider=layer._fia_length_provider(selected, start),
-        metadata=meta,
     )
     out[start:stop].copy_(_head_bmm(context, wv).reshape_as(out[start:stop]))
 
@@ -1133,7 +1156,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                 start = request * num_queries
                 target = rows[start : start + num_queries].view(-1, rows.shape[-1])
                 torch.index_select(history, 0, window_rows, out=target)
-        layer._attend_decoded(query, selected, rows, wv, out[:num_tokens], graph_queries=num_queries)
+        layer._attend_decoded(query, selected, rows, wv, out[:num_tokens])
         out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
         return
 
@@ -1428,8 +1451,6 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             rows,
             wv,
             out[start:stop],
-            token_start=start,
-            graph_queries=num_queries,
         )
     if shared_positions is not None:
         # Inactive queries may overlap live KV rows in the unfolded view.
