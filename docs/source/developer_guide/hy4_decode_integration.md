@@ -161,3 +161,7 @@ Both PD endpoints must use this contract. Older producers that publish only
 versions together. PP producers keep the full descriptor before projecting
 cache groups onto workers. Mooncake's scheduler and worker consume the generic
 contract and do not import the HY4 model or infer its packed-cache format.
+
+## 可选 Decode 算子组合
+
+量化 MLA Prolog、FlashMLA、CATLASS 与 MegaMoe 的接入条件及测量结果见 [Decode 融合算子说明](hy4_decode_fusions.md)。

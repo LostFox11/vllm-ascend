@@ -107,7 +107,10 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     elif model.quantization is not None:
         raise ValueError("HYV4 Flash Ascend accepts BF16, block-wise FP8, or supported ModelSlim checkpoints")
     if get_ascend_config().enable_fused_mc2:
-        raise ValueError("HYV4 Flash Ascend requires fused MC2 disabled")
+        from vllm_ascend.ascend_forward_context import use_cann_megamoe
+
+        if get_ascend_config().enable_fused_mc2 != 1 or not use_cann_megamoe(vllm_config):
+            raise ValueError("HYV4 Flash fused MC2 requires supported CANN MegaMoe with expert parallelism")
     spec = vllm_config.speculative_config
     if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != "dfly":
         raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")

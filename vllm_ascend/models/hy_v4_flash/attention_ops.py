@@ -70,6 +70,11 @@ def c8_sparse_attention(query, kv, indices, sink, scale, **layout):
 
 def attend_compact_c8(query, packed, selected, sink, scale, *, fuse_metadata=False, prepared_metadata=None):
     """Treat each verification slot as one independent sparse-attention batch."""
+    if query.device.type == "npu" and is_950():
+        keys = dequantize_c8_rows(packed.view(torch.uint8)).to(query.dtype)
+        order = torch.argsort((selected < 0).to(torch.int32), dim=-1, stable=True)
+        keys = keys.gather(1, order[..., None].expand(-1, -1, keys.shape[-1]))
+        return flash_mla_context(query, keys, (selected >= 0).sum(-1, dtype=torch.int32), sink, scale)
     queries, heads, _ = query.shape
     width = selected.shape[-1]
     if prepared_metadata is not None:
@@ -339,10 +344,55 @@ def _fia_kv_inputs(query, selected, kv):
     return compact_kv_rows(selected, nope, rope)
 
 
+def flash_mla_context(query, keys, lengths, sink, scale):
+    """Attend compact BF16 KV through FlashMLA's paged ABI.
+
+    Each query owns independent pages so sparse selections and speculative
+    causal visibility are represented by device sequence lengths.
+    """
+    from cann_ops_transformer.ops import flash_mla, flash_mla_metadata
+
+    page_size = 128
+    rows, width, _ = keys.shape
+    pages = (width + page_size - 1) // page_size
+    padded = torch.nn.functional.pad(keys, (0, 0, 0, pages * page_size - width))
+    paged = padded.reshape(rows * pages, page_size, 1, 576).contiguous()
+    table = torch.arange(rows * pages, dtype=torch.int32, device=query.device).view(rows, pages)
+    used = lengths.to(torch.int32).clamp_min(1).contiguous()
+    metadata = flash_mla_metadata(
+        used,
+        query.shape[1],
+        1,
+        max_seqlen_q=1,
+        max_seqlen_kv=width,
+        head_dim_qk=576,
+        head_dim_v=512,
+        mask_mode=0,
+        layout_q="BSND",
+    )
+    output, _ = flash_mla(
+        query.unsqueeze(1).contiguous(),
+        paged,
+        block_table=table,
+        cache_seqlens=used,
+        sinks=sink,
+        metadata=metadata,
+        head_dim_v=512,
+        softmax_scale=scale,
+        mask_mode=0,
+        max_seqlen_q=1,
+        max_seqlen_kv=width,
+        layout_q="BSND",
+        layout_kv="PA_BBND",
+        layout_out="BSND",
+    )
+    return output.squeeze(1).masked_fill((lengths <= 0)[:, None, None], 0)
+
+
 def native_mla_context(
     query, selected, kv, sink, scale, *, length_provider=None, metadata=None, scores=None, query_fp32=None
 ):
-    """Run CANN FIA; retain fused sink correction and updatable graph tasks."""
+    """Run FlashMLA with device lengths, paged compact KV and native sinks."""
     if query.device.type != "npu":
         return _reference_mla_context(
             query,
@@ -356,49 +406,9 @@ def native_mla_context(
             query_fp32=query_fp32,
         )
     nope, rope = _fia_kv_inputs(query, selected, kv)
-    kwargs = dict(
-        query=query[..., :512].unsqueeze(1).contiguous(),
-        key=nope,
-        value=nope,
-        query_rope=query[..., 512:].unsqueeze(1).contiguous(),
-        key_rope=rope,
-        num_query_heads=query.shape[1],
-        num_key_value_heads=1,
-        input_layout="BSND",
-        sparse_mode=0,
-        actual_seq_qlen=[1] * query.shape[0],
-        softmax_scale=scale,
-        return_softmax_lse=True,
-    )
-    kwargs.update(length_provider.resolve(metadata))
-    if query.device.type == "npu" and torch.npu.is_current_stream_capturing():
-        from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
-
-        workspace_kwargs = {**kwargs, "actual_seq_kvlen": [selected.shape[1]] * query.shape[0]}
-        # Sequential FIA calls on one stream can reuse scratch storage. The
-        # provider is call-specific metadata, not a workspace shape identity.
-        workspace_key = (
-            "hy4.mla.fia.workspace",
-            tuple(kwargs["query"].shape),
-            tuple(nope.shape),
-            tuple(rope.shape),
-            query.dtype,
-            torch.npu.current_stream().npu_stream,
-        )
-        workspace = get_capture_resource(
-            workspace_key,
-            lambda: torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(**workspace_kwargs),
-        )
-        output = torch.empty((query.shape[0], 1, query.shape[1], 512), dtype=query.dtype, device=query.device)
-        lse = torch.empty((query.shape[0], query.shape[1], 1, 1), dtype=torch.float32, device=query.device)
-        register_task(
-            torch_npu.npu_fused_infer_attention_score_v2.out,
-            {**kwargs, "workspace": workspace, "out": [output, lse]},
-            length_provider,
-        )
-    else:
-        output, lse = torch_npu.npu_fused_infer_attention_score_v2(**kwargs)
-    return fused_sink_context(output.squeeze(1), lse, sink, selected)
+    keys = torch.cat((nope, rope), dim=-1).squeeze(2)
+    lengths = (selected >= 0).sum(-1, dtype=torch.int32)
+    return flash_mla_context(query, keys, lengths, sink, scale)
 
 
 def _reference_mla_context(
