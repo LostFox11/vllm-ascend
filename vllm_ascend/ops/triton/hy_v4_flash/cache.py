@@ -1187,3 +1187,49 @@ def gather_compact_c8_batch(cache, block_table, block_size, positions, queries_p
             enable_graph_optimize=False,
         )
     return PackedC8KV(values, mask)
+
+
+@triton.jit(do_not_specialize=["tokens"])
+def _write_bf16_rows(
+    cache,
+    slots,
+    latent,
+    rope,
+    tokens,
+    latent_stride: tl.constexpr,
+    rope_stride: tl.constexpr,
+    LATENT: tl.constexpr,
+    ROPE: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    slot = tl.load(slots + row, mask=row < tokens, other=-1).to(tl.int64)
+    live = (row < tokens) & (slot >= 0)
+    channel = tl.arange(0, LATENT)
+    value = tl.load(latent + row[:, None] * latent_stride + channel[None, :], mask=live[:, None], other=0)
+    tl.store(cache + slot[:, None] * (LATENT + ROPE) + channel[None, :], value, mask=live[:, None])
+    channel = tl.arange(0, ROPE)
+    value = tl.load(rope + row[:, None] * rope_stride + channel[None, :], mask=live[:, None], other=0)
+    tl.store(cache + slot[:, None] * (LATENT + ROPE) + LATENT + channel[None, :], value, mask=live[:, None])
+
+
+def write_bf16_rows(cache, slots, latent, rope):
+    """Write unique live slots in place, preserving reserved/padded slots."""
+    assert cache.dtype == latent.dtype == rope.dtype == torch.bfloat16
+    assert cache.is_contiguous() and slots.is_contiguous()
+    assert latent.stride(1) == rope.stride(1) == 1
+    assert cache.shape[1] == latent.shape[1] + rope.shape[1] == 576
+    if slots.numel():
+        _write_bf16_rows[(slots.numel(),)](
+            cache,
+            slots,
+            latent,
+            rope,
+            slots.numel(),
+            latent.stride(0),
+            rope.stride(0),
+            512,
+            64,
+            1,
+            num_warps=1,
+        )

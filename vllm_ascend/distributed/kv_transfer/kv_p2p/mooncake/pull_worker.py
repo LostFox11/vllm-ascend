@@ -1616,6 +1616,36 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     ) -> None:
         """Register caches and start the D-side pull execution thread."""
         super().register_kv_caches(kv_caches)
+        self._swa_layers = []
+        swa_backings = {}
+        self._swa_receives = {}
+        context = self.vllm_config.compilation_config.static_forward_context
+        for name, layer in context.items():
+            if not getattr(layer, "d_swa_bf16", False):
+                continue
+            packed = kv_caches[name]
+            if not isinstance(packed, torch.Tensor):
+                raise ValueError("D SWA BF16 requires a single packed cache tensor")
+            rows = packed.numel() // layer.cache_width
+            storage = packed.untyped_storage()
+            key = storage.data_ptr()
+            if key not in swa_backings:
+                swa_backings[key] = torch.empty(
+                    ((storage.nbytes() + layer.cache_width - 1) // layer.cache_width, layer.kv_width),
+                    dtype=torch.bfloat16,
+                    device=packed.device,
+                )
+            layer.swa_bf16_cache = torch.as_strided(
+                swa_backings[key],
+                (rows, layer.kv_width),
+                (layer.kv_width, 1),
+                storage_offset=packed.storage_offset() // layer.cache_width * layer.kv_width,
+            )
+            layer.swa_bf16_cache[:1].zero_()
+            group = self.layer_name_to_group_index[name]
+            spec = self.kv_cache_specs[self.layer_name_to_spec_index[name]]
+            self._swa_layers.append((layer, packed, group, spec.block_size))
+            logger.info("D-only SWA BF16 %s rows=%d bytes=%d", name, rows, layer.swa_bf16_cache.numel() * 2)
         if self.kv_transfer_config.is_kv_consumer:
             ready_event = threading.Event()
             self._recving_thread = self._create_recving_thread(ready_event)
@@ -1639,17 +1669,45 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
                     continue
                 requests = request_groups.setdefault(request_metadata.remote_engine_id, {})
                 requests[request_id] = request_metadata
+                if self._swa_layers:
+                    self._swa_receives[request_id] = request_metadata
 
             for remote_engine_id, requests in request_groups.items():
                 self._recving_thread.add_requests(remote_engine_id, requests)
 
     def get_transfer_results(self) -> KVConnectorTransferResults:
         """Return completed receives, including their failure status."""
-        return (
+        results = (
             self._recving_thread.get_and_clear_finished_requests()
             if self._recving_thread is not None
             else KVConnectorTransferResults()
         )
+        if not self._swa_layers:
+            return results
+        from vllm_ascend.ops.triton.hy_v4_flash.cache import read_c8_banded
+
+        for request_id in results.finished_recving:
+            request = self._swa_receives.pop(request_id, None)
+            if request is None or request_id in results.failed_recving:
+                continue
+            for layer, packed, group, logical_block_size in self._swa_layers:
+                ids = request.local_block_ids[group]
+                if not ids:
+                    continue
+                block_size = packed.shape[2]
+                scale = logical_block_size // block_size
+                page_ids = torch.tensor(ids, dtype=torch.int64, device=packed.device)
+                page_ids = (page_ids[:, None] * scale + torch.arange(scale, device=packed.device)).flatten()
+                table = page_ids.to(torch.int32)
+                converted, _ = read_c8_banded(
+                    packed.view(-1, layer.cache_width),
+                    table,
+                    block_size,
+                    page_ids.numel() * block_size,
+                )
+                slots = (page_ids[:, None] * block_size + torch.arange(block_size, device=packed.device)).flatten()
+                layer.swa_bf16_cache.index_copy_(0, slots, converted)
+        return results
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Return local block IDs whose pull operations failed."""
