@@ -92,12 +92,18 @@ def test_local_tp1_draft_can_capture_without_changing_target(monkeypatch):
 
 
 @requires_triton_interpreter
-def test_c8_merge_keeps_empty_rows_zero_with_disabled_sink():
+@pytest.mark.parametrize("has_empty_stats", [False, True])
+def test_c8_merge_keeps_empty_rows_zero_with_disabled_sink(has_empty_stats):
     queries, heads, value_dim = 2, 2, 16
     values = torch.ones(2 * queries, heads, value_dim)
     maximum = torch.zeros(2 * queries, heads)
     sums = torch.ones_like(maximum)
     partition_live = torch.tensor([False, True, False, False])
+    if has_empty_stats:
+        partition_live[0] = True
+        maximum[0, 0] = -torch.inf
+        sums[0, 1] = 0
+        values[0] = torch.nan
     sinks = torch.tensor([-float("inf"), 0.0])
     output = merge_paged_c8_partitions(values, maximum, sums, partition_live, sinks)
 
@@ -107,21 +113,32 @@ def test_c8_merge_keeps_empty_rows_zero_with_disabled_sink():
 
 def test_paged_c8_budget_retry_clears_previous_scratch_plan(monkeypatch):
     spec = make_speculator()
-    source = Mock(dfly_c8_scratch_pages=0)
+    source = Mock(dfly_c8_scratch_pages=0, layer_name="target.0", kv_storage_width=640)
     spec.kv_layers = (source,)
-    spec.vllm_config.cache_config = SimpleNamespace(cache_dtype="fp8", block_size=64, num_gpu_blocks_override=None)
+    layout = SimpleNamespace(is_layer_compact=True, is_block_compact=True)
+    spec.vllm_config.cache_config = SimpleNamespace(
+        cache_dtype="fp8", num_gpu_blocks_override=None, get_resolved_kv_cache_layout=lambda: layout
+    )
     spec.vllm_config.kv_transfer_config = None
+    spec.vllm_config.attention_config = SimpleNamespace(hisparse_config=None)
     spec.vllm_config.model_config.original_max_model_len = spec.max_model_len
     monkeypatch.setattr(dfly_speculator, "is_950", lambda: True)
     monkeypatch.setattr(dfly_speculator, "HAS_TRITON", True)
     monkeypatch.setattr(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm", object(), raising=False)
     groups = [SimpleNamespace(max_allocated_blocks_per_request=lambda config: 8)]
     bytes_per_block = 64_000
+    monkeypatch.setattr(dfly_speculator, "get_kv_cache_pool_bytes_per_block", lambda config, groups: bytes_per_block)
+    monkeypatch.setattr(dfly_speculator, "uses_hy4_packed_cache_layout", lambda config, specs: True)
+    kv_spec = SimpleNamespace(block_size=64)
+    monkeypatch.setattr(dfly_speculator, "get_group_layer_layouts", lambda group: {source.layer_name: kv_spec})
 
-    assert spec.reserve_paged_c8_cache(10_000_000, bytes_per_block, groups) < 10_000_000
+    page_bytes = source.kv_storage_width * kv_spec.block_size
+    available = 10_000_000
+    expected = (available - spec.query_capacity * page_bytes) // (bytes_per_block + page_bytes) * bytes_per_block
+    assert spec.reserve_kv_cache_memory(available, groups) == expected
     assert source.dfly_c8_scratch_pages == spec.query_capacity
     baseline_budget = 9 * bytes_per_block
-    assert spec.reserve_paged_c8_cache(baseline_budget, bytes_per_block, groups) == baseline_budget
+    assert spec.reserve_kv_cache_memory(baseline_budget, groups) == baseline_budget
     assert source.dfly_c8_scratch_pages == 0
 
 

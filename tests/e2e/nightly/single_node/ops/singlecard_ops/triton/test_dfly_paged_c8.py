@@ -20,6 +20,7 @@ def test_paged_c8_metadata_and_merge(batch, page_count, column_stride):
     selected[:-1, :, 2] = 66
     causal = torch.tril(torch.ones(queries, queries, dtype=torch.bool))
     selected[:-1, :, -queries:] = (75 + torch.arange(queries)).masked_fill(~causal, -1)
+    selected[0, 1, -queries] = -1
     table = torch.arange(batch * page_count * column_stride, device="npu", dtype=torch.int32)
     table = table.view(batch, -1)[:, ::column_stride]
     scratch_page = batch * page_count * column_stride
@@ -33,6 +34,7 @@ def test_paged_c8_metadata_and_merge(batch, page_count, column_stride):
     history[:, :, 2] = -1
     local = torch.full_like(history, -1)
     local[:-1, :, :queries] = torch.arange(queries).masked_fill(~causal, -1)
+    local[0, 1, :2] = torch.tensor([1, -1], dtype=torch.int32)
     torch.testing.assert_close(indices.view(2 * count, -1).cpu(), torch.cat((history, local)).flatten(0, 1))
     scratch_pages = scratch_page + torch.arange(batch, dtype=torch.int32)
     expected_tables = torch.cat((table.cpu(), scratch_pages[:, None].expand(-1, page_count)))

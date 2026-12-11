@@ -35,17 +35,42 @@ def _merge_attention_partitions_kernel(
     l_max = tl.load(maximum_ptr + num_rows + row, l_live, -float("inf"))
     h_sum = tl.load(sums_ptr + row, h_live, 0.0)
     l_sum = tl.load(sums_ptr + num_rows + row, l_live, 0.0)
-    # A finite sink keeps the normalization defined when both partitions are empty.
-    sink = tl.load(sinks_ptr + row % NUM_HEADS, h_live | l_live, 0.0)
+    inf = float("inf")
+    # QSFA can report empty statistics even when metadata marks a partition live.
+    h_live = h_live & (h_sum > 0.0) & (h_sum < inf) & (h_max > -inf) & (h_max < inf)
+    l_live = l_live & (l_sum > 0.0) & (l_sum < inf) & (l_max > -inf) & (l_max < inf)
+    h_max = tl.where(h_live, h_max, -inf)
+    l_max = tl.where(l_live, l_max, -inf)
+    sink = tl.load(sinks_ptr + row % NUM_HEADS, valid, -inf)
     peak = tl.maximum(tl.maximum(h_max, l_max), sink)
-    h_weight = h_sum * tl.exp(h_max - peak)
-    l_weight = l_sum * tl.exp(l_max - peak)
-    total = h_weight + l_weight + tl.exp(sink - peak)
+    finite_peak = (peak > -inf) & (peak < inf)
+    safe_peak = tl.where(finite_peak, peak, 0.0)
+    h_live = h_live & finite_peak
+    l_live = l_live & finite_peak
+    h_weight = tl.where(h_live, h_sum, 0.0) * tl.exp(tl.where(h_live, h_max, -inf) - safe_peak)
+    l_weight = tl.where(l_live, l_sum, 0.0) * tl.exp(tl.where(l_live, l_max, -inf) - safe_peak)
+    total = h_weight + l_weight + tl.exp(tl.where(finite_peak, sink, -inf) - safe_peak)
+    safe_total = tl.where(total > 0.0, total, 1.0)
     index = row[:, None] * VALUE_DIM + col[None, :]
     history_values = tl.load(context_ptr + index, h_live[:, None], 0.0).to(tl.float32)
     local_values = tl.load(context_ptr + num_rows * VALUE_DIM + index, l_live[:, None], 0.0).to(tl.float32)
-    value = (history_values * h_weight[:, None] + local_values * l_weight[:, None]) / total[:, None]
+    value = (history_values * h_weight[:, None] + local_values * l_weight[:, None]) / safe_total[:, None]
     tl.store(output_ptr + index, value, valid[:, None])
+
+
+@triton.jit
+def _stable_partition(valid, cols):
+    rank = tl.cumsum(valid.to(tl.int32), axis=0)
+    size = tl.sum(valid.to(tl.int32), axis=0)
+    # Valid columns count upward in [0, size). Invalid columns count upward
+    # from size using the number of invalid columns before them (cols - rank).
+    return tl.where(valid, rank - 1, size + cols - rank), size
+
+
+@triton.jit
+def _store_partitioned_block_tables(tables_ptr, row, num_queries, table_width, cols, live, history_page, scratch_page):
+    tl.store(tables_ptr + row * table_width + cols, history_page, live)
+    tl.store(tables_ptr + (num_queries + row) * table_width + cols, scratch_page, live)
 
 
 @triton.jit(
@@ -69,21 +94,21 @@ def _prepare_partitioned_c8_metadata_kernel(
     index_width,
     QUERIES_PER_REQUEST: tl.constexpr,
     INDEX_TILE: tl.constexpr,
+    LOCAL_TILE: tl.constexpr,
     TABLE_TILE: tl.constexpr,
     TABLE_COLUMN_STRIDE: tl.constexpr,
 ):
     # Recalled history is shared across a request, followed by its causal draft slots.
     request = tl.program_id(0)
     cols = tl.arange(0, INDEX_TILE)
+    local_cols = tl.arange(0, LOCAL_TILE)
     first_query = request * QUERIES_PER_REQUEST
     num_queries = tl.num_programs(0) * QUERIES_PER_REQUEST
     anchor = tl.load(positions_ptr + request * position_stride).to(tl.int32)
     history_width = num_candidates - QUERIES_PER_REQUEST
     position = tl.load(selected_ptr + first_query * num_candidates + cols, cols < history_width, -1).to(tl.int32)
     valid = (position >= 0) & (position < anchor)
-    rank = tl.cumsum(valid.to(tl.int32), axis=0)
-    size = tl.sum(valid.to(tl.int32), axis=0)
-    order = tl.where(valid, rank - 1, size + cols - rank)
+    order, size = _stable_partition(valid, cols)
     if TABLE_TILE:
         table_cols = tl.arange(0, TABLE_TILE)
         history_page = tl.load(
@@ -96,18 +121,31 @@ def _prepare_partitioned_c8_metadata_kernel(
         row = first_query + offset
         local_row = num_queries + row
         local_ptr = selected_ptr + row * num_candidates + history_width
-        local_position = tl.load(local_ptr + cols, cols < QUERIES_PER_REQUEST, -1)
+        local_position = tl.load(local_ptr + local_cols, local_cols < QUERIES_PER_REQUEST, -1)
+        local_valid = local_position >= 0
+        local_order, local_size = _stable_partition(local_valid, local_cols)
         tl.store(indices_ptr + row * index_width + order, tl.where(valid, position, -1), cols < index_width)
+        tl.store(indices_ptr + local_row * index_width + cols, -1, (cols >= LOCAL_TILE) & (cols < index_width))
         tl.store(
-            indices_ptr + local_row * index_width + cols, tl.where(local_position >= 0, cols, -1), cols < index_width
+            indices_ptr + local_row * index_width + local_order,
+            tl.where(local_valid, local_cols, -1),
+            local_order < index_width,
         )
         if TABLE_TILE:
-            tl.store(tables_ptr + row * table_width + table_cols, history_page, table_cols < table_width)
-            tl.store(tables_ptr + local_row * table_width + table_cols, scratch_page, table_cols < table_width)
+            _store_partitioned_block_tables(
+                tables_ptr,
+                row,
+                num_queries,
+                table_width,
+                table_cols,
+                table_cols < table_width,
+                history_page,
+                scratch_page,
+            )
         tl.store(lengths_ptr + row, tl.maximum(tl.maximum(anchor, size), 1))
         tl.store(lengths_ptr + local_row, QUERIES_PER_REQUEST)
         tl.store(partition_live_ptr + row, size > 0)
-        tl.store(partition_live_ptr + local_row, tl.load(local_ptr) >= 0)
+        tl.store(partition_live_ptr + local_row, local_size > 0)
         tl.store(slots_ptr + row, scratch_page.to(tl.int64) * block_size + offset)
 
 
@@ -130,8 +168,9 @@ def _copy_partitioned_c8_block_tables_kernel(
     num_queries = tl.num_programs(0) * QUERIES_PER_REQUEST
     for offset in tl.static_range(QUERIES_PER_REQUEST):
         row = request * QUERIES_PER_REQUEST + offset
-        tl.store(tables_ptr + row * table_width + cols, history_page, live)
-        tl.store(tables_ptr + (num_queries + row) * table_width + cols, scratch_page, live)
+        _store_partitioned_block_tables(
+            tables_ptr, row, num_queries, table_width, cols, live, history_page, scratch_page
+        )
 
 
 def prepare_paged_c8_metadata(
@@ -150,9 +189,15 @@ def prepare_paged_c8_metadata(
     [batch, pages]. The candidate tail holds one position per draft slot.
     """
     batch, queries, candidates = selected.shape
+    if batch <= 0 or not 0 < queries <= block_size or candidates <= queries or index_alignment <= 0:
+        raise ValueError("Paged C8 metadata requires history candidates and draft queries that fit in one page")
+    if positions.shape != (batch, queries) or block_table.ndim != 2 or block_table.shape[0] != batch:
+        raise ValueError("Paged C8 positions and block tables must match the selected request batch")
     num_queries = batch * queries
     device = selected.device
     table_width = block_table.shape[1]
+    if table_width == 0:
+        raise ValueError("Paged C8 requires at least one block table column")
     table_stride, table_column_stride = block_table.stride()
     index_width = triton.cdiv(max(candidates - queries, queries), index_alignment) * index_alignment
     indices = torch.empty((2 * num_queries, 1, 1, index_width), dtype=torch.int32, device=device)
@@ -191,6 +236,7 @@ def prepare_paged_c8_metadata(
         index_width,
         QUERIES_PER_REQUEST=queries,
         INDEX_TILE=triton.next_power_of_2(index_width),
+        LOCAL_TILE=triton.next_power_of_2(queries),
         TABLE_TILE=table_tile,
         TABLE_COLUMN_STRIDE=table_column_stride,
     )
@@ -211,7 +257,23 @@ def merge_paged_c8_partitions(
     with the same query/head order. Return [queries, heads, value_dim] in the
     context dtype, with zeros for queries where both partitions are empty.
     """
+    if context.ndim not in (3, 4) or (context.ndim == 4 and context.shape[1] != 1):
+        raise ValueError("Paged C8 merge requires QSFA context with a singleton query axis if present")
     partition_rows, heads, value_dim = context.shape[0], context.shape[-2], context.shape[-1]
+    stats_size = partition_rows * heads
+    if (
+        not partition_rows
+        or partition_rows % 2
+        or not heads
+        or not value_dim
+        or (value_dim & (value_dim - 1))
+        or maximum.numel() != stats_size
+        or sums.numel() != stats_size
+        or partition_live.numel() != partition_rows
+        or sinks.numel() != heads
+        or not all(tensor.is_contiguous() for tensor in (context, maximum, sums, partition_live, sinks))
+    ):
+        raise ValueError("Paged C8 merge requires matching contiguous QSFA partitions, statistics and sinks")
     num_queries = partition_rows // 2
     out = context.new_empty((num_queries, heads, value_dim))
     _merge_attention_partitions_kernel[(triton.cdiv(num_queries * heads, _MERGE_ROWS_PER_PROGRAM),)](

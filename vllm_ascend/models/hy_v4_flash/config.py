@@ -68,6 +68,23 @@ def is_hy4_packed_cache(spec: KVCacheSpec) -> bool:
     return isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) and spec.cache_dtype_str == PACKED_CACHE_FORMAT
 
 
+def uses_hy4_packed_cache_layout(
+    vllm_config,
+    specs: Sequence[KVCacheSpec],
+    *,
+    layerwise_reuse: bool = False,
+) -> bool:
+    """Whether the runner can allocate whole packed pages per HY4 layer."""
+    from vllm_ascend.ascend_config import KVPPConfig
+
+    return (
+        bool(specs)
+        and not layerwise_reuse
+        and all(is_hy4_packed_cache(spec) for spec in specs)
+        and KVPPConfig.from_vllm_config(vllm_config).size == 1
+    )
+
+
 def hy4_kv_handoff(groups: Sequence[KVCacheGroupSpec | KVCacheGroup]):
     """Declare HY4's packed page handoff without coupling transports to the model."""
     from vllm_ascend.core.kv_cache_compat import get_group_layout

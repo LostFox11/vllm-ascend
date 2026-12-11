@@ -18,9 +18,10 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
+from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_kv_cache_pool_bytes_per_block
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.models.hy_v4_flash.config import uses_hy4_packed_cache_layout
 from vllm_ascend.models.hy_v4_flash.dfly import ATTENTION_BATCH_CHUNK, CHECKPOINT_PREFIX, MODEL_PREFIX, FlashDFlyDraft
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
@@ -244,32 +245,64 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
         )
         return draft
 
-    def reserve_paged_c8_cache(self, available_memory, bytes_per_block, kv_cache_groups):
+    def reserve_kv_cache_memory(self, available_memory, kv_cache_groups):
         """Share the KV memory budget with the compact pages used by draft QSFA."""
         sources = set(self.kv_layers)
-        budget, scratch_pages = self._plan_paged_c8_cache(
-            available_memory, bytes_per_block, kv_cache_groups, len(sources)
-        )
+        budget, scratch_pages = self._plan_paged_c8_cache(available_memory, kv_cache_groups, sources)
         for source in sources:
             source.dfly_c8_scratch_pages = scratch_pages
         return budget
 
-    def _plan_paged_c8_cache(self, available_memory, bytes_per_block, kv_cache_groups, num_sources):
+    def _plan_paged_c8_cache(self, available_memory, kv_cache_groups, sources):
         cache_config = self.vllm_config.cache_config
         # Imported KV bypasses the target write that maintains the compact pages.
+        # Layerwise reuse also requires KV transfer, so it cannot reserve these pages.
+        if self.vllm_config.kv_transfer_config is not None:
+            reason = "KV transfer is enabled. Use local KV to enable direct reads"
+        elif self.vllm_config.attention_config.hisparse_config is not None:
+            reason = "HiSparse uses a separate KV allocator"
+        elif cache_config.cache_dtype != "fp8":
+            reason = f"cache dtype is {cache_config.cache_dtype}. Direct reads require FP8 KV"
+        elif not is_950():
+            reason = "direct reads require Ascend 950"
+        elif not HAS_TRITON or not hasattr(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm"):
+            reason = "Triton or the QSFA custom operator is unavailable. Check the Ascend runtime build"
+        else:
+            reason = None
+        if reason:
+            logger.info_once("HY4 DFly paged C8 unavailable. %s. Falling back to gathered KV.", reason)
+            return available_memory, 0
+
+        layout = cache_config.get_resolved_kv_cache_layout()
+        specs = {name: spec for group in kv_cache_groups for name, spec in get_group_layer_layouts(group).items()}
         if (
-            cache_config.cache_dtype != "fp8"
-            or not is_950()
-            or not HAS_TRITON
-            or self.vllm_config.kv_transfer_config is not None
-            or not hasattr(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm")
+            not sources
+            or not all(source.layer_name in specs for source in sources)
+            or not layout.is_layer_compact
+            or not layout.is_block_compact
+            or not uses_hy4_packed_cache_layout(self.vllm_config, list(specs.values()))
         ):
+            logger.info_once(
+                "HY4 DFly paged C8 cannot allocate compact HY4 pages with this KV layout. "
+                "Falling back to gathered KV. Direct reads require packed HY4 KV without KVPP."
+            )
+            return available_memory, 0
+
+        bytes_per_block = get_kv_cache_pool_bytes_per_block(self.vllm_config, kv_cache_groups)
+        extra_page_bytes = sum(specs[source.layer_name].block_size * source.kv_storage_width for source in sources)
+        if bytes_per_block is None or bytes_per_block <= 0 or extra_page_bytes <= 0:
+            logger.warning_once(
+                "HY4 DFly paged C8 cannot determine the KV page cost. Falling back to gathered KV. "
+                "Check the vLLM KV planner and HY4 cache layout."
+            )
             return available_memory, 0
 
         scratch_pages = min(self.query_capacity, ATTENTION_BATCH_CHUNK)
-        extra_page_bytes = num_sources * cache_config.block_size * C8_ROW_BYTES
+        if scratch_pages <= 0:
+            logger.info_once("HY4 DFly paged C8 has no draft query capacity. Falling back to gathered KV.")
+            return available_memory, 0
         scratch_bytes = scratch_pages * extra_page_bytes
-        num_blocks = (available_memory - scratch_bytes) // (bytes_per_block + extra_page_bytes)
+        num_blocks = max(0, (available_memory - scratch_bytes) // (bytes_per_block + extra_page_bytes))
 
         override = cache_config.num_gpu_blocks_override
         # Preserve the requested context limit and the planner's reserved null block.
@@ -277,8 +310,19 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
         if override is None and self.vllm_config.model_config.original_max_model_len != -1:
             required = 1 + sum(group.max_allocated_blocks_per_request(self.vllm_config) for group in kv_cache_groups)
         if num_blocks < required:
+            logger.warning_once(
+                "HY4 DFly paged C8 can fit %d KV blocks but needs %d. Falling back to gathered KV. "
+                "Increase the KV cache budget or reduce the configured context or block override.",
+                num_blocks,
+                required,
+            )
             return available_memory, 0
         budget = available_memory if override is not None else num_blocks * bytes_per_block
+        logger.info_once(
+            "HY4 DFly paged C8 reserved compact KV for %d layers with %d scratch pages per layer.",
+            len(sources),
+            scratch_pages,
+        )
         return budget, scratch_pages
 
     def set_attn(

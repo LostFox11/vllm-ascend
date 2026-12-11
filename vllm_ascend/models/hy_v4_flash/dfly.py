@@ -336,6 +336,8 @@ class DFlyAttention(AscendHYV4FlashAttention):
         query, wv = self._absorb_query(q_nope, q_pe)
         draft_cache = source.dfly_c8_cache
         if draft_cache is not None and 1 < width <= block_size and width < indices.shape[-1]:
+            if min(batch, ATTENTION_BATCH_CHUNK) > source.dfly_c8_scratch_pages:
+                raise ValueError("HY4 DFly draft batch exceeds the reserved C8 scratch pages")
             payload, scales = self._quantize_c8(kv_c)
             scratch_first_page = cache.shape[0] // block_size
             for first in range(0, batch, ATTENTION_BATCH_CHUNK):

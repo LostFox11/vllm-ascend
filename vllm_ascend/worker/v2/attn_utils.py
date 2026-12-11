@@ -104,7 +104,11 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
-from vllm_ascend.models.hy_v4_flash.config import is_hy4_packed_cache, validate_packed_cache_layout
+from vllm_ascend.models.hy_v4_flash.config import (
+    is_hy4_packed_cache,
+    uses_hy4_packed_cache_layout,
+    validate_packed_cache_layout,
+)
 from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
@@ -1688,25 +1692,28 @@ def allocate_kv_cache_main(
         vllm_config, kv_cache_config, kernel_block_sizes
     )
 
-    if (
-        attn_groups
-        and all(is_hy4_packed_cache(group.kv_cache_spec) for group in attn_groups)
-        and KVPPConfig.from_vllm_config(vllm_config).size == 1
-        and get_layerwise_reuse_layout(kv_cache_config) is None
+    if uses_hy4_packed_cache_layout(
+        vllm_config,
+        [group.kv_cache_spec for group in attn_groups],
+        layerwise_reuse=get_layerwise_reuse_layout(kv_cache_config) is not None,
     ):
         from vllm.v1.kv_cache_layout import KVCacheLayout
         from vllm.v1.worker.utils import allocate_kv_cache
 
         validate_packed_cache_layout(kv_cache_config, _get_layer_kv_cache_specs(kv_cache_config))
+
+        def allocate_packed_cache(size: int) -> torch.Tensor:
+            return _allocate_int8_cache_tensor(size, KV_CACHE_BUFFER_ALIGNMENT, device)
+
         # HY4 kernels address contiguous whole pages in [block, head, token, content] order.
         caches = allocate_kv_cache(
             kv_cache_config,
             device,
             KVCacheLayout.LBHNC,
-            allocate=lambda size: _allocate_int8_cache_tensor(size, KV_CACHE_BUFFER_ALIGNMENT, device),
+            allocate=allocate_packed_cache,
         )
         for name, cache in caches.items():
-            attn_layers[name].allocate_dfly_c8_cache(cache)
+            attn_layers[name].allocate_dfly_c8_cache(cache, allocate_packed_cache)
         for name, target in shared_layers.items():
             caches[name] = caches[target]
         return caches

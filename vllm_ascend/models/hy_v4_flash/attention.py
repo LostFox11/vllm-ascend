@@ -3,6 +3,7 @@
 """Ascend MLA and IndexPool with cache pages owned by the vLLM scheduler."""
 
 import os
+from collections.abc import Callable
 from functools import lru_cache
 
 import torch
@@ -348,14 +349,15 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             )
         return FullAttentionManager.layer_config(spec)
 
-    def allocate_dfly_c8_cache(self, cache: torch.Tensor) -> None:
+    def allocate_dfly_c8_cache(self, cache: torch.Tensor, allocate: Callable[[int], torch.Tensor]) -> None:
         self.dfly_c8_cache = None
         if self.dfly_c8_scratch_pages:
             pages, _, block_size, _ = cache.shape
-            # QSFA reads payloads without the target cache's IndexPool sidecars.
+            # Use the same zeroed backing as the target cache, including the
+            # null page and the unwritten tail of each scratch page.
             rows = (pages + self.dfly_c8_scratch_pages) * block_size
-            self.dfly_c8_cache = cache.new_empty((rows, self.kv_storage_width))
-            self.dfly_c8_cache[0].zero_()
+            backing = allocate(rows * self.kv_storage_width)
+            self.dfly_c8_cache = backing.view(torch.uint8).view(rows, self.kv_storage_width)
 
     def _project_query(self, hidden_states, q_a=None):
         if q_a is None:
