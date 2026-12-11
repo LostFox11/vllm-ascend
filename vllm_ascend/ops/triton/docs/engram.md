@@ -39,9 +39,10 @@ implementation for private and DP-shared UVA tables.
 
 ### Four-layer BF16 Decode lookup
 
-On a dedicated HY4 Flash Decode worker with FULL graphs on Ascend 950,
-`enable_decode_engram_uva=true` requests read-only NPU mappings for private
-or DP-shared CPU BF16 tables. The CPU still loads the checkpoint. With all
+On a dedicated HY4 Flash Decode worker with FULL graphs and Triton on Ascend 950,
+Engram `cpu_offload=true` automatically selects read-only NPU mappings for private
+or DP-shared CPU BF16 tables, without an additional Decode switch.
+The CPU still loads the checkpoint. With all
 tables mapped, the hash kernel writes only the graph hashes. The lookup
 consumes them on the same stream before replay. A missing mapping retains
 the CPU lookup and its compact hash staging buffer. Shared registration
