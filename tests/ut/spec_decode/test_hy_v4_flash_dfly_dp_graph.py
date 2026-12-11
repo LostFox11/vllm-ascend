@@ -12,6 +12,7 @@ from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 
+from vllm_ascend.models.hy_v4_flash.dfly_c8 import _merge_attention_partitions
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
 from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
@@ -89,6 +90,58 @@ def test_local_tp1_draft_can_capture_without_changing_target(monkeypatch):
     assert spec.vllm_config.parallel_config.is_moe_model is True
     assert spec._draft_vllm_config.parallel_config is not spec.vllm_config.parallel_config
     assert spec.target_hidden_states.shape == (3, 4)
+
+
+@requires_triton_interpreter
+def test_c8_merge_keeps_empty_rows_zero_with_disabled_sink():
+    rows, heads, value_dim, tile = 2, 2, 16, 8
+    values = torch.ones(rows, heads, value_dim)
+    maximum = torch.zeros(rows, heads)
+    total = torch.ones_like(maximum)
+    history_live = torch.tensor([False, True])
+    local_live = torch.zeros(rows, dtype=torch.bool)
+    sinks = torch.tensor([-float("inf"), 0.0])
+    output = torch.empty_like(values)
+
+    _merge_attention_partitions[(1,)](
+        values,
+        maximum,
+        total,
+        history_live,
+        values,
+        maximum,
+        total,
+        local_live,
+        sinks,
+        output,
+        rows * heads,
+        heads,
+        value_dim,
+        tile,
+    )
+
+    expected = torch.tensor([[0.0, 0.0], [1.0, 0.5]]).unsqueeze(-1).expand_as(values)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+def test_paged_c8_budget_retry_clears_previous_scratch_plan(monkeypatch):
+    spec = make_speculator()
+    source = Mock(dfly_c8_scratch_pages=0)
+    spec.kv_layers = (source,)
+    spec.vllm_config.cache_config = SimpleNamespace(cache_dtype="fp8", block_size=64, num_gpu_blocks_override=None)
+    spec.vllm_config.kv_transfer_config = None
+    spec.vllm_config.model_config.original_max_model_len = spec.max_model_len
+    monkeypatch.setattr(dfly_speculator, "is_950", lambda: True)
+    monkeypatch.setattr(dfly_speculator, "HAS_TRITON", True)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm", object(), raising=False)
+    groups = [SimpleNamespace(max_allocated_blocks_per_request=lambda config: 8)]
+    bytes_per_block = 64_000
+
+    assert spec.reserve_paged_c8_cache(10_000_000, bytes_per_block, groups) < 10_000_000
+    assert source.dfly_c8_scratch_pages == spec.query_capacity
+    baseline_budget = 9 * bytes_per_block
+    assert spec.reserve_paged_c8_cache(baseline_budget, bytes_per_block, groups) == baseline_budget
+    assert source.dfly_c8_scratch_pages == 0
 
 
 def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch):

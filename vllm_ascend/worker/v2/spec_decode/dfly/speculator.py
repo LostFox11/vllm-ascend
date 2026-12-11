@@ -18,8 +18,10 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
+from vllm_ascend.device.device_config import is_950
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.models.hy_v4_flash.dfly import CHECKPOINT_PREFIX, MODEL_PREFIX, FlashDFlyDraft
+from vllm_ascend.models.hy_v4_flash.dfly import ATTENTION_BATCH_CHUNK, CHECKPOINT_PREFIX, MODEL_PREFIX, FlashDFlyDraft
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 
@@ -242,6 +244,43 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
         )
         return draft
 
+    def reserve_paged_c8_cache(self, available_memory, bytes_per_block, kv_cache_groups):
+        """Share the KV memory budget with the compact pages used by draft QSFA."""
+        sources = set(self.kv_layers)
+        budget, scratch_pages = self._plan_paged_c8_cache(
+            available_memory, bytes_per_block, kv_cache_groups, len(sources)
+        )
+        for source in sources:
+            source.dfly_c8_scratch_pages = scratch_pages
+        return budget
+
+    def _plan_paged_c8_cache(self, available_memory, bytes_per_block, kv_cache_groups, num_sources):
+        cache_config = self.vllm_config.cache_config
+        # Imported KV bypasses the target write that maintains the compact pages.
+        if (
+            cache_config.cache_dtype != "fp8"
+            or not is_950()
+            or not HAS_TRITON
+            or self.vllm_config.kv_transfer_config is not None
+            or not hasattr(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm")
+        ):
+            return available_memory, 0
+
+        scratch_pages = min(self.query_capacity, ATTENTION_BATCH_CHUNK)
+        extra_page_bytes = num_sources * cache_config.block_size * C8_ROW_BYTES
+        scratch_bytes = scratch_pages * extra_page_bytes
+        num_blocks = (available_memory - scratch_bytes) // (bytes_per_block + extra_page_bytes)
+
+        override = cache_config.num_gpu_blocks_override
+        # Preserve the requested context limit and the planner's reserved null block.
+        required = override if override is not None else 2
+        if override is None and self.vllm_config.model_config.original_max_model_len != -1:
+            required = 1 + sum(group.max_allocated_blocks_per_request(self.vllm_config) for group in kv_cache_groups)
+        if num_blocks < required:
+            return available_memory, 0
+        budget = available_memory if override is not None else num_blocks * bytes_per_block
+        return budget, scratch_pages
+
     def set_attn(
         self,
         model_state,
@@ -421,10 +460,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
     def _query_attention_state(self, desc, num_reqs, target_metadata):
         """Update persistent C8 metadata before either eager execution or replay.
 
-        Unlike upstream MLA, DFlyAttention gathers history and concatenates
-        temporary query K/V. It must not create writable slots into target KV.
-        Native attention lengths are bounded by the fixed candidate width and
-        are computed from these indices, not by a captured host max_seq_len.
+        The draft uses target pages for history and separate storage for its
+        temporary query K/V. Logical indices identify both sets of rows.
         """
         self._init_attention_buffers()
         batch = desc.num_tokens // self.num_query_per_req

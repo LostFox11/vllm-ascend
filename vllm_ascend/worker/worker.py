@@ -957,6 +957,20 @@ class NPUWorker(GPUWorker):
             and layout.is_block_compact
             and all(is_hy4_packed_cache(spec) for spec in per_layer_specs)
         ):
+            if (
+                not vllm_version_is("0.34.0")
+                and getattr(self.vllm_config.speculative_config, "method", None) == "dfly"
+                and KVPPConfig.from_vllm_config(self.vllm_config).size == 1
+            ):
+                from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
+
+                from vllm_ascend.worker.v2.spec_decode.dfly.speculator import AscendFlashDFlySpeculator
+
+                speculator = getattr(model_runner, "speculator", None)
+                if isinstance(speculator, AscendFlashDFlySpeculator):
+                    builder = get_kv_cache_config_builder(self.vllm_config)
+                    bytes_per_block = _pool_bytes_per_block_from_builder(builder, self.vllm_config, kv_cache_groups)
+                    return speculator.reserve_paged_c8_cache(available_memory, bytes_per_block, kv_cache_groups)
             # Each group overlays the same physical layer slots. The
             # planner already budgets the shared backing by its actual size.
             return available_memory

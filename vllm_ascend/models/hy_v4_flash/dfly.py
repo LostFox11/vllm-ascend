@@ -27,6 +27,7 @@ from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinear
 from .attention import AscendHYV4FlashAttention
 from .attention_ops import _head_bmm, c8_sparse_attention
 from .config import is_decode_consumer
+from .dfly_c8 import draft_paged_c8_attention
 
 logger = init_logger_ascend(__name__)
 
@@ -333,6 +334,29 @@ class DFlyAttention(AscendHYV4FlashAttention):
         cache = cache.view(-1, source.cache_width)
         batch, width = query_positions.shape
         query, wv = self._absorb_query(q_nope, q_pe)
+        draft_cache = source.dfly_c8_cache
+        if draft_cache is not None and 1 < width <= block_size and width < indices.shape[-1]:
+            payload, scales = self._quantize_c8(kv_c)
+            scratch_first_page = cache.shape[0] // block_size
+            for first in range(0, batch, ATTENTION_BATCH_CHUNK):
+                last = min(first + ATTENTION_BATCH_CHUNK, batch)
+                tokens = slice(first * width, last * width)
+                context = draft_paged_c8_attention(
+                    query[tokens],
+                    draft_cache,
+                    block_table[first:last],
+                    block_size,
+                    scratch_first_page,
+                    payload[tokens],
+                    k_pe[tokens],
+                    scales[tokens],
+                    query_positions[first:last],
+                    indices[first:last],
+                    self.learnable_sink_param,
+                    self.scale,
+                )
+                out[tokens].copy_(_head_bmm(context, wv).reshape_as(out[tokens]))
+            return out
         query_kv = self._pack_kv(kv_c, k_pe).reshape(batch, width, -1)
         flat_query_kv = query_kv.flatten(0, 1)
         share_history = (
