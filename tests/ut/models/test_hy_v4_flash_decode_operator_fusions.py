@@ -68,6 +68,7 @@ def make_prolog_layer(rank=1024):
 
 @pytest.mark.parametrize("rank", [1024, 1536, 2048])
 def test_prolog_padding_preserves_rmsnorm_and_reload_addresses(monkeypatch, rank):
+    monkeypatch.setattr(quant_mla_prolog, "_require_bf16_prolog_kernel", lambda: None)
     monkeypatch.setattr(quant_mla_prolog.torch_npu, "npu_format_cast", lambda value, fmt: value)
     layer = make_prolog_layer(rank)
     torch.manual_seed(31)
@@ -110,42 +111,25 @@ def test_prolog_keeps_non_mxfp8_layer_on_native_path():
     assert quant_mla_prolog.prepare(layer) is None
 
 
-def test_prolog_runtime_preserves_bf16_projection_boundaries(monkeypatch):
+def test_prolog_runtime_uses_fusion_for_bf16(monkeypatch):
+    layer = SimpleNamespace(q_a_layernorm=SimpleNamespace(weight=torch.ones(1024, dtype=torch.bfloat16)))
     hidden = torch.randn(3, 8, dtype=torch.bfloat16)
-    q = torch.randn(3, 2 * (192 + 64), dtype=torch.bfloat16)
-    qc = torch.randn(3, 1024, dtype=torch.bfloat16)
-    kv = torch.randn(3, 576, dtype=torch.bfloat16)
-    gamma = torch.randn(512, dtype=torch.bfloat16)
+    expected = tuple(object() for _ in range(5))
 
-    def project_query(x):
-        assert x is hidden
-        return q, qc
+    def fused(actual_layer, actual_hidden):
+        assert actual_layer is layer and actual_hidden is hidden
+        return expected
 
-    def kv_projection(x):
-        assert x is hidden
-        return kv, None
+    monkeypatch.setattr(quant_mla_prolog, "_project_fused", fused)
+    assert quant_mla_prolog.project(layer, hidden) is expected
 
-    def norm(x):
-        return (x.float() * gamma.float()).bfloat16()
 
-    layer = SimpleNamespace(
-        q_a_layernorm=SimpleNamespace(weight=torch.ones(1024, dtype=torch.bfloat16)),
-        _project_query=project_query,
-        kv_a_proj_with_mqa=kv_projection,
-        kv_a_layernorm=norm,
-        local_heads=2,
-        nope_dim=192,
-        rope_dim=64,
-        latent_dim=512,
-    )
+def test_prolog_prepare_requires_rebuilt_kernel_before_allocating(monkeypatch):
+    layer = make_prolog_layer()
 
-    def forbidden(*args):
-        raise AssertionError("FP32-intermediate fused Prolog must not run")
+    def reject():
+        raise RuntimeError("rebuilt kernel required")
 
-    monkeypatch.setattr(quant_mla_prolog, "_project_fused", forbidden)
-    qn, qr, kc, kr, actual_qc = quant_mla_prolog.project(layer, hidden)
-    torch.testing.assert_close(qn, q.view(3, 2, 256)[..., :192], rtol=0, atol=0)
-    torch.testing.assert_close(qr, q.view(3, 2, 256)[..., 192:], rtol=0, atol=0)
-    torch.testing.assert_close(kc, norm(kv[:, :512]), rtol=0, atol=0)
-    torch.testing.assert_close(kr, kv[:, 512:], rtol=0, atol=0)
-    assert actual_qc is qc
+    monkeypatch.setattr(quant_mla_prolog, "_require_bf16_prolog_kernel", reject)
+    with pytest.raises(RuntimeError, match="rebuilt kernel required"):
+        quant_mla_prolog.prepare(layer)

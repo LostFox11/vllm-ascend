@@ -39,10 +39,14 @@ def prepare(layer, previous=None):
     if not all(isinstance(s, AscendW8A8MXFP8DynamicLinearMethod) and s.group_size == MXFP8_GROUP_SIZE for s in schemes):
         logger.info_once("HYV4 Prolog retains native projections for a non-MXFP8 layer.")
         return None
+    if any(s.dynamic_mx_quant_scale_alg != 0 for s in schemes):
+        raise RuntimeError("HYV4 fused Prolog requires MAX_EXPONENT MXFP8 activation scaling for all projections")
     if not all(
         p.weight.dtype == torch.float8_e4m3fn and not any(getattr(p, "mxfp8_tp_padding", (0, 0))) for p in projections
     ):
         raise RuntimeError("HYV4 quant prolog requires unpadded MXFP8 linear weights")
+    if layer.q_a_layernorm.weight.dtype == torch.bfloat16:
+        _require_bf16_prolog_kernel()
     rank = layer.q_a_layernorm.weight.numel()
     padded = PROLOG_PADDED_Q_RANK if rank == 1024 else rank
     if padded not in PROLOG_NATIVE_Q_RANKS:
@@ -135,26 +139,18 @@ def _project_fused(layer, hidden):
     return q, qr, s["kv"].view(-1, layer.latent_dim)[:n], s["kr"].view(-1, layer.rope_dim)[:n], qc
 
 
-def project(layer, hidden):
-    """Preserve the model's BF16 projection boundaries before normalization.
+def _require_bf16_prolog_kernel():
+    """Reject the stock FP32-intermediate kernel before restoring fusion.
 
-    CANN's FP8 Prolog feeds FP32 Q-A/KV-A accumulators into RMSNorm.
-    Casting its final outputs cannot recover the original BF16 rounding or
-    the MXFP8 Q-B input codes. Use the canonical projection path until the
-    fused operator can represent those intermediate stores.
+    The deployment manifest belongs to the first custom OPP package that
+    provides MlaPrologV3. It records the rebuilt binary and dispatch metadata;
+    it is a deployment prerequisite, not a full-model accuracy certificate.
     """
-    if layer.q_a_layernorm.weight.dtype != torch.bfloat16:
-        return _project_fused(layer, hidden)
-    q, q_c = layer._project_query(hidden)
-    q = q.reshape(-1, layer.local_heads, layer.nope_dim + layer.rope_dim)
-    q_nope, q_pe = q.split((layer.nope_dim, layer.rope_dim), dim=-1)
-    kv = layer.kv_a_proj_with_mqa(hidden)[0]
-    kv_c, k_pe = kv.split((layer.latent_dim, layer.rope_dim), dim=-1)
-    kv_c = layer.kv_a_layernorm(kv_c)
-    logger.info_once(
-        "HYV4 quant Prolog preserves native BF16 projection/RMSNorm boundaries; "
-        "CANN FP32-intermediate fusion is bypassed."
-    )
-    # Return the unabsorbed query. The caller's existing _absorb_query applies
-    # Uk once, after the canonical BF16 Q-B output and external rotary path.
-    return q_nope, q_pe, kv_c, k_pe, q_c
+    from .prolog_kernel_manifest import verify_bf16_prolog_kernel
+
+    verify_bf16_prolog_kernel()
+
+
+def project(layer, hidden):
+    """Run fused Prolog with BF16-boundary kernel validation in prepare()."""
+    return _project_fused(layer, hidden)

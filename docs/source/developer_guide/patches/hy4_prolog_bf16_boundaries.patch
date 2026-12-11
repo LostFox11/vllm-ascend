@@ -1,0 +1,24 @@
+diff --git a/op_kernel/arch35/service_rms_norm_arch35.h b/op_kernel/arch35/service_rms_norm_arch35.h
+index b969fdf..5225ecd 100644
+--- a/op_kernel/arch35/service_rms_norm_arch35.h
++++ b/op_kernel/arch35/service_rms_norm_arch35.h
+@@ -57,6 +57,19 @@ __aicore__ inline void RmsNormNormal(const LocalTensor<O>& outputLocal, const Gl
+         DataCopyPad(xFp32Local, inputGm, copyParams, padParams);
+         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
++        // HY4 MXFP8 Q-A/KV-A projections return BF16 before RMSNorm.
++        // Reproduce that store/load boundary inside this fused kernel;
++        // keeping FP32 accumulators here changes both RMS statistics and
++        // the subsequent Q-B activation quantization codes.
++        // The documented scratch allocation is at least 2 * cnt floats.
++        // Use its second half for a non-overlapping BF16 round trip.
++        if constexpr (std::is_same<GammaType, bfloat16_t>::value && std::is_same<C, float>::value) {
++            LocalTensor<bfloat16_t> xBf16Local = xFp32Local[cnt].template ReinterpretCast<bfloat16_t>();
++            Cast(xBf16Local, xFp32Local, RoundMode::CAST_RINT, cnt);
++            PipeBarrier<PIPE_V>();
++            Cast(xFp32Local, xBf16Local, RoundMode::CAST_NONE, cnt);
++            PipeBarrier<PIPE_V>();
++        }
+     } else if constexpr (std::is_same<T, float>::value && std::is_same<U, float>::value) {
+         DataCopyPad(xFp32Local, inputGm, copyParams, padParams);
+         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
