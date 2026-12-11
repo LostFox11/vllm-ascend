@@ -94,33 +94,19 @@ def test_local_tp1_draft_can_capture_without_changing_target(monkeypatch):
 
 @requires_triton_interpreter
 def test_c8_merge_keeps_empty_rows_zero_with_disabled_sink():
-    rows, heads, value_dim, tile = 2, 2, 16, 8
-    values = torch.ones(rows, heads, value_dim)
-    maximum = torch.zeros(rows, heads)
-    total = torch.ones_like(maximum)
-    history_live = torch.tensor([False, True])
-    local_live = torch.zeros(rows, dtype=torch.bool)
+    queries, heads, value_dim = 2, 2, 16
+    values = torch.ones(2 * queries, heads, value_dim)
+    maximum = torch.zeros(2 * queries, heads)
+    sums = torch.ones_like(maximum)
+    partition_live = torch.tensor([False, True, False, False])
     sinks = torch.tensor([-float("inf"), 0.0])
-    output = torch.empty_like(values)
+    output = torch.empty(queries, heads, value_dim)
 
     _merge_attention_partitions[(1,)](
-        values,
-        maximum,
-        total,
-        history_live,
-        values,
-        maximum,
-        total,
-        local_live,
-        sinks,
-        output,
-        rows * heads,
-        heads,
-        value_dim,
-        tile,
+        values, maximum, sums, partition_live, sinks, output, queries, heads, value_dim, 8
     )
 
-    expected = torch.tensor([[0.0, 0.0], [1.0, 0.5]]).unsqueeze(-1).expand_as(values)
+    expected = torch.tensor([[0.0, 0.0], [1.0, 0.5]]).unsqueeze(-1).expand_as(output)
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 

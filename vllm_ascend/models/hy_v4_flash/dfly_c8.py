@@ -6,37 +6,34 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
 from .cache import write_c8_rows
 
 
 @triton.jit
 def _merge_attention_partitions(
-    history,
-    history_max,
-    history_sum,
-    history_live,
-    local,
-    local_max,
-    local_sum,
-    local_live,
+    context,
+    maximum,
+    sums,
+    partition_live,
     sinks,
     output,
-    rows: tl.constexpr,
+    queries: tl.constexpr,
     heads: tl.constexpr,
     value_dim: tl.constexpr,
     tile: tl.constexpr,
 ):
     row = tl.program_id(0) * tile + tl.arange(0, tile)
     col = tl.arange(0, value_dim)
+    rows = queries * heads
     valid = row < rows
-    h_live = tl.load(history_live + row // heads, valid, 0).to(tl.int1)
-    l_live = tl.load(local_live + row // heads, valid, 0).to(tl.int1)
-    h_max = tl.load(history_max + row, h_live, -float("inf"))
-    l_max = tl.load(local_max + row, l_live, -float("inf"))
-    h_sum = tl.load(history_sum + row, h_live, 0.0)
-    l_sum = tl.load(local_sum + row, l_live, 0.0)
+    # QSFA returns all history queries followed by all local queries.
+    h_live = tl.load(partition_live + row // heads, valid, 0)
+    l_live = tl.load(partition_live + queries + row // heads, valid, 0)
+    h_max = tl.load(maximum + row, h_live, -float("inf"))
+    l_max = tl.load(maximum + rows + row, l_live, -float("inf"))
+    h_sum = tl.load(sums + row, h_live, 0.0)
+    l_sum = tl.load(sums + rows + row, l_live, 0.0)
     # A finite sink keeps the normalization defined when both partitions are empty.
     sink = tl.load(sinks + row % heads, h_live | l_live, 0.0)
     peak = tl.maximum(tl.maximum(h_max, l_max), sink)
@@ -44,8 +41,8 @@ def _merge_attention_partitions(
     l_weight = l_sum * tl.exp(l_max - peak)
     total = h_weight + l_weight + tl.exp(sink - peak)
     index = row[:, None] * value_dim + col[None, :]
-    history_values = tl.load(history + index, h_live[:, None], 0.0).to(tl.float32)
-    local_values = tl.load(local + index, l_live[:, None], 0.0).to(tl.float32)
+    history_values = tl.load(context + index, h_live[:, None], 0.0).to(tl.float32)
+    local_values = tl.load(context + rows * value_dim + index, l_live[:, None], 0.0).to(tl.float32)
     value = (history_values * h_weight[:, None] + local_values * l_weight[:, None]) / total[:, None]
     tl.store(output + index, value, valid[:, None])
 
@@ -58,8 +55,7 @@ def _prepare_partitioned_c8_metadata(
     indices,
     tables,
     lengths,
-    history_live,
-    local_live,
+    partition_live,
     slots,
     scratch_first_page: tl.constexpr,
     block_size: tl.constexpr,
@@ -105,8 +101,8 @@ def _prepare_partitioned_c8_metadata(
             tl.store(tables + local_row * table_width + table_cols, scratch_page, table_cols < table_width)
         tl.store(lengths + row, tl.maximum(tl.maximum(anchor, size), 1))
         tl.store(lengths + local_row, queries)
-        tl.store(history_live + row, size > 0)
-        tl.store(local_live + row, tl.load(local) >= 0)
+        tl.store(partition_live + row, size > 0)
+        tl.store(partition_live + local_row, tl.load(local) >= 0)
         tl.store(slots + row, scratch_page.to(tl.int64) * block_size + offset)
 
 
@@ -155,8 +151,7 @@ def draft_paged_c8_attention(
     indices = torch.empty((2 * count, 1, 1, index_width), dtype=torch.int32, device=query.device)
     tables = torch.empty((2 * count, table_width), dtype=torch.int32, device=query.device)
     lengths = torch.empty(2 * count, dtype=torch.int32, device=query.device)
-    history_live = torch.empty(count, dtype=torch.bool, device=query.device)
-    local_live = torch.empty_like(history_live)
+    partition_live = torch.empty(2 * count, dtype=torch.bool, device=query.device)
     slots = torch.empty(count, dtype=torch.int64, device=query.device)
     table_tile = triton.next_power_of_2(table_width)
     if table_tile > SFA_QSFA_TILE_SIZE:
@@ -179,8 +174,7 @@ def draft_paged_c8_attention(
         indices,
         tables,
         lengths,
-        history_live,
-        local_live,
+        partition_live,
         slots,
         scratch_first_page,
         block_size,
@@ -198,15 +192,15 @@ def draft_paged_c8_attention(
 
     write_c8_rows(cache, slots, payload, rope, scales)
     packed = cache[: (scratch_first_page + batch) * block_size]
-    packed = packed.view(-1, block_size, 1, C8_ROW_BYTES).view(payload.dtype)
+    packed = packed.view(-1, block_size, 1, cache.shape[-1]).view(payload.dtype)
     # Both partitions read the same paged C8 allocation. Batched rows share
     # the operator launch while retaining independent softmax statistics.
-    partitions = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
-        torch.cat((query, query))[:, None],
-        packed,
-        packed,
-        indices,
-        scale,
+    context, maximum, sums = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
+        query=torch.cat((query, query))[:, None],
+        key=packed,
+        value=packed,
+        sparse_indices=indices,
+        scale_value=scale,
         key_quant_mode=2,
         value_quant_mode=2,
         sparse_mode=0,
@@ -219,19 +213,17 @@ def draft_paged_c8_attention(
         actual_seq_lengths_kv=lengths,
     )
 
-    history = tuple(tensor[:count] for tensor in partitions)
-    local = tuple(tensor[count:] for tensor in partitions)
-    value_dim = partitions[0].shape[-1]
+    value_dim = context.shape[-1]
     out = query.new_empty((count, heads, value_dim))
     tile = 8
     _merge_attention_partitions[(triton.cdiv(count * heads, tile),)](
-        *history,
-        history_live,
-        *local,
-        local_live,
+        context,
+        maximum,
+        sums,
+        partition_live,
         sink,
         out,
-        count * heads,
+        count,
         heads,
         value_dim,
         tile,

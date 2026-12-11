@@ -348,6 +348,15 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             )
         return FullAttentionManager.layer_config(spec)
 
+    def allocate_dfly_c8_cache(self, cache: torch.Tensor) -> None:
+        self.dfly_c8_cache = None
+        if self.dfly_c8_scratch_pages:
+            pages, _, block_size, _ = cache.shape
+            # QSFA reads payloads without the target cache's IndexPool sidecars.
+            rows = (pages + self.dfly_c8_scratch_pages) * block_size
+            self.dfly_c8_cache = cache.new_empty((rows, self.kv_storage_width))
+            self.dfly_c8_cache[0].zero_()
+
     def _project_query(self, hidden_states, q_a=None):
         if q_a is None:
             q_a = self.q_a_proj(hidden_states)[0]

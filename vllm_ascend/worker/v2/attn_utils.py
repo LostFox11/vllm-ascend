@@ -103,7 +103,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     allocate_kv_cache_tensors_for_sparse_kv_offload,
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
 from vllm_ascend.models.hy_v4_flash.config import is_hy4_packed_cache, validate_packed_cache_layout
 from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
@@ -1707,14 +1706,7 @@ def allocate_kv_cache_main(
             allocate=lambda size: _allocate_int8_cache_tensor(size, KV_CACHE_BUFFER_ALIGNMENT, device),
         )
         for name, cache in caches.items():
-            layer = attn_layers[name]
-            layer.dfly_c8_cache = None
-            if layer.dfly_c8_scratch_pages:
-                pages, _, block_size, _ = cache.shape
-                # QSFA consumes C8 payloads independently of the IndexPool sidecars.
-                rows = (pages + layer.dfly_c8_scratch_pages) * block_size
-                layer.dfly_c8_cache = cache.new_empty((rows, C8_ROW_BYTES))
-                layer.dfly_c8_cache[0].zero_()
+            attn_layers[name].allocate_dfly_c8_cache(cache)
         for name, target in shared_layers.items():
             caches[name] = caches[target]
         return caches
