@@ -9,6 +9,7 @@ import torch
 
 from vllm_ascend.models.hy_v4_flash import attention_ops as attention_ops
 from vllm_ascend.models.hy_v4_flash import cache as cache_ops
+from vllm_ascend.models.hy_v4_flash import dfly
 from vllm_ascend.models.hy_v4_flash.attention_metadata import PackedC8KV
 from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
 
@@ -39,6 +40,38 @@ def test_compact_integer_indices_matches_stable_partition(candidates, dtype):
         expected[i, : valid.numel()] = valid
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert torch.equal(mask, expected < 0)
+
+
+def test_draft_c8_shared_history_matches_per_query_gather():
+    anchors = torch.tensor([7, 1, 5])
+    width, page_size = 3, 4
+    table = torch.tensor([[2, 0], [1, 3], [4, 5]])
+    snapshot = torch.tensor([[1, 4, 4, 6, -1], [0, 2, 1, -1, -1], [0, 1, 2, 3, 4]])
+    selected = dfly_speculator.build_reuse_indices(
+        snapshot, anchors, width, window=2, active=torch.tensor([True, True, False])
+    )
+    num_reqs, _, candidates = selected.shape
+    row_bytes = dfly.C8_ROW_BYTES
+    columns = slice(row_bytes)
+    generator = torch.Generator().manual_seed(1024)
+    cache = torch.randint(256, (table.numel() * page_size, row_bytes), dtype=torch.uint8, generator=generator)
+    local_rows = torch.randint(256, (num_reqs, width, row_bytes), dtype=torch.uint8, generator=generator)
+    gather = dfly.DFlyAttention._gather
+
+    history = gather(cache, table, page_size, selected[:, 0, :-width].clamp_min(0), columns)
+    shared = torch.cat((history, local_rows), dim=1)
+
+    offsets = selected - anchors[:, None, None]
+    positions = selected.masked_fill(offsets >= 0, 0).clamp_min(0)
+    historical = gather(cache, table, page_size, positions.flatten(1), columns)
+    historical = historical.view(num_reqs, width, candidates, row_bytes)
+    local = local_rows[torch.arange(num_reqs)[:, None, None], offsets.clamp(0, width - 1)]
+    per_query = torch.where(offsets[..., None] >= 0, local, historical).flatten(0, 1)
+
+    expected = dfly.compact_draft_c8_rows(per_query, selected.flatten(0, 1))
+    actual = dfly.compact_draft_c8_rows(shared, selected)
+    for shared_tensor, per_query_tensor in zip(actual, expected, strict=True):
+        torch.testing.assert_close(shared_tensor, per_query_tensor)
 
 
 @pytest.mark.parametrize("batch,padded", [(1, 3), (3, 3), (9, 16), (33, 64)])
