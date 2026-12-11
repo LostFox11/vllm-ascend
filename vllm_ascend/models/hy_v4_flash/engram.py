@@ -5,6 +5,7 @@
 import math
 import os
 from multiprocessing import shared_memory
+from typing import Any, cast
 from unittest.mock import patch
 
 import numpy as np
@@ -251,6 +252,7 @@ class DecodeHashGraph:
 
 
 class FlashNgramHashState(UpstreamFlashNgramHashState):
+    primes: torch.Tensor
     use_fused_prefill = False
 
     def __init__(self, config, *, dummy=False):
@@ -388,7 +390,7 @@ class PageableEngramBuffer:
         count = math.prod(shape)
         size = count * torch.empty((), dtype=dtype).element_size()
         leader = dist.get_global_rank(group.cpu_group, 0)
-        payload = [None]
+        payload: list[str | None] = [None]
         if group.rank_in_group == 0:
             try:
                 self.shm = shared_memory.SharedMemory(create=True, size=size)
@@ -410,7 +412,7 @@ class PageableEngramBuffer:
         dist.all_gather_object(errors, error, group=group.cpu_group)
         dist.barrier(group=group.cpu_group)
         if group.rank_in_group == 0:
-            self.shm.unlink()
+            cast(shared_memory.SharedMemory, self.shm).unlink()
         if any(errors):
             raise RuntimeError(f"CPU shared Engram mapping failed: {errors}")
 
@@ -478,6 +480,7 @@ class FlashEmbedding(nn.Module):
                 set_weight_attrs(parameter, {"weight_loader": self._load_shard})
 
     def _allocate_storage(self, shape, dtype, leaf):
+        buffer: Any
         read_only = self.map_decode_bf16 and leaf == "weight" and dtype == torch.bfloat16
         map_prefill_weight = self.map_host_weight and dtype != torch.int8 and leaf != "scale"
         map_weight = map_prefill_weight or read_only
@@ -586,6 +589,8 @@ class FlashEmbedding(nn.Module):
     def _load_shard(self, parameter, value):
         is_weight = parameter is self.embedding.weight
         is_scale = parameter is getattr(self.embedding, "scale", None)
+        expected: tuple[int, ...]
+        dtypes: tuple[torch.dtype, ...]
         if is_scale:
             expected = (self.num_embeddings, value.shape[1])
             dtypes = (torch.float32,)
@@ -679,7 +684,7 @@ class FlashEmbedding(nn.Module):
             width=weight.tensor.size(1),
             chunk_rows=CHUNK_ROWS,
             contiguous_bf16=isinstance(weight, (HostUvaBuffer, SharedUvaBuffer))
-            and weight.tensor.dtype == torch.bfloat16,
+            and cast(torch.Tensor, weight.tensor).dtype == torch.bfloat16,
             out=out,
         )
 
@@ -867,7 +872,7 @@ class FlashEngram(nn.Module):
             type(norm) is nn.RMSNorm
             and norm.weight.shape == (self.hidden_size,)
             and norm.weight.dtype == torch.bfloat16
-            and norm.weight.device == self._decode_kv_weight.device
+            and norm.weight.device == cast(torch.Tensor, self._decode_kv_weight).device
             and norm.weight.is_contiguous()
             for norm in norms
         ):
@@ -1014,6 +1019,7 @@ class FlashEngram(nn.Module):
             packed = projected.unflatten(-1, (self.hc_mult + 1, self.hidden_size))
             *packed_keys, value = packed.transpose(0, 1).contiguous().unbind(0)
 
+        dots: tuple[Any, ...] | list[torch.Tensor]
         # Match CANN reductions for the two full Prefill scheduling buckets.
         if use_fused and x.shape[0] in (2048, 4096) and self._key_gamma is not None:
             dots = tuple(
