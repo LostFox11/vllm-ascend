@@ -75,6 +75,11 @@ def c8_sparse_attention(query, kv, indices, sink, scale, **layout):
 
 def attend_compact_c8(query, packed, selected, sink, scale, *, fuse_metadata=False, prepared_metadata=None):
     """Treat each verification slot as one independent sparse-attention batch."""
+    if query.device.type == "npu" and is_950():
+        keys = dequantize_c8_rows(packed.view(torch.uint8)).to(query.dtype)
+        order = torch.argsort((selected < 0).to(torch.int32), dim=-1, stable=True)
+        keys = keys.gather(1, order[..., None].expand(-1, -1, keys.shape[-1]))
+        return flash_mla_context(query, keys, (selected >= 0).sum(-1, dtype=torch.int32), sink, scale)
     queries, heads, _ = query.shape
     width = selected.shape[-1]
     if prepared_metadata is not None:
@@ -324,8 +329,78 @@ def native_rms_norm(value, norm):
     return torch_npu.npu_rms_norm(value, gamma, eps)[0].to(dtype)
 
 
+def _fia_kv_inputs(query, selected, kv):
+    """Adapt legacy and stable-packed C8 layouts to the original FIA ABI."""
+    from .cache import compact_kv_rows
+
+    if isinstance(kv, PackedC8KV):
+        keys = kv.values.to(query.dtype)
+        return (
+            keys[..., :512].unsqueeze(2).contiguous(),
+            keys[..., 512:].unsqueeze(2).contiguous(),
+        )
+    if isinstance(kv, tuple):
+        nope, rope, _ = kv
+        nope, rope = nope.to(query.dtype), rope.to(query.dtype)
+    else:
+        keys = kv.to(query.dtype).unsqueeze(2)
+        nope = keys[..., :512].contiguous()
+        rope = keys[..., 512:].contiguous()
+    return compact_kv_rows(selected, nope, rope)
+
+
+def flash_mla_context(query, keys, lengths, sink, scale):
+    """Attend compact BF16 KV through FlashMLA's paged ABI.
+
+    Each query owns independent pages so sparse selections and speculative
+    causal visibility are represented by device sequence lengths.
+    """
+    from cann_ops_transformer.ops import flash_mla, flash_mla_metadata
+
+    page_size = 128
+    rows, width, _ = keys.shape
+    pages = (width + page_size - 1) // page_size
+    padded = torch.nn.functional.pad(keys, (0, 0, 0, pages * page_size - width))
+    paged = padded.reshape(rows * pages, page_size, 1, 576).contiguous()
+    table = torch.arange(rows * pages, dtype=torch.int32, device=query.device).view(rows, pages)
+    used = lengths.to(torch.int32).clamp_min(1).contiguous()
+    metadata = flash_mla_metadata(
+        used,
+        query.shape[1],
+        1,
+        max_seqlen_q=1,
+        max_seqlen_kv=width,
+        head_dim_qk=576,
+        head_dim_v=512,
+        mask_mode=0,
+        layout_q="BSND",
+    )
+    output, _ = flash_mla(
+        query.unsqueeze(1).contiguous(),
+        paged,
+        block_table=table,
+        cache_seqlens=used,
+        sinks=sink,
+        metadata=metadata,
+        head_dim_v=512,
+        softmax_scale=scale,
+        mask_mode=0,
+        max_seqlen_q=1,
+        max_seqlen_kv=width,
+        layout_q="BSND",
+        layout_kv="PA_BBND",
+        layout_out="BSND",
+    )
+    return output.squeeze(1).masked_fill((lengths <= 0)[:, None, None], 0)
+
+
 def mla_context(query, selected, kv, sink, scale, *, scores=None, query_fp32=None):
     """Tensor-only FP32 fallback preserving packed-row masks and the sink."""
+    if query.device.type == "npu" and is_950():
+        nope, rope = _fia_kv_inputs(query, selected, kv)
+        keys = torch.cat((nope, rope), dim=-1).squeeze(2)
+        lengths = (selected >= 0).sum(-1, dtype=torch.int32)
+        return flash_mla_context(query, keys, lengths, sink, scale)
 
     invalid_mask = None
     if isinstance(kv, PackedC8KV):

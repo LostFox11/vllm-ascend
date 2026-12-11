@@ -214,3 +214,7 @@ Communication resource discovery also follows the common implementation. If
 explicit per-device resources are required, configure `ASCEND_LOCAL_COMM_RES`
 in the rank launch environment before initializing the transfer engine. This
 PR does not load `ascend_local_comm_res_path` inside the connector.
+
+## 可选 Decode 算子组合
+
+量化 MLA Prolog、FlashMLA、CATLASS 与 MegaMoe 的接入条件及测量结果见 [Decode 融合算子说明](hy4_decode_fusions.md)。
