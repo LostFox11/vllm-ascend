@@ -1,0 +1,14 @@
+pr: 24524
+entries:
+  - category: feature
+    text: >-
+      Added HY4 Flash text and vision-language serving on Ascend 950DT with
+      Model Runner V2, FP8 KV caching, Mooncake disaggregated serving and
+      DFly speculative decoding. ModelSlim W4A8 weights support both Prefill
+      and Decode. Dedicated Prefill also supports W4A4 weights with a W4A8
+      Decode service. Use matching Prefill and Decode plugin versions for
+      packed KV handoff; incompatible or incomplete handoffs compute KV locally.
+    highlight: true
+    model: hy4-flash
+    hardware:
+      - 950DT

@@ -109,6 +109,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.layer_name_to_group_index = layer_name_to_group_index
         self.layer_name_to_spec_index = layer_name_to_spec_index
         self.local_metadata = local_metadata
+        handoff = getattr(vllm_config.cache_config, "kv_handoff", None)
+        self._handoff_groups = {
+            layer_name_to_spec_index[layer]: group
+            for group in (handoff.groups if handoff is not None and handoff.absolute_block_ids else ())
+            for layer in group.layers
+            if layer in layer_name_to_spec_index
+        }
 
         self.block_size = local_metadata.block_size
         self.layer_names = local_metadata.layer_names
@@ -692,7 +699,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         transfer_block_ids_by_spec: dict[
             str,
             dict[
-                tuple[int, int, tuple[tuple[int, ...], ...], int, tuple[int, ...]],
+                tuple[int, int, int, tuple[tuple[int, ...], ...], int, tuple[int, ...]],
                 list[tuple[int, list[int], list[int]]],
             ],
         ] = {}
@@ -752,7 +759,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         transfer_block_ids_by_spec: dict[
             str,
             dict[
-                tuple[int, int, tuple[tuple[int, ...], ...], int, tuple[int, ...]],
+                tuple[int, int, int, tuple[tuple[int, ...], ...], int, tuple[int, ...]],
                 list[tuple[int, list[int], list[int]]],
             ],
         ],
@@ -781,6 +788,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             request_block_ids_by_spec = transfer_block_ids_by_spec.setdefault(request_id, {})
             for local_layer_index, remote_layer_index in layer_pairs:
                 spec_index = self.spec_indices[local_layer_index]
+                group_index = self.group_indices[local_layer_index]
                 spec = self.kv_cache_specs[spec_index]
                 layer_pair = (local_layer_index, remote_layer_index)
                 remote_tp_rank_groups = tp_rank_groups_by_layer[layer_pair]
@@ -789,6 +797,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 )
                 cache_key = (
                     spec_index,
+                    group_index,
                     layer_remote_dcp_size,
                     tuple(tuple(group) for group in remote_tp_rank_groups),
                     remote_metadata.group_indices[remote_layer_index],
@@ -804,7 +813,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 )
                 transfer_block_ids = request_block_ids_by_spec.get(cache_key)
                 if transfer_block_ids is None:
-                    group_index = self.group_indices[local_layer_index]
                     if not isinstance(spec, MambaSpec):
                         local_kernel_block_size = (
                             self.layer_block_sizes[local_layer_index] // self.block_size_scales[local_layer_index][0]
@@ -899,6 +907,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         is_dcp_transfer = (
             (local_dcp_size > 1 or remote_dcp_size > 1) and full_attention and not is_replicated_sfa_indexer
         )
+        handoff_group = self._handoff_groups.get(spec_index)
         if is_circular_kv_cache_spec(spec):
             if len(local_group_block_ids) != 1 or len(remote_group_block_ids) != 1:
                 raise ValueError(
@@ -920,6 +929,32 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     f"request={request_id!r}, local={len(local_kernel_block_ids)}, "
                     f"remote={len(remote_kernel_block_ids)}"
                 )
+        elif handoff_group is not None:
+            if (
+                local_block_size != handoff_group.block_size
+                or local_block_size != remote_block_size
+                or local_block_size_scale != remote_block_size_scale
+                or local_num_prompt_tokens != remote_num_prompt_tokens
+                or local_dcp_size != 1
+                or remote_dcp_size != 1
+            ):
+                raise ValueError(f"Mooncake absolute-page P/D page geometry differs for {request_id}.")
+            required = handoff_group.required_pages(remote_num_prompt_tokens)
+            if len(local_full_group_block_ids) < required.stop or len(remote_group_block_ids) != required.stop:
+                raise ValueError(f"Mooncake absolute-page P/D block tables are incomplete for {request_id}.")
+            missing = set(local_group_block_ids)
+            local_pages = []
+            remote_pages = []
+            for position in required:
+                local_id = local_full_group_block_ids[position]
+                remote_id = remote_group_block_ids[position]
+                if local_id <= 0 or remote_id <= 0:
+                    raise ValueError(f"Mooncake absolute-page required page {position} is missing for {request_id}.")
+                if local_id in missing:
+                    local_pages.append(local_id)
+                    remote_pages.append(remote_id)
+            local_kernel_block_ids = self._expand_block_ids(local_pages, local_block_size_scale)
+            remote_kernel_block_ids = self._expand_block_ids(remote_pages, remote_block_size_scale)
         elif isinstance(spec, SlidingWindowSpec):
             assert local_block_size == remote_block_size, "Mooncake SWA requires the same P/D logical block size."
             local_unhashed_start_idx = len(local_full_group_block_ids) - len(local_group_block_ids)
@@ -1035,9 +1070,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         else:
             raise NotImplementedError(f"Mooncake block ID expansion does not support {type(spec).__name__}")
 
-        num_kernel_blocks = min(len(local_kernel_block_ids), len(remote_kernel_block_ids))
-        local_kernel_block_ids = local_kernel_block_ids[:num_kernel_blocks]
-        remote_kernel_block_ids = remote_kernel_block_ids[:num_kernel_blocks]
+        if handoff_group is None:
+            num_kernel_blocks = min(len(local_kernel_block_ids), len(remote_kernel_block_ids))
+            local_kernel_block_ids = local_kernel_block_ids[:num_kernel_blocks]
+            remote_kernel_block_ids = remote_kernel_block_ids[:num_kernel_blocks]
         return [
             (
                 candidate_tp_ranks[0]

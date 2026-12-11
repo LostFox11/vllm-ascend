@@ -17,7 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 from collections.abc import Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import TypedDict
 
 import numpy as np
@@ -44,6 +44,15 @@ def mamba_prefill_checkpoint_fields(
         return {}
     checkpoints = align_mamba_prefill_checkpoints(scheduler_output.mamba_prefill_checkpoints, req_ids)
     return {"mamba_prefill_checkpoints": checkpoints}
+
+
+@dataclass
+class PreparedPrefillInputs:
+    """Optional model-provided tensors prepared before the input batch is assembled."""
+
+    logits_indices: torch.Tensor
+    lookback_token_ids: torch.Tensor | None
+    attention_inputs: tuple[tuple[torch.Tensor, ...], torch.Tensor] | None
 
 
 class AscendInputBuffers(InputBuffers):
@@ -98,6 +107,7 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    prepared_prefill: PreparedPrefillInputs | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def make_dummy(

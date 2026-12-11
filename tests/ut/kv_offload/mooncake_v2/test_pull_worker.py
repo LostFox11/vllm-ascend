@@ -17,7 +17,7 @@ import torch
 from cachetools import LRUCache
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheSpec, MLAAttentionSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -63,6 +63,7 @@ def _flatten_chunks(
 
 def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) -> MooncakePullRecvingThread:
     thread = thread_cls.__new__(thread_cls)
+    thread._handoff_groups = {}
     thread.staging_reader = None
     thread.remote_metadata_lock = threading.Lock()
     thread.vllm_config = SimpleNamespace(
@@ -717,6 +718,41 @@ def test_unsharded_fa_uses_tp_transfer_with_global_dcp() -> None:
         length_list=lengths,
     )
     assert _flatten_chunks(src, dst, lengths) == ([2280], [8560], [256])
+
+
+@pytest.mark.parametrize("missing_page", [None, 0, 4, 6])
+def test_declared_absolute_handoff_preserves_page_positions(missing_page) -> None:
+    from vllm_ascend.core.kv_cache_interface import KVHandoffGroup
+
+    # A transport contract works with an ordinary spec, without a HY4 tag.
+    group = KVHandoffGroup(("attn",), 16, 128, "torch.float16", window=32)
+    thread = make_thread(_handoff_groups={0: group})
+    remote = [0, 0, 0, 0, 204, 205, 206]
+    if missing_page is not None:
+        remote[missing_page] = 0
+    args = (
+        "request",
+        [[0]],
+        1,
+        0,
+        16,
+        16,
+        [105, 106],
+        [0, 0, 0, 0, 104, 105, 106],
+        remote,
+        97,
+        97,
+        64,
+        1,
+        1,
+        make_full_spec(),
+        0,
+    )
+    if missing_page in (4, 6):
+        with pytest.raises(ValueError, match="required page"):
+            thread._compute_group_block_ids(*args, remote_interleave_size=16)
+    else:
+        assert thread._compute_group_block_ids(*args, remote_interleave_size=16) == [(0, [105, 106], [205, 206])]
 
 
 def test_compute_sliding_window_blocks_uses_unhashed_suffix() -> None:
@@ -1493,6 +1529,7 @@ def test_get_remote_metadata_fetches_once_and_populates_layout_cache(
 @pytest.mark.parametrize("missing", [None, "remote_tp_rank_groups", "remote_layer_index_pairs"])
 def test_remote_metadata_lrus_refresh_and_recover_together(monkeypatch, missing):
     thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
+    thread._handoff_groups = {}
     thread.remote_metadata_lock = threading.Lock()
     names = ("remote_metadata", "remote_tp_rank_groups", "remote_layer_index_pairs")
     for name in names:
@@ -1734,8 +1771,64 @@ def test_merged_mla_spans_copy_internal_padding_and_coalesce_only_full_pages(
     torch.testing.assert_close(local_raw, expected, atol=0, rtol=0)
 
 
-def test_whole_block_mla_address_generation_uses_independent_stride() -> None:
-    spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+def test_flash_hidden_cache_tp4_to_tp1_preserves_complete_packed_rows() -> None:
+    # Include arbitrary KV, FP8 scale, IndexPool, and position bytes in each row.
+    spec = HiddenStateCacheSpec(block_size=16, num_kv_heads=1, head_size=1024, dtype=torch.uint8)
+    shape = (1, 16, 1024)
+    producers = [torch.randint(0, 256, (3, *shape), dtype=torch.uint8) for _ in range(4)]
+    for cache in producers[1:]:
+        cache.copy_(producers[0])
+    consumer = torch.zeros_like(producers[0])
+    page_bytes = spec.page_size_bytes
+    thread = make_thread(
+        kv_cache_specs=[spec],
+        kv_caches_base_addr=[[consumer.data_ptr()]],
+        block_shapes=[[shape]],
+        block_strides=[[page_bytes]],
+        block_lens=[[page_bytes]],
+    )
+    remote = make_pp_metadata(
+        block_shapes=[[shape]],
+        block_strides=[[page_bytes]],
+        block_lens=[[page_bytes]],
+        tp_base_addrs={rank: [[cache.data_ptr()]] for rank, cache in enumerate(producers)},
+    )
+    groups = thread._get_layer_remote_tp_rank_groups(
+        0,
+        0,
+        spec,
+        remote,
+        remote_pcp_size=1,
+        remote_tp_size=4,
+        remote_dcp_size=1,
+    )
+    assert groups == [[0, 1, 2, 3]]
+    for remote_rank in groups[0]:
+        consumer.zero_()
+        src, dst, lengths = [], [], []
+        thread._append_spec_transfer_addresses(
+            0,
+            0,
+            remote_rank,
+            1,
+            4,
+            1,
+            {(0, 0): [("request", [1], [2])]},
+            remote,
+            src,
+            dst,
+            lengths,
+        )
+        assert lengths == [page_bytes]
+        for local_ptr, remote_ptr, length in zip(src, dst, lengths):
+            ctypes.memmove(int(local_ptr), int(remote_ptr), int(length))
+        torch.testing.assert_close(consumer[1], producers[remote_rank][2], atol=0, rtol=0)
+        assert consumer[0].count_nonzero() == consumer[2].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("spec_cls", [MLAAttentionSpec, HiddenStateCacheSpec])
+def test_whole_block_mla_address_generation_uses_independent_stride(spec_cls) -> None:
+    spec = spec_cls(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
     thread = make_thread(
         kv_cache_specs=[spec],
         kv_caches_base_addr=[[1000]],
