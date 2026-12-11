@@ -8,11 +8,11 @@ from vllm.triton_utils import tl, triton
 
 @triton.jit
 def _hy4_first_ihc_pre(
-    embedding,
-    token_ids,
-    gates,
-    reduced,
-    post,
+    embedding_ptr,
+    token_ids_ptr,
+    gates_ptr,
+    reduced_ptr,
+    post_ptr,
     TOKENS: tl.constexpr,
     VOCAB_SIZE: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -25,26 +25,26 @@ def _hy4_first_ihc_pre(
     row_live = row < TOKENS
     live = row_live[:, None] & (col[None, :] < WIDTH)
     offset = row[:, None] * WIDTH + col[None, :]
-    token = tl.load(token_ids + row, row_live, other=VOCAB_SIZE)
+    token = tl.load(token_ids_ptr + row, row_live, other=VOCAB_SIZE)
     token = tl.where((token >= 0) & (token < VOCAB_SIZE), token, VOCAB_SIZE)
     gate_row = token * (2 * CHANNELS)
-    x = tl.load(embedding + offset, live, 0).to(tl.float32)
+    x = tl.load(embedding_ptr + offset, live, 0).to(tl.float32)
     mixed = tl.full((ROWS, TILE), 0, tl.float32)
     for channel in tl.static_range(CHANNELS):
-        pre = tl.load(gates + gate_row + channel, row_live, 0)
+        pre = tl.load(gates_ptr + gate_row + channel, row_live, 0)
         mixed = mixed + x * pre[:, None]
         if tl.program_id(1) == 0:
-            p = tl.load(gates + gate_row + CHANNELS + channel, row_live, 0)
-            tl.store(post + row * CHANNELS + channel, p, row_live)
-    tl.store(reduced + offset, mixed, live)
+            p = tl.load(gates_ptr + gate_row + CHANNELS + channel, row_live, 0)
+            tl.store(post_ptr + row * CHANNELS + channel, p, row_live)
+    tl.store(reduced_ptr + offset, mixed, live)
 
 
 @triton.jit
 def _hy4_first_ihc_post(
-    hidden,
-    embedding,
-    post,
-    output,
+    hidden_ptr,
+    embedding_ptr,
+    post_ptr,
+    output_ptr,
     TOKENS: tl.constexpr,
     WIDTH: tl.constexpr,
     CHANNELS: tl.constexpr,
@@ -58,12 +58,12 @@ def _hy4_first_ihc_post(
     live = (row[:, None] < TOKENS) & (col[None, :] < WIDTH)
     offset = row[:, None] * WIDTH + col[None, :]
     hidden_offset = row[:, None] * HIDDEN_ROW_STRIDE + col[None, :] * HIDDEN_COL_STRIDE
-    x = tl.load(hidden + hidden_offset, live, 0).to(tl.float32)
-    residual = tl.load(embedding + offset, live, 0).to(tl.float32)
+    x = tl.load(hidden_ptr + hidden_offset, live, 0).to(tl.float32)
+    residual = tl.load(embedding_ptr + offset, live, 0).to(tl.float32)
     for channel in tl.static_range(CHANNELS):
-        gate = tl.load(post + row * CHANNELS + channel, row < TOKENS, 0)
+        gate = tl.load(post_ptr + row * CHANNELS + channel, row < TOKENS, 0)
         dst = (row[:, None] * CHANNELS + channel) * WIDTH + col[None, :]
-        tl.store(output + dst, residual + x * gate[:, None], live)
+        tl.store(output_ptr + dst, residual + x * gate[:, None], live)
 
 
 def first_ihc_pre(embedding, token_ids, gates):
@@ -126,12 +126,12 @@ _FUSED_PRE_WEIGHT_BLOCK = 1024
 
 @triton.jit(do_not_specialize=["tokens"])
 def _ihc_pre_gate_logits_kernel(
-    mixes,
-    inverse_rms,
-    scales,
-    bias,
-    pre_logits,
-    post_logits,
+    mixes_ptr,
+    inverse_rms_ptr,
+    scales_ptr,
+    bias_ptr,
+    pre_logits_ptr,
+    post_logits_ptr,
     tokens,
     CHANNELS: tl.constexpr,
     MIX_ROW_STRIDE: tl.constexpr,
@@ -142,27 +142,27 @@ def _ihc_pre_gate_logits_kernel(
     live = offset < tokens * CHANNELS
     token = offset // CHANNELS
     channel = offset % CHANNELS
-    inverse = tl.load(inverse_rms + token, live, 0.0)
-    pre = tl.load(mixes + token * MIX_ROW_STRIDE + channel * MIX_COL_STRIDE, live, 0.0)
-    post = tl.load(mixes + token * MIX_ROW_STRIDE + (CHANNELS + channel) * MIX_COL_STRIDE, live, 0.0)
-    pre_scale = tl.load(scales)
-    post_scale = tl.load(scales + 1)
-    pre_bias = tl.load(bias + channel, live, 0.0)
-    post_bias = tl.load(bias + CHANNELS + channel, live, 0.0)
+    inverse = tl.load(inverse_rms_ptr + token, live, 0.0)
+    pre = tl.load(mixes_ptr + token * MIX_ROW_STRIDE + channel * MIX_COL_STRIDE, live, 0.0)
+    post = tl.load(mixes_ptr + token * MIX_ROW_STRIDE + (CHANNELS + channel) * MIX_COL_STRIDE, live, 0.0)
+    pre_scale = tl.load(scales_ptr)
+    post_scale = tl.load(scales_ptr + 1)
+    pre_bias = tl.load(bias_ptr + channel, live, 0.0)
+    post_bias = tl.load(bias_ptr + CHANNELS + channel, live, 0.0)
     # Keep the eager FP32 operation order; launches disable FMA contraction.
     pre = (pre * inverse) * pre_scale + pre_bias
     post = (post * inverse) * post_scale + post_bias
-    tl.store(pre_logits + offset, pre, live)
-    tl.store(post_logits + offset, post, live)
+    tl.store(pre_logits_ptr + offset, pre, live)
+    tl.store(post_logits_ptr + offset, post, live)
 
 
 @triton.jit(do_not_specialize=["tokens"])
 def _ihc_pre_weighted_channels_kernel(
-    hidden,
-    pre_probability,
-    post_probability,
-    weighted,
-    post_gates,
+    hidden_ptr,
+    pre_probability_ptr,
+    post_probability_ptr,
+    weighted_ptr,
+    post_gates_ptr,
     tokens,
     CHANNELS: tl.constexpr,
     HIDDEN_SIZE: tl.constexpr,
@@ -174,15 +174,15 @@ def _ihc_pre_weighted_channels_kernel(
     offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = offset < tokens * CHANNELS * HIDDEN_SIZE
     channel_row = offset // HIDDEN_SIZE
-    probability = tl.load(pre_probability + channel_row, live, 0.0)
-    value = tl.load(hidden + offset, live, 0.0).to(tl.float32)
-    tl.store(weighted + offset, (probability + EPSILON) * value, live)
+    probability = tl.load(pre_probability_ptr + channel_row, live, 0.0)
+    value = tl.load(hidden_ptr + offset, live, 0.0).to(tl.float32)
+    tl.store(weighted_ptr + offset, (probability + EPSILON) * value, live)
     gate_start = tl.program_id(0) * GATE_BLOCK
     if gate_start < tokens * CHANNELS:
         gate = gate_start + tl.arange(0, GATE_BLOCK)
         gate_live = gate < tokens * CHANNELS
-        post_gate_probability = tl.load(post_probability + gate, gate_live, 0.0)
-        tl.store(post_gates + gate, MAGNITUDE * post_gate_probability + EPSILON, gate_live)
+        post_gate_probability = tl.load(post_probability_ptr + gate, gate_live, 0.0)
+        tl.store(post_gates_ptr + gate, MAGNITUDE * post_gate_probability + EPSILON, gate_live)
 
 
 def fused_ihc_pre_tail(hidden, mixes, inverse_rms, scales, bias, magnitude, epsilon):
@@ -232,10 +232,10 @@ def fused_ihc_pre_tail(hidden, mixes, inverse_rms, scales, bias, magnitude, epsi
 
 @triton.jit
 def _ihc_post_kernel(
-    hidden,
-    residual,
-    gates,
-    output,
+    hidden_ptr,
+    residual_ptr,
+    gates_ptr,
+    output_ptr,
     HIDDEN_SIZE: tl.constexpr,
     CHANNELS: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -245,10 +245,10 @@ def _ihc_post_kernel(
     col = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
     mask = col < HIDDEN_SIZE
     lane = token * CHANNELS + channel
-    x = tl.load(hidden + token * HIDDEN_SIZE + col, mask, 0.0).to(tl.float32)
-    r = tl.load(residual + lane * HIDDEN_SIZE + col, mask, 0.0).to(tl.float32)
-    p = tl.load(gates + lane)
-    tl.store(output + lane * HIDDEN_SIZE + col, r + p * x, mask)
+    x = tl.load(hidden_ptr + token * HIDDEN_SIZE + col, mask, 0.0).to(tl.float32)
+    r = tl.load(residual_ptr + lane * HIDDEN_SIZE + col, mask, 0.0).to(tl.float32)
+    p = tl.load(gates_ptr + lane)
+    tl.store(output_ptr + lane * HIDDEN_SIZE + col, r + p * x, mask)
 
 
 def fused_ihc_post(hidden, residual, gates):

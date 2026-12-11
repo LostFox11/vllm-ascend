@@ -5,18 +5,20 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.engram_hash import _engram_req_index_kernel
+from vllm_ascend.ops.triton.engram_hash import bucket_ngram_hash, prepare_engram_request_indices, update_ngram_hash
+from vllm_ascend.ops.triton.engram_lookup import gather_bf16_row
+from vllm_ascend.ops.triton.rms_norm import rms_inverse
 
 
 @triton.jit
 def _flash_hash_and_store(
-    input_ids,
-    lookback,
-    token_map,
-    multipliers,
-    primes,
-    offsets,
-    output,
+    input_ids_ptr,
+    lookback_ptr,
+    token_map_ptr,
+    multipliers_ptr,
+    primes_ptr,
+    offsets_ptr,
+    output_ptr,
     num_tokens,
     vocab_size,
     pad_id,
@@ -32,7 +34,7 @@ def _flash_hash_and_store(
     VISUAL_IDS: tl.constexpr,
     BLOCK_T: tl.constexpr,
 ):
-    current = tl.load(input_ids + token, valid, other=-1)
+    current = tl.load(input_ids_ptr + token, valid, other=-1)
     invalid = ~valid | (current < 0) | (current >= vocab_size) | (current == pad_token_id)
     for visual_id in tl.static_range(len(VISUAL_IDS)):
         invalid |= current == VISUAL_IDS[visual_id]
@@ -40,43 +42,44 @@ def _flash_hash_and_store(
     rolling = tl.full((BLOCK_T,), 0, tl.int64)
     blocked = tl.full((BLOCK_T,), False, tl.int1)
     head = tl.arange(0, HEADS)
-    width: tl.constexpr = (MAX_NGRAM - 1) * HEADS
+    WIDTH: tl.constexpr = (MAX_NGRAM - 1) * HEADS
     for shift in tl.static_range(MAX_NGRAM):
         index = token - shift
         in_batch = index >= start
-        previous = tl.load(input_ids + index, valid & in_batch, other=-1)
+        previous = tl.load(input_ids_ptr + index, valid & in_batch, other=-1)
         history_index = start - 1 - index
         history = tl.load(
-            lookback + req * (MAX_NGRAM - 1) + history_index,
+            lookback_ptr + req * (MAX_NGRAM - 1) + history_index,
             valid & ~in_batch,
             other=-1,
         )
         ids = tl.where(in_batch, previous, history)
         blocked |= (ids < 0) | (ids >= vocab_size)
-        source = tl.load(token_map + ids, valid & ~blocked, other=pad_id).to(tl.int64)
-        multiplier = tl.load(multipliers + layer * MAX_NGRAM + shift)
-        rolling ^= source * multiplier
+        source = tl.load(token_map_ptr + ids, valid & ~blocked, other=pad_id).to(tl.int64)
+        multiplier = tl.load(multipliers_ptr + layer * MAX_NGRAM + shift)
+        rolling = update_ngram_hash(rolling, source, multiplier)
         if shift > 0:
             col = (shift - 1) * HEADS + head
-            prime = tl.load(primes + layer * width + col)
-            offset = tl.load(offsets + layer * width + col)
-            remainder = rolling[:, None] % prime[None, :]
-            result = tl.where(remainder < 0, remainder + prime[None, :], remainder) + offset[None, :]
+            prime = tl.load(primes_ptr + layer * WIDTH + col)
+            offset = tl.load(offsets_ptr + layer * WIDTH + col)
+            result = bucket_ngram_hash(rolling[:, None], prime[None, :], offset[None, :], FLOOR_REMAINDER=True)
             result = tl.where(invalid[:, None], -1, result).to(tl.int32)
-            tl.store(output + (layer * num_tokens + token[:, None]) * width + col[None, :], result, store_mask[:, None])
+            tl.store(
+                output_ptr + (layer * num_tokens + token[:, None]) * WIDTH + col[None, :], result, store_mask[:, None]
+            )
 
 
 @triton.jit(do_not_specialize=["num_tokens", "num_reqs", "num_valid"])
 def _flash_prefill_hash_kernel(
-    input_ids,
-    lookback,
-    starts,
-    req_ids,
-    token_map,
-    multipliers,
-    primes,
-    offsets,
-    output,
+    input_ids_ptr,
+    lookback_ptr,
+    starts_ptr,
+    req_ids_ptr,
+    token_map_ptr,
+    multipliers_ptr,
+    primes_ptr,
+    offsets_ptr,
+    output_ptr,
     num_tokens,
     num_reqs,
     num_valid,
@@ -91,16 +94,16 @@ def _flash_prefill_hash_kernel(
     token = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     layer = tl.program_id(1)
     valid = token < num_valid
-    req = tl.load(req_ids + token, valid, other=0)
-    start = tl.load(starts + req, valid & (req < num_reqs), other=0)
+    req = tl.load(req_ids_ptr + token, valid, other=0)
+    start = tl.load(starts_ptr + req, valid & (req < num_reqs), other=0)
     _flash_hash_and_store(
-        input_ids,
-        lookback,
-        token_map,
-        multipliers,
-        primes,
-        offsets,
-        output,
+        input_ids_ptr,
+        lookback_ptr,
+        token_map_ptr,
+        multipliers_ptr,
+        primes_ptr,
+        offsets_ptr,
+        output_ptr,
         num_tokens,
         vocab_size,
         pad_id,
@@ -120,14 +123,14 @@ def _flash_prefill_hash_kernel(
 
 @triton.jit(do_not_specialize=["num_tokens", "num_reqs"])
 def _flash_prefill_hash_by_request(
-    input_ids,
-    lookback,
-    starts,
-    token_map,
-    multipliers,
-    primes,
-    offsets,
-    output,
+    input_ids_ptr,
+    lookback_ptr,
+    starts_ptr,
+    token_map_ptr,
+    multipliers_ptr,
+    primes_ptr,
+    offsets_ptr,
+    output_ptr,
     num_tokens,
     num_reqs,
     vocab_size,
@@ -141,18 +144,18 @@ def _flash_prefill_hash_by_request(
     req = tl.program_id(1)
     layer = tl.program_id(2)
     padding = req >= num_reqs
-    start = tl.load(starts + req)
-    stop = tl.load(starts + req + 1, not padding, other=num_tokens)
+    start = tl.load(starts_ptr + req)
+    stop = tl.load(starts_ptr + req + 1, not padding, other=num_tokens)
     token = start + tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     valid = (token < stop) & ~padding
     _flash_hash_and_store(
-        input_ids,
-        lookback,
-        token_map,
-        multipliers,
-        primes,
-        offsets,
-        output,
+        input_ids_ptr,
+        lookback_ptr,
+        token_map_ptr,
+        multipliers_ptr,
+        primes_ptr,
+        offsets_ptr,
+        output_ptr,
         num_tokens,
         vocab_size,
         pad_id,
@@ -218,14 +221,7 @@ def flash_prefill_hash(
             )
             return
     req_ids = input_ids.new_empty((num_tokens,), dtype=starts.dtype)
-    _engram_req_index_kernel[(triton.cdiv(num_valid, block_t),)](
-        starts,
-        req_ids,
-        num_valid,
-        num_reqs,
-        starts.stride(0),
-        BLOCK_T=block_t,
-    )
+    prepare_engram_request_indices(starts, req_ids, num_valid, num_reqs, block_size=block_t)
     _flash_prefill_hash_kernel[(triton.cdiv(num_tokens, block_t), layers)](
         input_ids,
         lookback,
@@ -258,10 +254,10 @@ _ENGRAM_REUSE_COLUMN_TILE = 512
 
 @triton.jit
 def _flash_engram_mapped_rows_kernel(
-    hashes,
+    hashes_ptr,
     weight_ptrs,
     scale_ptrs,
-    output,
+    output_ptr,
     vocab_start,
     vocab_end,
     HASH_STRIDE: tl.constexpr,
@@ -275,7 +271,7 @@ def _flash_engram_mapped_rows_kernel(
     row = tl.program_id(0)
     token = row // LOCAL_HEADS
     head = HEAD_START + row % LOCAL_HEADS
-    index = tl.load(hashes + token * HASH_STRIDE + head).to(tl.int64)
+    index = tl.load(hashes_ptr + token * HASH_STRIDE + head).to(tl.int64)
     local_row = tl.minimum(tl.maximum(index - vocab_start, 0), vocab_end - vocab_start - 1)
     chunk = local_row // CHUNK
     offset = local_row % CHUNK
@@ -290,16 +286,16 @@ def _flash_engram_mapped_rows_kernel(
         value = value * tl.load(scales + offset).to(tl.float32)
     else:
         weight = addr.to(tl.pointer_type(tl.bfloat16))
-        value = tl.load(weight + offset * WIDTH + cols, cols < WIDTH, other=0).to(tl.float32)
+        value = gather_bf16_row(weight, offset, cols, cols < WIDTH, WIDTH).to(tl.float32)
     # A negative hash is a padded row. Write the mask with the gathered values.
-    tl.store(output + row * WIDTH + cols, tl.where(index >= 0, value, 0.0), cols < WIDTH)
+    tl.store(output_ptr + row * WIDTH + cols, tl.where(index >= 0, value, 0.0), cols < WIDTH)
 
 
 @triton.jit
 def _read_batched_bf16_rows(
-    hashes,
+    hashes_ptr,
     weight_ptrs,
-    output,
+    output_ptr,
     vocab_start,
     vocab_end,
     count,
@@ -322,16 +318,16 @@ def _read_batched_bf16_rows(
         for lane in tl.static_range(ROWS):
             row = tile * ROWS + lane
             hash_at = (row // HEADS) * HASH_STRIDE + HEAD_START + row % HEADS
-            index = tl.load(hashes + hash_at, row < count, other=-1).to(tl.int64)
+            index = tl.load(hashes_ptr + hash_at, row < count, other=-1).to(tl.int64)
             local = tl.minimum(tl.maximum(index - vocab_start, 0), vocab_end - vocab_start - 1)
             valid_col = cols < WIDTH
-            value = tl.load(weight + local * WIDTH + cols, (index >= 0) & valid_col, other=0)
-            tl.store(output + row * WIDTH + cols, value.to(tl.float32), (row < count) & valid_col)
+            value = gather_bf16_row(weight, local, cols, (index >= 0) & valid_col, WIDTH)
+            tl.store(output_ptr + row * WIDTH + cols, value.to(tl.float32), (row < count) & valid_col)
 
 
 @triton.jit(do_not_specialize=["count"])
 def _decode_engram_rows_kernel(
-    hashes,
+    hashes_ptr,
     weight0,
     weight1,
     weight2,
@@ -363,7 +359,7 @@ def _decode_engram_rows_kernel(
         ptrs, output, end = weight3, out3, END3
     # A token prefix retains the full capture capacity between layers.
     _read_batched_bf16_rows(
-        hashes + layer * LAYER_STRIDE, ptrs, output, 0, end, count, HEADS, 0, HEADS, WIDTH, COLS, CORES, ROWS
+        hashes_ptr + layer * LAYER_STRIDE, ptrs, output, 0, end, count, HEADS, 0, HEADS, WIDTH, COLS, CORES, ROWS
     )
 
 
@@ -412,9 +408,9 @@ def try_gather_decode_engram_rows(hashes, weight_ptrs, vocab_ends, outputs):
 
 @triton.jit
 def _flash_engram_batched_bf16_kernel(
-    hashes,
+    hashes_ptr,
     weight_ptrs,
-    output,
+    output_ptr,
     vocab_start,
     vocab_end,
     count,
@@ -427,9 +423,9 @@ def _flash_engram_batched_bf16_kernel(
     ROWS: tl.constexpr,
 ):
     _read_batched_bf16_rows(
-        hashes,
+        hashes_ptr,
         weight_ptrs,
-        output,
+        output_ptr,
         vocab_start,
         vocab_end,
         count,
@@ -445,12 +441,12 @@ def _flash_engram_batched_bf16_kernel(
 
 @triton.jit
 def _plan_mapped_row_reuse(
-    hashes,
-    keys,
-    ordered,
-    order,
-    representatives,
-    saved_reads,
+    hashes_ptr,
+    keys_ptr,
+    ordered_ptr,
+    order_ptr,
+    representatives_ptr,
+    saved_reads_ptr,
     tokens,
     HASH_STRIDE: tl.constexpr,
     HEAD_START: tl.constexpr,
@@ -462,44 +458,44 @@ def _plan_mapped_row_reuse(
     block = tl.program_id(0)
     rows = block * PLAN_ROWS + tl.arange(0, PLAN_ROWS)
     valid_rows = rows < tokens
-    key = tl.load(keys + rows, valid_rows, other=0)
+    key = tl.load(keys_ptr + rows, valid_rows, other=0)
     lower = tl.zeros((PLAN_ROWS,), dtype=tl.int32)
     upper = tl.full((PLAN_ROWS,), tokens, dtype=tl.int32)
     for _ in range(SEARCH_STEPS):
         middle = (lower + upper) // 2
         looking = valid_rows & (lower < upper)
-        before_key = tl.load(ordered + middle, looking, other=0) < key
+        before_key = tl.load(ordered_ptr + middle, looking, other=0) < key
         lower = tl.where(looking & before_key, middle + 1, lower)
         upper = tl.where(looking & ~before_key, middle, upper)
-    proposed_rows = tl.load(order + lower, valid_rows, other=0).to(tl.int32)
+    proposed_rows = tl.load(order_ptr + lower, valid_rows, other=0).to(tl.int32)
     matches = valid_rows & (proposed_rows != rows)
     positive = tl.zeros((PLAN_ROWS,), dtype=tl.int32)
     for first_head in range(0, HEADS, HEAD_TILE):
         heads = first_head + tl.arange(0, HEAD_TILE)
         active = valid_rows[:, None] & (heads[None, :] < HEADS)
         offsets = HEAD_START + heads[None, :]
-        current = tl.load(hashes + rows[:, None] * HASH_STRIDE + offsets, active, other=-1)
-        other = tl.load(hashes + proposed_rows[:, None] * HASH_STRIDE + offsets, active, other=-1)
+        current = tl.load(hashes_ptr + rows[:, None] * HASH_STRIDE + offsets, active, other=-1)
+        other = tl.load(hashes_ptr + proposed_rows[:, None] * HASH_STRIDE + offsets, active, other=-1)
         mismatched = tl.sum((current != other).to(tl.int32), axis=1)
         matches &= mismatched == 0
         positive += tl.sum((current >= 0).to(tl.int32), axis=1)
-    tl.store(representatives + rows, tl.where(matches, proposed_rows, rows), valid_rows)
-    tl.store(saved_reads + block, tl.sum(tl.where(matches, positive, 0), axis=0))
+    tl.store(representatives_ptr + rows, tl.where(matches, proposed_rows, rows), valid_rows)
+    tl.store(saved_reads_ptr + block, tl.sum(tl.where(matches, positive, 0), axis=0))
 
 
 @triton.jit
-def _should_reuse_mapped_rows(saved_reads, plans, min_saved_reads, PLAN_BLOCK: tl.constexpr):
+def _should_reuse_mapped_rows(saved_reads_ptr, plans, min_saved_reads, PLAN_BLOCK: tl.constexpr):
     offsets = tl.arange(0, PLAN_BLOCK)
-    return tl.sum(tl.load(saved_reads + offsets, offsets < plans, other=0), 0) >= min_saved_reads
+    return tl.sum(tl.load(saved_reads_ptr + offsets, offsets < plans, other=0), 0) >= min_saved_reads
 
 
 @triton.jit
 def _read_adaptive_mapped_rows(
-    hashes,
-    representatives,
-    saved_reads,
+    hashes_ptr,
+    representatives_ptr,
+    saved_reads_ptr,
     weight_ptrs,
-    output,
+    output_ptr,
     vocab_start,
     vocab_end,
     tokens,
@@ -516,36 +512,34 @@ def _read_adaptive_mapped_rows(
     ROWS_PER_TILE: tl.constexpr,
     PLAN_BLOCK: tl.constexpr,
 ):
-    if _should_reuse_mapped_rows(saved_reads, plans, min_saved_reads, PLAN_BLOCK):
+    if _should_reuse_mapped_rows(saved_reads_ptr, plans, min_saved_reads, PLAN_BLOCK):
         weight = tl.load(weight_ptrs).to(tl.pointer_type(tl.bfloat16))
         columns = tl.arange(0, REUSE_COLS)
         span = tl.cdiv(tokens, CORES)
         start = tl.program_id(0) * span
         for token in range(start, tl.minimum(start + span, tokens)):
-            representative = tl.load(representatives + token)
+            representative = tl.load(representatives_ptr + token)
             if representative == token:
                 for first_head in range(0, HEADS, HEAD_TILE):
                     for head_offset in tl.static_range(HEAD_TILE):
                         head = first_head + head_offset
                         if head < HEADS:
-                            hash_id = tl.load(hashes + token * HASH_STRIDE + HEAD_START + head)
+                            hash_id = tl.load(hashes_ptr + token * HASH_STRIDE + HEAD_START + head)
                             for first_column in range(0, WIDTH, REUSE_COLS):
                                 column = first_column + columns
                                 local = tl.minimum(
                                     tl.maximum(hash_id.to(tl.int64) - vocab_start, 0), vocab_end - vocab_start - 1
                                 )
-                                values = tl.load(
-                                    weight + local * WIDTH + column,
-                                    (hash_id >= 0) & (column < WIDTH),
-                                    other=0,
+                                values = gather_bf16_row(
+                                    weight, local, column, (hash_id >= 0) & (column < WIDTH), WIDTH
                                 )
                                 offset = (token * HEADS + head) * WIDTH + column
-                                tl.store(output + offset, values, column < WIDTH)
+                                tl.store(output_ptr + offset, values, column < WIDTH)
     else:
         _read_batched_bf16_rows(
-            hashes,
+            hashes_ptr,
             weight_ptrs,
-            output,
+            output_ptr,
             vocab_start,
             vocab_end,
             tokens * HEADS,
@@ -561,9 +555,9 @@ def _read_adaptive_mapped_rows(
 
 @triton.jit
 def _expand_mapped_reused_rows(
-    output,
-    representatives,
-    saved_reads,
+    output_ptr,
+    representatives_ptr,
+    saved_reads_ptr,
     tokens,
     plans,
     min_saved_reads,
@@ -572,18 +566,18 @@ def _expand_mapped_reused_rows(
     CORES: tl.constexpr,
     PLAN_BLOCK: tl.constexpr,
 ):
-    if _should_reuse_mapped_rows(saved_reads, plans, min_saved_reads, PLAN_BLOCK):
+    if _should_reuse_mapped_rows(saved_reads_ptr, plans, min_saved_reads, PLAN_BLOCK):
         span = tl.cdiv(tokens, CORES)
         begin = tl.program_id(0) * span
         cols = tl.arange(0, BLOCK_WIDTH)
         for token in range(begin, tl.minimum(begin + span, tokens)):
-            representative = tl.load(representatives + token)
+            representative = tl.load(representatives_ptr + token)
             # A representative always maps to itself. Only duplicate rows are written here.
             if representative != token:
                 for block in range(tl.cdiv(ROW_WIDTH, BLOCK_WIDTH)):
                     offset = block * BLOCK_WIDTH + cols
-                    value = tl.load(output + representative * ROW_WIDTH + offset, offset < ROW_WIDTH, other=0)
-                    tl.store(output + token * ROW_WIDTH + offset, value, offset < ROW_WIDTH)
+                    value = tl.load(output_ptr + representative * ROW_WIDTH + offset, offset < ROW_WIDTH, other=0)
+                    tl.store(output_ptr + token * ROW_WIDTH + offset, value, offset < ROW_WIDTH)
 
 
 def _plan_adaptive_mapped_rows(hashes, head_start, head_end):
@@ -762,34 +756,34 @@ def gather_flash_engram_rows(
 
 @triton.jit
 def _lookup_norm_kernel(
-    source,
-    hashes,
-    gamma,
-    output,
-    row_stride: tl.constexpr,
-    head_stride: tl.constexpr,
-    col_stride: tl.constexpr,
-    hash_row_stride: tl.constexpr,
-    hash_head_stride: tl.constexpr,
-    heads: tl.constexpr,
-    width: tl.constexpr,
-    epsilon: tl.constexpr,
-    block: tl.constexpr,
+    source_ptr,
+    hashes_ptr,
+    gamma_ptr,
+    output_ptr,
+    ROW_STRIDE: tl.constexpr,
+    HEAD_STRIDE: tl.constexpr,
+    COL_STRIDE: tl.constexpr,
+    HASH_ROW_STRIDE: tl.constexpr,
+    HASH_HEAD_STRIDE: tl.constexpr,
+    HEADS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    EPSILON: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
     head = tl.program_id(1)
-    col = tl.arange(0, block)
-    valid = tl.load(hashes + row * hash_row_stride + head * hash_head_stride) >= 0
+    col = tl.arange(0, BLOCK)
+    valid = tl.load(hashes_ptr + row * HASH_ROW_STRIDE + head * HASH_HEAD_STRIDE) >= 0
     value = tl.load(
-        source + row * row_stride + head * head_stride + col * col_stride,
-        col < width,
+        source_ptr + row * ROW_STRIDE + head * HEAD_STRIDE + col * COL_STRIDE,
+        col < WIDTH,
         0,
     ).to(tl.float32)
     value = tl.where(valid, value, 0.0)
-    inverse = tl.rsqrt(tl.sum(value * value, 0) / width + epsilon)
-    weight = tl.load(gamma + head * width + col, col < width, 0).to(tl.float32)
+    inverse = rms_inverse(value, EPSILON, WIDTH, AXIS=0)
+    weight = tl.load(gamma_ptr + head * WIDTH + col, col < WIDTH, 0).to(tl.float32)
     normalized = (value * inverse) * weight
-    tl.store(output + (row * heads + head) * width + col, normalized, col < width)
+    tl.store(output_ptr + (row * HEADS + head) * WIDTH + col, normalized, col < WIDTH)
 
 
 def fused_lookup_norm(source, hashes, gamma, epsilon, output_dtype):
@@ -817,10 +811,10 @@ def fused_lookup_norm(source, hashes, gamma, epsilon, output_dtype):
 
 @triton.jit(do_not_specialize=["tokens"])
 def _apply_lookup_norm_with_inverse(
-    rows,
-    inverse,
-    gamma,
-    output,
+    rows_ptr,
+    inverse_ptr,
+    gamma_ptr,
+    output_ptr,
     tokens,
     HEADS: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -833,21 +827,21 @@ def _apply_lookup_norm_with_inverse(
     stop = tl.minimum(start + tiles_per_core, tiles)
     col = tl.arange(0, triton.next_power_of_2(HEADS * WIDTH))
     gamma_live = col < HEADS * WIDTH
-    weight = tl.load(gamma + col, gamma_live, other=0)
+    weight = tl.load(gamma_ptr + col, gamma_live, other=0)
     for tile in range(start, stop):
         token = tile * BLOCK + tl.arange(0, BLOCK)
         index = token[:, None] * (HEADS * WIDTH) + col[None, :]
         valid = (token[:, None] < tokens) & gamma_live[None, :]
-        value = tl.load(rows + index, valid, other=0)
-        rstd = tl.load(inverse + token[:, None] * HEADS + col[None, :] // WIDTH, valid, other=0)
-        tl.store(output + index, (value * rstd) * weight[None, :], valid)
+        value = tl.load(rows_ptr + index, valid, other=0)
+        rstd = tl.load(inverse_ptr + token[:, None] * HEADS + col[None, :] // WIDTH, valid, other=0)
+        tl.store(output_ptr + index, (value * rstd) * weight[None, :], valid)
 
 
 @triton.jit(do_not_specialize=["groups"])
 def _apply_lookup_norm(
-    rows,
-    gamma,
-    output,
+    rows_ptr,
+    gamma_ptr,
+    output_ptr,
     groups,
     EPS: tl.constexpr,
     HEADS: tl.constexpr,
@@ -862,21 +856,19 @@ def _apply_lookup_norm(
     col = tl.arange(0, triton.next_power_of_2(WIDTH))
     group_lane = tl.arange(0, BLOCK)
     if BLOCK % HEADS == 0:
-        weight = tl.load(gamma + (group_lane[:, None] % HEADS) * WIDTH + col[None, :], col[None, :] < WIDTH, other=0)
+        weight = tl.load(
+            gamma_ptr + (group_lane[:, None] % HEADS) * WIDTH + col[None, :], col[None, :] < WIDTH, other=0
+        )
     for tile in range(start, stop):
         group = tile * BLOCK + group_lane
         valid = (group[:, None] < groups) & (col[None, :] < WIDTH)
         if BLOCK % HEADS != 0:
-            weight = tl.load(gamma + (group[:, None] % HEADS) * WIDTH + col[None, :], col[None, :] < WIDTH, other=0)
+            weight = tl.load(gamma_ptr + (group[:, None] % HEADS) * WIDTH + col[None, :], col[None, :] < WIDTH, other=0)
         index = group[:, None] * WIDTH + col[None, :]
-        value = tl.load(rows + index, valid, other=0)
-        mean = tl.sum(value * value, axis=1) * (1.0 / WIDTH)
-        # CANN takes the FP32 sqrt first, then corrects the reciprocal.
-        # A direct rsqrt rounds differently on Ascend 950.
-        root = tl.sqrt(mean + EPS)
-        inv = 1.0 / root
-        inv = tl.fma(inv, tl.fma(-root, inv, 1.0), inv)
-        tl.store(output + index, (value * inv[:, None]) * weight, valid)
+        value = tl.load(rows_ptr + index, valid, other=0)
+        # Keep CANN's sqrt and corrected reciprocal, rather than rsqrt.
+        inv = rms_inverse(value, EPS, WIDTH, AXIS=1, SCALE_MEAN=True, CORRECT_RECIPROCAL=True)
+        tl.store(output_ptr + index, (value * inv[:, None]) * weight, valid)
 
 
 def apply_lookup_norm(rows, gamma, dtype, eps, *, inverse=None):
@@ -902,12 +894,12 @@ def apply_lookup_norm(rows, gamma, dtype, eps, *, inverse=None):
 
 @triton.jit
 def _scatter_engram_rows(
-    source,
-    output0,
-    output1,
-    output2,
-    output3,
-    strides: tl.constexpr,
+    source_ptr,
+    output0_ptr,
+    output1_ptr,
+    output2_ptr,
+    output3_ptr,
+    STRIDES: tl.constexpr,
     N: tl.constexpr,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
@@ -917,22 +909,22 @@ def _scatter_engram_rows(
     layer = tl.program_id(1)
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = i < N
-    value = tl.load(source + layer * SOURCE_LAYER + i, valid, other=0).to(tl.float32)
+    value = tl.load(source_ptr + layer * SOURCE_LAYER + i, valid, other=0).to(tl.float32)
     token = i // (HEADS * DIM)
     head = (i // DIM) % HEADS
     channel = i % DIM
     if layer == 0:
-        offset = token * strides[0][0] + head * strides[0][1] + channel * strides[0][2]
-        tl.store(output0 + offset, value, valid)
+        offset = token * STRIDES[0][0] + head * STRIDES[0][1] + channel * STRIDES[0][2]
+        tl.store(output0_ptr + offset, value, valid)
     elif layer == 1:
-        offset = token * strides[1][0] + head * strides[1][1] + channel * strides[1][2]
-        tl.store(output1 + offset, value, valid)
+        offset = token * STRIDES[1][0] + head * STRIDES[1][1] + channel * STRIDES[1][2]
+        tl.store(output1_ptr + offset, value, valid)
     elif layer == 2:
-        offset = token * strides[2][0] + head * strides[2][1] + channel * strides[2][2]
-        tl.store(output2 + offset, value, valid)
+        offset = token * STRIDES[2][0] + head * STRIDES[2][1] + channel * STRIDES[2][2]
+        tl.store(output2_ptr + offset, value, valid)
     else:
-        offset = token * strides[3][0] + head * strides[3][1] + channel * strides[3][2]
-        tl.store(output3 + offset, value, valid)
+        offset = token * STRIDES[3][0] + head * STRIDES[3][1] + channel * STRIDES[3][2]
+        tl.store(output3_ptr + offset, value, valid)
 
 
 def scatter_engram_rows(source, outputs):
@@ -973,8 +965,8 @@ def scatter_engram_rows(source, outputs):
 
 @triton.jit
 def _pack_engram_row_hashes(
-    src,
-    dst,
+    src_ptr,
+    dst_ptr,
     S0: tl.constexpr,
     S1: tl.constexpr,
     S2: tl.constexpr,
@@ -984,8 +976,8 @@ def _pack_engram_row_hashes(
     BLOCK: tl.constexpr,
 ):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    value = tl.load(src + (i // (T * H)) * S0 + ((i // H) % T) * S1 + (i % H) * S2, i < N, other=0)
-    tl.store(dst + i, value, i < N)
+    value = tl.load(src_ptr + (i // (T * H)) * S0 + ((i // H) % T) * S1 + (i % H) * S2, i < N, other=0)
+    tl.store(dst_ptr + i, value, i < N)
 
 
 def pack_engram_row_hashes(hashes, output):
@@ -1003,41 +995,41 @@ _RESIDUAL_BLOCK = 1024
 
 @triton.jit
 def _residual_kernel(
-    hidden,
-    value,
-    gamma,
-    inverse,
-    gate,
-    scales,
-    hashes,
-    output,
-    rows: tl.constexpr,
-    channels: tl.constexpr,
-    width: tl.constexpr,
-    hash_width: tl.constexpr,
-    hash_block: tl.constexpr,
-    block: tl.constexpr,
+    hidden_ptr,
+    value_ptr,
+    gamma_ptr,
+    inverse_ptr,
+    gate_ptr,
+    scales_ptr,
+    hashes_ptr,
+    output_ptr,
+    ROWS: tl.constexpr,
+    CHANNELS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    HASH_WIDTH: tl.constexpr,
+    HASH_BLOCK: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row_channel = tl.program_id(0)
-    row = row_channel // channels
-    channel = row_channel % channels
-    column = tl.program_id(1) * block + tl.arange(0, block)
-    live = column < width
-    source = tl.load(value + row * width + column, live, 0).to(tl.float32)
-    gain = tl.load(gamma + column, live, 0).to(tl.float32)
-    rstd = tl.load(inverse + row).to(tl.float32)
+    row = row_channel // CHANNELS
+    channel = row_channel % CHANNELS
+    column = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    live = column < WIDTH
+    source = tl.load(value_ptr + row * WIDTH + column, live, 0).to(tl.float32)
+    gain = tl.load(gamma_ptr + column, live, 0).to(tl.float32)
+    rstd = tl.load(inverse_ptr + row).to(tl.float32)
     # Preserve gamma * value * inverse ordering, with contraction disabled.
     signal = (gain * source) * rstd
-    probability = tl.load(gate + row_channel).to(tl.float32)
-    offset = tl.load(scales + channel * width + column, live, 0).to(tl.float32)
+    probability = tl.load(gate_ptr + row_channel).to(tl.float32)
+    offset = tl.load(scales_ptr + channel * WIDTH + column, live, 0).to(tl.float32)
     residual = ((probability + offset) * signal).to(tl.bfloat16).to(tl.float32)
-    hash_index = tl.arange(0, hash_block)
-    index = tl.load(hashes + row * hash_width + hash_index, hash_index < hash_width, -1)
+    hash_index = tl.arange(0, HASH_BLOCK)
+    index = tl.load(hashes_ptr + row * HASH_WIDTH + hash_index, hash_index < HASH_WIDTH, -1)
     any_valid = tl.sum((index >= 0).to(tl.int32), 0) > 0
     residual = tl.where(any_valid, residual, 0.0)
-    previous = tl.load(hidden + row_channel * width + column, live, 0).to(tl.float32)
+    previous = tl.load(hidden_ptr + row_channel * WIDTH + column, live, 0).to(tl.float32)
     result = (previous + residual).to(tl.bfloat16)
-    tl.store(output + row_channel * width + column, result, live)
+    tl.store(output_ptr + row_channel * WIDTH + column, result, live)
 
 
 def fused_residual(hidden, value, gamma, inverse, gate, scales, hashes):
@@ -1065,42 +1057,42 @@ def fused_residual(hidden, value, gamma, inverse, gate, scales, hashes):
 
 @triton.jit
 def _norm_dot_gate_kernel(
-    key,
-    query,
-    gamma_key,
-    gamma_query,
-    output,
-    key_row_stride: tl.constexpr,
-    key_col_stride: tl.constexpr,
-    query_row_stride: tl.constexpr,
-    query_col_stride: tl.constexpr,
-    width: tl.constexpr,
-    eps_key: tl.constexpr,
-    eps_query: tl.constexpr,
-    scale: tl.constexpr,
-    block: tl.constexpr,
+    key_ptr,
+    query_ptr,
+    gamma_key_ptr,
+    gamma_query_ptr,
+    output_ptr,
+    KEY_ROW_STRIDE: tl.constexpr,
+    KEY_COL_STRIDE: tl.constexpr,
+    QUERY_ROW_STRIDE: tl.constexpr,
+    QUERY_COL_STRIDE: tl.constexpr,
+    WIDTH: tl.constexpr,
+    EPS_KEY: tl.constexpr,
+    EPS_QUERY: tl.constexpr,
+    SCALE: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
-    col = tl.arange(0, block)
-    live = col < width
-    k = tl.load(key + row * key_row_stride + col * key_col_stride, live, 0).to(tl.float32)
-    q = tl.load(query + row * query_row_stride + col * query_col_stride, live, 0).to(tl.float32)
-    wk = tl.load(gamma_key + col, live, 0).to(tl.float32)
-    wq = tl.load(gamma_query + col, live, 0).to(tl.float32)
-    ik = tl.rsqrt(tl.sum(k * k, 0) / width + eps_key)
-    iq = tl.rsqrt(tl.sum(q * q, 0) / width + eps_query)
-    nk = ((k * ik) * wk).to(key.dtype.element_ty).to(tl.float32)
-    nq = ((q * iq) * wq).to(query.dtype.element_ty).to(tl.float32)
-    product = (nk * nq).to(output.dtype.element_ty).to(tl.float32)
-    dot = tl.sum(product, 0).to(output.dtype.element_ty).to(tl.float32)
-    scaled = (dot * scale).to(output.dtype.element_ty).to(tl.float32)
-    floor = tl.full((), 1.0e-6, tl.float32).to(output.dtype.element_ty).to(tl.float32)
+    col = tl.arange(0, BLOCK)
+    live = col < WIDTH
+    k = tl.load(key_ptr + row * KEY_ROW_STRIDE + col * KEY_COL_STRIDE, live, 0).to(tl.float32)
+    q = tl.load(query_ptr + row * QUERY_ROW_STRIDE + col * QUERY_COL_STRIDE, live, 0).to(tl.float32)
+    wk = tl.load(gamma_key_ptr + col, live, 0).to(tl.float32)
+    wq = tl.load(gamma_query_ptr + col, live, 0).to(tl.float32)
+    ik = tl.rsqrt(tl.sum(k * k, 0) / WIDTH + EPS_KEY)
+    iq = tl.rsqrt(tl.sum(q * q, 0) / WIDTH + EPS_QUERY)
+    nk = ((k * ik) * wk).to(key_ptr.dtype.element_ty).to(tl.float32)
+    nq = ((q * iq) * wq).to(query_ptr.dtype.element_ty).to(tl.float32)
+    product = (nk * nq).to(output_ptr.dtype.element_ty).to(tl.float32)
+    dot = tl.sum(product, 0).to(output_ptr.dtype.element_ty).to(tl.float32)
+    scaled = (dot * SCALE).to(output_ptr.dtype.element_ty).to(tl.float32)
+    floor = tl.full((), 1.0e-6, tl.float32).to(output_ptr.dtype.element_ty).to(tl.float32)
     magnitude = tl.maximum(tl.abs(scaled), floor, propagate_nan=tl.PropagateNan.ALL)
-    magnitude = magnitude.to(output.dtype.element_ty).to(tl.float32)
-    root = tl.sqrt(magnitude).to(output.dtype.element_ty).to(tl.float32)
+    magnitude = magnitude.to(output_ptr.dtype.element_ty).to(tl.float32)
+    root = tl.sqrt(magnitude).to(output_ptr.dtype.element_ty).to(tl.float32)
     sign = tl.where(scaled > 0, 1.0, tl.where(scaled < 0, -1.0, 0.0))
-    logit = (root * sign).to(output.dtype.element_ty).to(tl.float32)
-    tl.store(output + row, tl.sigmoid(logit))
+    logit = (root * sign).to(output_ptr.dtype.element_ty).to(tl.float32)
+    tl.store(output_ptr + row, tl.sigmoid(logit))
 
 
 def fused_norm_dot_gate(key, query, key_norm, query_norm):
@@ -1130,42 +1122,42 @@ def fused_norm_dot_gate(key, query, key_norm, query_norm):
 
 @triton.jit
 def _norm_dot_gate_many_kernel(
-    key,
-    query,
-    gamma_key,
-    gamma_query,
-    output,
-    key_row_stride: tl.constexpr,
-    key_col_stride: tl.constexpr,
-    channels: tl.constexpr,
-    width: tl.constexpr,
-    eps_key: tl.constexpr,
-    eps_query: tl.constexpr,
-    scale: tl.constexpr,
-    block: tl.constexpr,
+    key_ptr,
+    query_ptr,
+    gamma_key_ptr,
+    gamma_query_ptr,
+    output_ptr,
+    KEY_ROW_STRIDE: tl.constexpr,
+    KEY_COL_STRIDE: tl.constexpr,
+    CHANNELS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    EPS_KEY: tl.constexpr,
+    EPS_QUERY: tl.constexpr,
+    SCALE: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
     channel = tl.program_id(1)
-    col = tl.arange(0, block)
-    live = col < width
-    k = tl.load(key + row * key_row_stride + channel * width + col * key_col_stride, live, 0).to(tl.float32)
-    q = tl.load(query + (row * channels + channel) * width + col, live, 0).to(tl.float32)
-    wk = tl.load(gamma_key + channel * width + col, live, 0).to(tl.float32)
-    wq = tl.load(gamma_query + channel * width + col, live, 0).to(tl.float32)
-    ik = tl.rsqrt(tl.sum(k * k, 0) / width + eps_key)
-    iq = tl.rsqrt(tl.sum(q * q, 0) / width + eps_query)
-    nk = ((k * ik) * wk).to(key.dtype.element_ty).to(tl.float32)
-    nq = ((q * iq) * wq).to(query.dtype.element_ty).to(tl.float32)
-    product = (nk * nq).to(output.dtype.element_ty).to(tl.float32)
-    dot = tl.sum(product, 0).to(output.dtype.element_ty).to(tl.float32)
-    scaled = (dot * scale).to(output.dtype.element_ty).to(tl.float32)
-    floor = tl.full((), 1.0e-6, tl.float32).to(output.dtype.element_ty).to(tl.float32)
+    col = tl.arange(0, BLOCK)
+    live = col < WIDTH
+    k = tl.load(key_ptr + row * KEY_ROW_STRIDE + channel * WIDTH + col * KEY_COL_STRIDE, live, 0).to(tl.float32)
+    q = tl.load(query_ptr + (row * CHANNELS + channel) * WIDTH + col, live, 0).to(tl.float32)
+    wk = tl.load(gamma_key_ptr + channel * WIDTH + col, live, 0).to(tl.float32)
+    wq = tl.load(gamma_query_ptr + channel * WIDTH + col, live, 0).to(tl.float32)
+    ik = tl.rsqrt(tl.sum(k * k, 0) / WIDTH + EPS_KEY)
+    iq = tl.rsqrt(tl.sum(q * q, 0) / WIDTH + EPS_QUERY)
+    nk = ((k * ik) * wk).to(key_ptr.dtype.element_ty).to(tl.float32)
+    nq = ((q * iq) * wq).to(query_ptr.dtype.element_ty).to(tl.float32)
+    product = (nk * nq).to(output_ptr.dtype.element_ty).to(tl.float32)
+    dot = tl.sum(product, 0).to(output_ptr.dtype.element_ty).to(tl.float32)
+    scaled = (dot * SCALE).to(output_ptr.dtype.element_ty).to(tl.float32)
+    floor = tl.full((), 1.0e-6, tl.float32).to(output_ptr.dtype.element_ty).to(tl.float32)
     magnitude = tl.maximum(tl.abs(scaled), floor, propagate_nan=tl.PropagateNan.ALL)
-    magnitude = magnitude.to(output.dtype.element_ty).to(tl.float32)
-    root = tl.sqrt(magnitude).to(output.dtype.element_ty).to(tl.float32)
+    magnitude = magnitude.to(output_ptr.dtype.element_ty).to(tl.float32)
+    root = tl.sqrt(magnitude).to(output_ptr.dtype.element_ty).to(tl.float32)
     sign = tl.where(scaled > 0, 1.0, tl.where(scaled < 0, -1.0, 0.0))
-    logit = (root * sign).to(output.dtype.element_ty).to(tl.float32)
-    tl.store(output + row * channels + channel, tl.sigmoid(logit))
+    logit = (root * sign).to(output_ptr.dtype.element_ty).to(tl.float32)
+    tl.store(output_ptr + row * CHANNELS + channel, tl.sigmoid(logit))
 
 
 def fused_norm_dot_gates(first_key, query, gamma_key, gamma_query, eps_key, eps_query):
@@ -1193,25 +1185,25 @@ def fused_norm_dot_gates(first_key, query, gamma_key, gamma_query, eps_key, eps_
 
 
 @triton.jit
-def _flash_prefill_gate(raw, SCALE: tl.constexpr, dtype: tl.constexpr):
+def _flash_prefill_gate(raw, SCALE: tl.constexpr, DTYPE: tl.constexpr):
     # Match HY4's eager rounding at every intermediate dtype conversion.
-    scaled = (raw.to(tl.float32) * SCALE).to(dtype).to(tl.float32)
-    magnitude = tl.maximum(tl.abs(scaled), 1.0e-6).to(dtype).to(tl.float32)
-    root = tl.sqrt(magnitude).to(dtype).to(tl.float32)
-    signed = (root * tl.where(scaled > 0, 1.0, tl.where(scaled < 0, -1.0, 0.0))).to(dtype).to(tl.float32)
+    scaled = (raw.to(tl.float32) * SCALE).to(DTYPE).to(tl.float32)
+    magnitude = tl.maximum(tl.abs(scaled), 1.0e-6).to(DTYPE).to(tl.float32)
+    root = tl.sqrt(magnitude).to(DTYPE).to(tl.float32)
+    signed = (root * tl.where(scaled > 0, 1.0, tl.where(scaled < 0, -1.0, 0.0))).to(DTYPE).to(tl.float32)
     gate = 1.0 / (1.0 + tl.exp(-signed))
-    return gate.to(dtype)
+    return gate.to(DTYPE)
 
 
 @triton.jit(do_not_specialize=["rows"])
 def _engram_gate_epilogue(
-    dot, gates, rows, SCALE: tl.constexpr, CHANNEL: tl.constexpr, CHANNELS: tl.constexpr, BLOCK: tl.constexpr
+    dot_ptr, gates_ptr, rows, SCALE: tl.constexpr, CHANNEL: tl.constexpr, CHANNELS: tl.constexpr, BLOCK: tl.constexpr
 ):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    raw = tl.load(dot + row, row < rows, other=0)
-    dtype: tl.constexpr = dot.dtype.element_ty
-    gate = _flash_prefill_gate(raw, SCALE, dtype)
-    tl.store(gates + row * CHANNELS + CHANNEL, gate, row < rows)
+    raw = tl.load(dot_ptr + row, row < rows, other=0)
+    DTYPE: tl.constexpr = dot_ptr.dtype.element_ty
+    gate = _flash_prefill_gate(raw, SCALE, DTYPE)
+    tl.store(gates_ptr + row * CHANNELS + CHANNEL, gate, row < rows)
 
 
 def engram_gate_epilogue(dot, gates, channel, scale):
@@ -1235,7 +1227,7 @@ def _engram_gates(
     dot1,
     dot2,
     dot3,
-    gates,
+    gates_ptr,
     rows,
     SCALE: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -1244,9 +1236,9 @@ def _engram_gates(
     channel = tl.program_id(1)
     dot = tl.where(channel < 2, tl.where(channel == 0, dot0, dot1), tl.where(channel == 2, dot2, dot3))
     raw = tl.load(dot + row, row < rows, other=0)
-    dtype: tl.constexpr = dot.dtype.element_ty
-    gate = _flash_prefill_gate(raw, SCALE, dtype)
-    tl.store(gates + row * 4 + channel, gate, row < rows)
+    DTYPE: tl.constexpr = dot.dtype.element_ty
+    gate = _flash_prefill_gate(raw, SCALE, DTYPE)
+    tl.store(gates_ptr + row * 4 + channel, gate, row < rows)
 
 
 def engram_gates(dots, scale):
@@ -1259,14 +1251,14 @@ def engram_gates(dots, scale):
 
 @triton.jit(do_not_specialize=["tokens"])
 def _engram_residual(
-    hidden,
-    hashes,
-    gates,
-    scales,
-    signal,
-    gamma,
-    inverse,
-    output,
+    hidden_ptr,
+    hashes_ptr,
+    gates_ptr,
+    scales_ptr,
+    signal_ptr,
+    gamma_ptr,
+    inverse_ptr,
+    output_ptr,
     tokens,
     WIDTH: tl.constexpr,
     CHANNELS: tl.constexpr,
@@ -1280,20 +1272,20 @@ def _engram_residual(
     channel = tl.program_id(1)
     col = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
     head = tl.arange(0, triton.next_power_of_2(HEADS))
-    hashes_in_row = tl.load(hashes + token * HASH_ROW + head * HASH_COL, head < HEADS, other=-1)
+    hashes_in_row = tl.load(hashes_ptr + token * HASH_ROW + head * HASH_COL, head < HEADS, other=-1)
     active = tl.sum((hashes_in_row >= 0).to(tl.int32), 0) > 0
-    gate = tl.load(gates + token * CHANNELS + channel).to(tl.float32)
-    scale = tl.load(scales + channel * WIDTH + col, col < WIDTH, other=0)
-    value = tl.load(signal + token * WIDTH + col, col < WIDTH, other=0).to(tl.float32)
+    gate = tl.load(gates_ptr + token * CHANNELS + channel).to(tl.float32)
+    scale = tl.load(scales_ptr + channel * WIDTH + col, col < WIDTH, other=0)
+    value = tl.load(signal_ptr + token * WIDTH + col, col < WIDTH, other=0).to(tl.float32)
     if NORMALIZE:
-        weight = tl.load(gamma + col, col < WIDTH, other=0)
-        row_inverse = tl.load(inverse + token)
+        weight = tl.load(gamma_ptr + col, col < WIDTH, other=0)
+        row_inverse = tl.load(inverse_ptr + token)
         value = (weight * value) * row_inverse
     offset = (token * CHANNELS + channel) * WIDTH + col
-    orig = tl.load(hidden + offset, col < WIDTH, other=0).to(tl.float32)
-    dtype: tl.constexpr = hidden.dtype.element_ty
-    residual = ((gate + scale) * value).to(dtype).to(tl.float32)
-    tl.store(output + offset, (orig + tl.where(active, residual, 0.0)).to(dtype), col < WIDTH)
+    orig = tl.load(hidden_ptr + offset, col < WIDTH, other=0).to(tl.float32)
+    DTYPE: tl.constexpr = hidden_ptr.dtype.element_ty
+    residual = ((gate + scale) * value).to(DTYPE).to(tl.float32)
+    tl.store(output_ptr + offset, (orig + tl.where(active, residual, 0.0)).to(DTYPE), col < WIDTH)
 
 
 def engram_residual(hidden, hashes, gates, scales, signal, *, gamma=None, inverse=None):
@@ -1323,17 +1315,17 @@ def engram_residual(hidden, hashes, gates, scales, signal, *, gamma=None, invers
 
 @triton.jit(do_not_specialize=["tokens"])
 def _engram_gate_residual(
-    hidden,
-    hashes,
+    hidden_ptr,
+    hashes_ptr,
     dot0,
     dot1,
     dot2,
     dot3,
-    scales,
-    signal,
-    gamma,
-    inverse,
-    output,
+    scales_ptr,
+    signal_ptr,
+    gamma_ptr,
+    inverse_ptr,
+    output_ptr,
     tokens,
     WIDTH: tl.constexpr,
     HEADS: tl.constexpr,
@@ -1349,7 +1341,7 @@ def _engram_gate_residual(
     head = tl.arange(0, triton.next_power_of_2(HEADS))
     valid_row = row < tokens
     h = tl.load(
-        hashes + row[:, None] * HASH_ROW + head[None, :] * HASH_COL,
+        hashes_ptr + row[:, None] * HASH_ROW + head[None, :] * HASH_COL,
         valid_row[:, None] & (head[None, :] < HEADS),
         other=-1,
     )
@@ -1357,19 +1349,19 @@ def _engram_gate_residual(
 
     dot = tl.where(channel < 2, tl.where(channel == 0, dot0, dot1), tl.where(channel == 2, dot2, dot3))
     raw = tl.load(dot + row, valid_row, other=0)
-    dtype: tl.constexpr = hidden.dtype.element_ty
-    gate = _flash_prefill_gate(raw, GATE_SCALE, dtype).to(tl.float32)
+    DTYPE: tl.constexpr = hidden_ptr.dtype.element_ty
+    gate = _flash_prefill_gate(raw, GATE_SCALE, DTYPE).to(tl.float32)
 
     valid = valid_row[:, None] & (col[None, :] < WIDTH)
-    value = tl.load(signal + row[:, None] * WIDTH + col[None, :], valid, other=0).to(tl.float32)
-    weight = tl.load(gamma + col, col < WIDTH, other=0)
-    rstd = tl.load(inverse + row, valid_row, other=0)
+    value = tl.load(signal_ptr + row[:, None] * WIDTH + col[None, :], valid, other=0).to(tl.float32)
+    weight = tl.load(gamma_ptr + col, col < WIDTH, other=0)
+    rstd = tl.load(inverse_ptr + row, valid_row, other=0)
     value = (weight[None, :] * value) * rstd[:, None]
-    scale = tl.load(scales + channel * WIDTH + col, col < WIDTH, other=0)
+    scale = tl.load(scales_ptr + channel * WIDTH + col, col < WIDTH, other=0)
     offset = (row[:, None] * 4 + channel) * WIDTH + col[None, :]
-    orig = tl.load(hidden + offset, valid, other=0).to(tl.float32)
-    residual = ((gate[:, None] + scale[None, :]) * value).to(dtype).to(tl.float32)
-    tl.store(output + offset, (orig + tl.where(active[:, None], residual, 0.0)).to(dtype), valid)
+    orig = tl.load(hidden_ptr + offset, valid, other=0).to(tl.float32)
+    residual = ((gate[:, None] + scale[None, :]) * value).to(DTYPE).to(tl.float32)
+    tl.store(output_ptr + offset, (orig + tl.where(active[:, None], residual, 0.0)).to(DTYPE), valid)
 
 
 def engram_gate_residual(hidden, hashes, dots, scales, value, gamma, inverse, scale):
@@ -1398,9 +1390,9 @@ def engram_gate_residual(hidden, hashes, dots, scales, value, gamma, inverse, sc
 
 
 @triton.jit
-def _add_halves(source, width: tl.constexpr):
-    lane = tl.arange(0, width // 2)
-    return tl.gather(source, lane, 0) + tl.gather(source, lane + width // 2, 0)
+def _add_halves(source, WIDTH: tl.constexpr):
+    lane = tl.arange(0, WIDTH // 2)
+    return tl.gather(source, lane, 0) + tl.gather(source, lane + WIDTH // 2, 0)
 
 
 @triton.jit
@@ -1418,15 +1410,15 @@ def _reduce_3072(a, b, c):
 
 
 @triton.jit
-def _rstd(a, b, c, eps: tl.constexpr):
+def _rstd(a, b, c, EPS: tl.constexpr):
     mean = _reduce_3072(a * a, b * b, c * c) * (1.0 / 3072)
-    return tl.div_rn(1.0, tl.sqrt(mean + eps))
+    return tl.div_rn(1.0, tl.sqrt(mean + EPS))
 
 
 @triton.jit
-def _prod(key, query, k_inv, q_inv, key_weight, query_weight, index):
-    kw = tl.load(key_weight + index).to(tl.float32)
-    qw = tl.load(query_weight + index).to(tl.float32)
+def _prod(key, query, k_inv, q_inv, key_weight_ptr, query_weight_ptr, index):
+    kw = tl.load(key_weight_ptr + index).to(tl.float32)
+    qw = tl.load(query_weight_ptr + index).to(tl.float32)
     # Round both RMSNorm outputs and their product to BF16.
     kn = ((key * k_inv) * kw).to(tl.bfloat16).to(tl.float32)
     qn = ((query * q_inv) * qw).to(tl.bfloat16).to(tl.float32)
@@ -1435,19 +1427,19 @@ def _prod(key, query, k_inv, q_inv, key_weight, query_weight, index):
 
 @triton.jit(do_not_specialize=["key_stride"])
 def _engram_gate_dot_ordered(
-    key,
-    hidden,
-    key_weight,
-    query_weight,
-    dot,
+    key_ptr,
+    hidden_ptr,
+    key_weight_ptr,
+    query_weight_ptr,
+    dot_ptr,
     key_stride,
     CHANNEL: tl.constexpr,
     EPS: tl.constexpr,
 ):
     row = tl.program_id(0)
     col = tl.arange(0, 1024)
-    k = key + row * key_stride + col
-    q = hidden + (row * 4 + CHANNEL) * 3072 + col
+    k = key_ptr + row * key_stride + col
+    q = hidden_ptr + (row * 4 + CHANNEL) * 3072 + col
     k0 = tl.load(k).to(tl.float32)
     k1 = tl.load(k + 1024).to(tl.float32)
     k2 = tl.load(k + 2048).to(tl.float32)
@@ -1456,11 +1448,11 @@ def _engram_gate_dot_ordered(
     q2 = tl.load(q + 2048).to(tl.float32)
     kinv = _rstd(k0, k1, k2, EPS)
     qinv = _rstd(q0, q1, q2, EPS)
-    p0 = _prod(k0, q0, kinv, qinv, key_weight, query_weight, col)
-    p1 = _prod(k1, q1, kinv, qinv, key_weight, query_weight, col + 1024)
-    p2 = _prod(k2, q2, kinv, qinv, key_weight, query_weight, col + 2048)
+    p0 = _prod(k0, q0, kinv, qinv, key_weight_ptr, query_weight_ptr, col)
+    p1 = _prod(k1, q1, kinv, qinv, key_weight_ptr, query_weight_ptr, col + 1024)
+    p2 = _prod(k2, q2, kinv, qinv, key_weight_ptr, query_weight_ptr, col + 2048)
     dot_value = _reduce_3072(p0, p1, p2)
-    tl.store(dot + row, dot_value.to(tl.bfloat16))
+    tl.store(dot_ptr + row, dot_value.to(tl.bfloat16))
 
 
 def gate_dot(key, hidden, key_weight, query_weight, channel, epsilon):
@@ -1481,23 +1473,23 @@ def gate_dot(key, hidden, key_weight, query_weight, channel, epsilon):
 
 
 @triton.jit
-def _load_square(value, offset):
-    x = tl.load(value + offset).to(tl.float32)
+def _load_square(value_ptr, offset):
+    x = tl.load(value_ptr + offset).to(tl.float32)
     return x * x
 
 
 @triton.jit(do_not_specialize=["value_stride"])
-def _engram_gate_value_inverse(value, inverse, value_stride, EPS: tl.constexpr):
+def _engram_gate_value_inverse(value_ptr, inverse_ptr, value_stride, EPS: tl.constexpr):
     row = tl.program_id(0)
     col = tl.arange(0, 1024)
     offset = row * value_stride + col
 
     # CANN's 3072-wide row reduction adds the tail to the first half,
     # folds each half into a 64-lane vector, then reduces their sum.
-    left = _load_square(value, offset) + _load_square(value, offset + 2048)
-    right = _load_square(value, offset + 1024)
+    left = _load_square(value_ptr, offset) + _load_square(value_ptr, offset + 2048)
+    right = _load_square(value_ptr, offset + 1024)
     mean = tl.sum(_fold_1024(left) + _fold_1024(right), 0) * (1.0 / 3072)
-    tl.store(inverse + row, tl.div_rn(1.0, tl.sqrt(mean + EPS)))
+    tl.store(inverse_ptr + row, tl.div_rn(1.0, tl.sqrt(mean + EPS)))
 
 
 def gate_value_inverse(value, epsilon):
@@ -1515,10 +1507,10 @@ def gate_value_inverse(value, epsilon):
 
 @triton.jit(do_not_specialize=["rows"])
 def _engram_norm_squares(
-    key,
-    query,
-    key_square,
-    query_square,
+    key_ptr,
+    query_ptr,
+    key_square_ptr,
+    query_square_ptr,
     rows,
     QUERY_STRIDE: tl.constexpr,
     TILE_ROWS: tl.constexpr,
@@ -1529,21 +1521,21 @@ def _engram_norm_squares(
     idx = row[:, None] * 3072 + col[None, :]
     qidx = row[:, None] * QUERY_STRIDE + col[None, :]
     valid = row[:, None] < rows
-    k = tl.load(key + idx, valid, other=0).to(tl.float32)
-    q = tl.load(query + qidx, valid, other=0).to(tl.float32)
-    tl.store(key_square + idx, k * k, valid)
-    tl.store(query_square + idx, q * q, valid)
+    k = tl.load(key_ptr + idx, valid, other=0).to(tl.float32)
+    q = tl.load(query_ptr + qidx, valid, other=0).to(tl.float32)
+    tl.store(key_square_ptr + idx, k * k, valid)
+    tl.store(query_square_ptr + idx, q * q, valid)
 
 
 @triton.jit(do_not_specialize=["rows"])
 def _engram_norm_products(
-    key,
-    query,
-    kw,
-    qw,
-    ki,
-    qi,
-    output,
+    key_ptr,
+    query_ptr,
+    kw_ptr,
+    qw_ptr,
+    ki_ptr,
+    qi_ptr,
+    output_ptr,
     rows,
     QUERY_STRIDE: tl.constexpr,
     TILE_ROWS: tl.constexpr,
@@ -1554,16 +1546,16 @@ def _engram_norm_products(
     idx = row[:, None] * 3072 + col[None, :]
     qidx = row[:, None] * QUERY_STRIDE + col[None, :]
     valid = row[:, None] < rows
-    k = tl.load(key + idx, valid, other=0).to(tl.float32)
-    q = tl.load(query + qidx, valid, other=0).to(tl.float32)
-    k_inv = tl.load(ki + row, row < rows, other=0)
-    q_inv = tl.load(qi + row, row < rows, other=0)
-    k_weight = tl.load(kw + col).to(tl.float32)
-    q_weight = tl.load(qw + col).to(tl.float32)
+    k = tl.load(key_ptr + idx, valid, other=0).to(tl.float32)
+    q = tl.load(query_ptr + qidx, valid, other=0).to(tl.float32)
+    k_inv = tl.load(ki_ptr + row, row < rows, other=0)
+    q_inv = tl.load(qi_ptr + row, row < rows, other=0)
+    k_weight = tl.load(kw_ptr + col).to(tl.float32)
+    q_weight = tl.load(qw_ptr + col).to(tl.float32)
     # Match the native BF16 outputs of both RMSNorms before multiplying.
     kn = ((k * k_inv[:, None]) * k_weight[None, :]).to(tl.bfloat16).to(tl.float32)
     qn = ((q * q_inv[:, None]) * q_weight[None, :]).to(tl.bfloat16).to(tl.float32)
-    tl.store(output + idx, (kn * qn).to(tl.bfloat16), valid)
+    tl.store(output_ptr + idx, (kn * qn).to(tl.bfloat16), valid)
 
 
 def engram_normalized_dot(key, query, key_weight, query_weight):
@@ -1594,10 +1586,10 @@ def engram_normalized_dot(key, query, key_weight, query_weight):
 
 
 @triton.jit(do_not_specialize=["count"])
-def _engram_value_squares(x, square, count, TILE: tl.constexpr):
+def _engram_value_squares(x_ptr, square_ptr, count, TILE: tl.constexpr):
     i = tl.program_id(0) * TILE + tl.arange(0, TILE)
-    value = tl.load(x + i, i < count, other=0).to(tl.float32)
-    tl.store(square + i, value * value, i < count)
+    value = tl.load(x_ptr + i, i < count, other=0).to(tl.float32)
+    tl.store(square_ptr + i, value * value, i < count)
 
 
 def engram_value_inverse(value, epsilon):
@@ -1613,8 +1605,8 @@ def _engram_qk_squares(
     key1,
     key2,
     key3,
-    query,
-    squares,
+    query_ptr,
+    squares_ptr,
     rows,
     WIDTH: tl.constexpr,
     CHANNELS: tl.constexpr,
@@ -1628,8 +1620,8 @@ def _engram_qk_squares(
     index = row[:, None] * WIDTH + col[None, :]
     mask = row[:, None] < rows
     k = tl.load(key + index, mask, other=0).to(tl.float32)
-    q = tl.load(query + (row[:, None] * CHANNELS + channel) * WIDTH + col[None, :], mask, other=0).to(tl.float32)
-    offset = squares + channel * (2 * rows * WIDTH) + index
+    q = tl.load(query_ptr + (row[:, None] * CHANNELS + channel) * WIDTH + col[None, :], mask, other=0).to(tl.float32)
+    offset = squares_ptr + channel * (2 * rows * WIDTH) + index
     tl.store(offset, k * k, mask)
     tl.store(offset + rows * WIDTH, q * q, mask)
 
@@ -1640,14 +1632,14 @@ def _engram_qk_products(
     key1,
     key2,
     key3,
-    query,
-    key_weight,
-    query_weight,
+    query_ptr,
+    key_weight_ptr,
+    query_weight_ptr,
     inv0,
     inv1,
     inv2,
     inv3,
-    output,
+    output_ptr,
     rows,
     WIDTH: tl.constexpr,
     CHANNELS: tl.constexpr,
@@ -1661,16 +1653,16 @@ def _engram_qk_products(
     index = row[:, None] * WIDTH + col[None, :]
     mask = row[:, None] < rows
     k = tl.load(key + index, mask, other=0).to(tl.float32)
-    q = tl.load(query + (row[:, None] * CHANNELS + channel) * WIDTH + col[None, :], mask, other=0).to(tl.float32)
+    q = tl.load(query_ptr + (row[:, None] * CHANNELS + channel) * WIDTH + col[None, :], mask, other=0).to(tl.float32)
     inverse = tl.where(channel < 2, tl.where(channel == 0, inv0, inv1), tl.where(channel == 2, inv2, inv3))
     inv_offset = inverse + row
     ik = tl.load(inv_offset, row < rows, other=0)
     iq = tl.load(inv_offset + rows, row < rows, other=0)
-    kw = tl.load(key_weight + channel * WIDTH + col).to(tl.float32)
-    qw = tl.load(query_weight + channel * WIDTH + col).to(tl.float32)
+    kw = tl.load(key_weight_ptr + channel * WIDTH + col).to(tl.float32)
+    qw = tl.load(query_weight_ptr + channel * WIDTH + col).to(tl.float32)
     nk = ((k * ik[:, None]) * kw[None, :]).to(tl.bfloat16).to(tl.float32)
     nq = ((q * iq[:, None]) * qw[None, :]).to(tl.bfloat16).to(tl.float32)
-    tl.store(output + channel * rows * WIDTH + index, (nk * nq).to(tl.bfloat16), mask)
+    tl.store(output_ptr + channel * rows * WIDTH + index, (nk * nq).to(tl.bfloat16), mask)
 
 
 def engram_batched_dots(keys, query, key_weight, query_weight):

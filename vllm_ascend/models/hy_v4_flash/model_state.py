@@ -9,7 +9,6 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.logger import logger as graph_logger
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
-from vllm.triton_utils import triton
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
@@ -18,15 +17,16 @@ from vllm_ascend.models.hy_v4_flash.config import uses_decode_fusions, uses_eage
 from vllm_ascend.models.hy_v4_flash.rope import Hy4PrefillRopeState
 from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass import validate_backend as validate_catlass_backend
 from vllm_ascend.ops.cpu.hy4_engram_lookup import _lookup_library
-from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
+from vllm_ascend.ops.triton.engram_lookback import gather_engram_lookback
 from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import (
     pack_engram_row_hashes,
     scatter_engram_rows,
     try_gather_decode_engram_rows,
 )
-from vllm_ascend.ops.triton.hy_v4_flash.prepare import _fused_engram_hash_kernel as _fused_engram_hash_kernel
 from vllm_ascend.ops.triton.hy_v4_flash.prepare import (
-    _target_embedding_prepare_kernel as _target_embedding_prepare_kernel,
+    MAX_FUSED_QUERY_LEN,
+    fused_engram_hashes,
+    prepare_target_embeddings,
 )
 from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding
 from vllm_ascend.utils import lmhead_tp_enable
@@ -37,118 +37,6 @@ from .attention_metadata import flash_metadata_batch
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
-
-
-MAX_FUSED_QUERY_LEN = 6
-
-
-def fused_engram_hashes(
-    input_ids,
-    query_start_loc,
-    idx_mapping,
-    num_computed_tokens,
-    all_token_ids,
-    token_map,
-    multipliers,
-    primes,
-    offsets,
-    pad_id,
-    pad_token_id,
-    visual_ids,
-    output,
-    *,
-    num_reqs=None,
-    max_query_len=MAX_FUSED_QUERY_LEN,
-    rope_state=None,
-    prefill_lens=None,
-    packed_output=None,
-):
-    """Write integer-exact hashes including -1 padding in one kernel launch.
-
-    All tensor inputs are NPU tensors. max_query_len is a host-side upper bound,
-    not a device reduction; caller must ensure it covers the batch's query size.
-    Output may be a noncontiguous slice of a larger capacity allocation.
-    """
-    nreq = idx_mapping.numel() if num_reqs is None else num_reqs
-    layers, ntok, total_heads = output.shape
-    depth = multipliers.shape[1] - 1
-    if depth < 1 or primes.shape != (layers, depth, total_heads // depth):
-        raise ValueError("Invalid Engram prime/head shape")
-    if total_heads % depth or output.dtype != torch.int32:
-        raise ValueError("Expected flattened int32 Engram heads")
-    if query_start_loc.numel() < nreq + 1 or idx_mapping.numel() < nreq:
-        raise ValueError("Insufficient request metadata")
-    if max_query_len < 1 or token_map.numel() < 1:
-        raise ValueError("Empty token map or invalid query bound")
-    if not all(
-        t.is_contiguous()
-        for t in (input_ids, query_start_loc, idx_mapping, num_computed_tokens, token_map, multipliers, primes, offsets)
-    ):
-        raise ValueError("Engram metadata must be contiguous")
-    if all_token_ids.stride(1) != 1:
-        raise ValueError("Token histories need contiguous rows")
-    if packed_output is not None and (
-        packed_output.shape != output.shape
-        or packed_output.dtype != output.dtype
-        or packed_output.device != output.device
-        or not packed_output.is_contiguous()
-    ):
-        raise ValueError("Packed hash destination must match shape/dtype/device and be contiguous")
-    if layers == 0 or ntok == 0:
-        return output
-    linear = None
-    if rope_state is not None:
-        if prefill_lens is None or not prefill_lens.is_contiguous():
-            raise ValueError("RoPE fusion needs contiguous device prefill lengths")
-        positions = rope_state.positions
-        prefill = rope_state.prefill_positions.gpu
-        delta = rope_state.prefill_delta.gpu
-        linear = getattr(rope_state, "prefill_linear", None)
-        if positions.stride(1) != 1 or not prefill.is_contiguous() or not delta.is_contiguous():
-            raise ValueError("Unsupported RoPE buffer strides")
-        dims, pos_stride, prefill_stride = rope_state.num_dims, positions.stride(0), rope_state.max_model_len
-    else:
-        positions = prefill = delta = prefill_lens = input_ids
-        dims, pos_stride, prefill_stride = 0, 0, 0
-    _fused_engram_hash_kernel[(layers, nreq + 1)](
-        input_ids,
-        query_start_loc,
-        idx_mapping,
-        num_computed_tokens,
-        all_token_ids,
-        token_map,
-        multipliers,
-        primes,
-        offsets,
-        output,
-        positions,
-        prefill,
-        delta,
-        linear.gpu if linear is not None else None,
-        prefill_lens,
-        output if packed_output is None else packed_output,
-        all_token_ids.stride(0),
-        *output.stride(),
-        nreq,
-        ntok,
-        token_map.numel(),
-        depth,
-        total_heads // depth,
-        total_heads,
-        max_query_len,
-        pad_id,
-        pad_token_id,
-        tuple(visual_ids),
-        triton.next_power_of_2(max_query_len * total_heads),
-        triton.next_power_of_2(ntok * total_heads),
-        rope_state is not None,
-        triton.next_power_of_2(max_query_len),
-        dims,
-        pos_stride,
-        prefill_stride,
-        packed_output is not None,
-    )
-    return output
 
 
 def _supports_fused_query_lengths(input_batch):
@@ -218,17 +106,7 @@ def try_prepare_target_embeddings(state, scheduled_encoder_inputs, input_batch, 
     setter = getattr(state.model, "set_embedding_num_tokens_padded", None)
     if setter is not None:
         setter(input_batch.num_tokens_after_padding)
-    if ids.numel():
-        _target_embedding_prepare_kernel[(ids.numel(), triton.cdiv(output.shape[1], 256))](
-            ids,
-            embedding.weight,
-            output,
-            ids.stride(0),
-            *embedding.weight.stride(),
-            *output.stride(),
-            output.shape[1],
-            256,
-        )
+    prepare_target_embeddings(ids, embedding.weight, output)
     return output[: input_batch.num_tokens_after_padding]
 
 
@@ -758,16 +636,7 @@ class FlashModelState(AscendModelState):
             history.fill_(-1)
         elif input_batch.num_reqs:
             all_token_ids = req_states.all_token_ids.gpu
-            _gather_lookback_kernel[(input_batch.num_reqs,)](
-                history,
-                input_batch.idx_mapping,
-                req_states.num_computed_tokens.gpu,
-                all_token_ids,
-                all_token_ids.stride(0),
-                input_batch.num_reqs,
-                DEPTH=depth,
-                BLOCK_DEPTH=triton.next_power_of_2(depth),
-            )
+            gather_engram_lookback(history, input_batch.idx_mapping, req_states.num_computed_tokens.gpu, all_token_ids)
         if self._graph_decode:
             num_tokens = input_batch.num_tokens_after_padding
             inputs = self.prepare_engram_dummy_inputs(input_batch.num_reqs_after_padding, num_tokens)

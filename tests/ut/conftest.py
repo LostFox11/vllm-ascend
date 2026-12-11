@@ -27,6 +27,7 @@ run on CPU via mocks.
 """
 
 import importlib.util
+import os
 import subprocess
 import sys
 import types
@@ -39,7 +40,10 @@ try:
 except (subprocess.CalledProcessError, FileNotFoundError):
     _npu_available = False
 
+_cpu_triton_runtime = None
 if not _npu_available:
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        _cpu_triton_runtime = importlib.import_module("triton.runtime")
     triton_runtime = MagicMock()
     triton_runtime.driver.active.utils.get_device_properties.return_value = {
         "num_aic": 8,
@@ -211,7 +215,18 @@ if not _npu_available:
     _vllm_torch_utils.PIN_MEMORY = False
     _vllm_v1_utils.PIN_MEMORY = False
 
-import pytest
+import pytest  # noqa: E402 -- install device mocks before test-module imports.
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_configure(config):
+    """Retain device mocks while allowing opt-in real CPU Triton interpretation."""
+    if _cpu_triton_runtime is not None:
+        import triton
+
+        sys.modules["triton.runtime"] = _cpu_triton_runtime
+        triton.runtime = _cpu_triton_runtime
+
 
 mooncake_engine = types.ModuleType("mooncake.engine")
 mooncake_engine.__spec__ = importlib.util.spec_from_loader("mooncake.engine", loader=None)

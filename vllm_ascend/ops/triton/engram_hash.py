@@ -5,6 +5,21 @@
 from vllm.triton_utils import tl, triton
 
 
+@triton.jit
+def update_ngram_hash(rolling, token, multiplier):
+    """Keep the signed INT64 XOR/multiply order used by Engram models."""
+    return rolling ^ (token * multiplier)
+
+
+@triton.jit
+def bucket_ngram_hash(rolling, prime, offset, FLOOR_REMAINDER: tl.constexpr = False):
+    """Select truncating or floor remainder without changing the caller's policy."""
+    remainder = rolling % prime
+    if FLOOR_REMAINDER:
+        remainder = tl.where(remainder < 0, remainder + prime, remainder)
+    return remainder + offset
+
+
 @triton.jit(do_not_specialize=["num_tokens", "num_query_rows"])
 def _engram_req_index_kernel(
     query_start_loc,
@@ -169,13 +184,13 @@ def _hash_ids_kernel(
         blocked |= (lookback < 0) | (source == dead_id)
         value = tl.where(blocked, pad_id, source)
         multiplier = tl.load(multipliers + layer * MAX_NGRAM + shift)
-        rolling ^= value * multiplier
+        rolling = update_ngram_hash(rolling, value, multiplier)
         if shift > 0:
             col = (shift - 1) * num_heads + head
             param_offset = layer * (MAX_NGRAM - 1) * num_heads + col
             prime = tl.load(primes + param_offset, head < num_heads, other=1)
             offset = tl.load(offsets + param_offset, head < num_heads, other=0)
-            hashed = rolling[:, None] % prime[None, :] + offset[None, :]
+            hashed = bucket_ngram_hash(rolling[:, None], prime[None, :], offset[None, :])
             if LAYER_FIRST:
                 out_offset = (layer * num_tokens + token.to(tl.int64))[:, None] * ((MAX_NGRAM - 1) * num_heads) + col[
                     None, :
@@ -185,3 +200,12 @@ def _hash_ids_kernel(
                     None, :
                 ]
             tl.store(output + out_offset, hashed, valid[:, None] & (head < num_heads))
+
+
+def prepare_engram_request_indices(starts, output, num_tokens, num_reqs, *, block_size=32):
+    """Write request indices into caller-owned output; empty chunks are skipped."""
+    if num_tokens:
+        _engram_req_index_kernel[(triton.cdiv(num_tokens, block_size),)](
+            starts, output, num_tokens, num_reqs, starts.stride(0), BLOCK_T=block_size
+        )
+    return output

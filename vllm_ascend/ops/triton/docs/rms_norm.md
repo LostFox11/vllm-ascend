@@ -70,3 +70,7 @@ The test guards the 1:1 wrapper against an fp32 CPU golden (`x · rsqrt(mean(x²
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_batch_invariant_ops.py -k rms_norm_kernel
 ```
+
+## Shared RMS device helper
+
+`rms_inverse(value, epsilon, WIDTH, AXIS=-1, SCALE_MEAN=False, CORRECT_RECIPROCAL=False)` is inlined by the existing public Q-RMS kernel and HY4 lookup/draft kernels. It preserves the original reduction axis and division versus reciprocal multiplication. The optional corrected-reciprocal branch computes sqrt, reciprocal and two explicit FMAs for CANN-compatible HY4 normalization; it does not replace that path with rsqrt. These flags are fixed at each call site, not new serving options. Existing kernel warmup registration and compiler options are unchanged.

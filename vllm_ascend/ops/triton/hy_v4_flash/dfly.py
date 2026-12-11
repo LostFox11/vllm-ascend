@@ -8,6 +8,7 @@ from vllm.triton_utils import tl, triton
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import c8_sparse_attention
+from vllm_ascend.ops.triton.rms_norm import rms_inverse
 
 FP8 = torch.float8_e4m3fn
 
@@ -18,39 +19,39 @@ RESIDUAL_BLOCK = 1024
 
 @triton.jit
 def _compact_c8_indices_kernel(
-    selected,
-    order,
-    indices,
-    lengths,
-    active,
-    queries: tl.constexpr,
-    candidates: tl.constexpr,
-    block: tl.constexpr,
-    share_history: tl.constexpr,
+    selected_ptr,
+    order_ptr,
+    indices_ptr,
+    lengths_ptr,
+    active_ptr,
+    QUERIES: tl.constexpr,
+    CANDIDATES: tl.constexpr,
+    BLOCK: tl.constexpr,
+    SHARE_HISTORY: tl.constexpr,
 ):
     row = tl.program_id(0)
-    col = tl.arange(0, block)
-    live = col < candidates
-    selected_row = row * queries + queries - 1 if share_history else row
-    valid = live & (tl.load(selected + selected_row * candidates + col, live, -1) >= 0)
+    col = tl.arange(0, BLOCK)
+    live = col < CANDIDATES
+    selected_row = row * QUERIES + QUERIES - 1 if SHARE_HISTORY else row
+    valid = live & (tl.load(selected_ptr + selected_row * CANDIDATES + col, live, -1) >= 0)
     rank = tl.cumsum(valid.to(tl.int32), 0) - 1
     count = tl.sum(valid.to(tl.int32), 0)
     # Select complete C8 rows from flattened [batch, candidates, row_bytes].
-    base = (row if share_history else row // queries) * candidates
-    tl.store(order + row * candidates + rank, base + col, valid)
-    tl.store(order + row * candidates + col, base, live & (col >= count))
+    base = (row if SHARE_HISTORY else row // QUERIES) * CANDIDATES
+    tl.store(order_ptr + row * CANDIDATES + rank, base + col, valid)
+    tl.store(order_ptr + row * CANDIDATES + col, base, live & (col >= count))
     # The final query contains the history followed by the entire causal block.
     # Earlier queries use shorter prefixes of that same packed row.
-    first = row * queries if share_history else row
-    num_queries: tl.constexpr = queries if share_history else 1
-    history_count = tl.maximum(count - queries, 0) if share_history else count
-    for query in tl.static_range(num_queries):
+    first = row * QUERIES if SHARE_HISTORY else row
+    NUM_QUERIES: tl.constexpr = QUERIES if SHARE_HISTORY else 1
+    history_count = tl.maximum(count - QUERIES, 0) if SHARE_HISTORY else count
+    for query in tl.static_range(NUM_QUERIES):
         query_count = tl.minimum(history_count + query + 1, count)
         output = first + query
         native_index = tl.where(col < tl.maximum(query_count, 1), col, -1)
-        tl.store(indices + output * candidates + col, native_index, live)
-        tl.store(lengths + output, tl.maximum(query_count, 1))
-        tl.store(active + output, query_count > 0)
+        tl.store(indices_ptr + output * CANDIDATES + col, native_index, live)
+        tl.store(lengths_ptr + output, tl.maximum(query_count, 1))
+        tl.store(active_ptr + output, query_count > 0)
 
 
 def compact_draft_c8_rows(rows, selected, *, share_history=False):
@@ -80,59 +81,59 @@ def compact_draft_c8_rows(rows, selected, *, share_history=False):
 
 @triton.jit
 def _dual_rms_concat_kernel(
-    a,
-    b,
-    wa,
-    wb,
-    out,
-    a_stride: tl.constexpr,
-    b_stride: tl.constexpr,
-    a_col: tl.constexpr,
-    b_col: tl.constexpr,
-    width: tl.constexpr,
-    eps_a: tl.constexpr,
-    eps_b: tl.constexpr,
-    block: tl.constexpr,
+    a_ptr,
+    b_ptr,
+    wa_ptr,
+    wb_ptr,
+    out_ptr,
+    A_STRIDE: tl.constexpr,
+    B_STRIDE: tl.constexpr,
+    A_COL: tl.constexpr,
+    B_COL: tl.constexpr,
+    WIDTH: tl.constexpr,
+    EPS_A: tl.constexpr,
+    EPS_B: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
     side = tl.program_id(1)
-    col = tl.arange(0, block)
+    col = tl.arange(0, BLOCK)
     if side == 0:
-        x = tl.load(a + row * a_stride + col * a_col, col < width, 0).to(tl.float32)
-        weight = tl.load(wa + col, col < width, 0).to(tl.float32)
-        inverse = tl.rsqrt(tl.sum(x * x, 0) / width + eps_a)
+        x = tl.load(a_ptr + row * A_STRIDE + col * A_COL, col < WIDTH, 0).to(tl.float32)
+        weight = tl.load(wa_ptr + col, col < WIDTH, 0).to(tl.float32)
+        inverse = rms_inverse(x, EPS_A, WIDTH, AXIS=0)
     else:
-        x = tl.load(b + row * b_stride + col * b_col, col < width, 0).to(tl.float32)
-        weight = tl.load(wb + col, col < width, 0).to(tl.float32)
-        inverse = tl.rsqrt(tl.sum(x * x, 0) / width + eps_b)
+        x = tl.load(b_ptr + row * B_STRIDE + col * B_COL, col < WIDTH, 0).to(tl.float32)
+        weight = tl.load(wb_ptr + col, col < WIDTH, 0).to(tl.float32)
+        inverse = rms_inverse(x, EPS_B, WIDTH, AXIS=0)
     value = (x * inverse) * weight
-    tl.store(out + row * (2 * width) + side * width + col, value, col < width)
+    tl.store(out_ptr + row * (2 * WIDTH) + side * WIDTH + col, value, col < WIDTH)
 
 
 @triton.jit
 def _gated_residual_kernel(
-    anchor,
-    branch,
-    gate,
-    out,
-    count: tl.constexpr,
-    width: tl.constexpr,
-    anchor_row: tl.constexpr,
-    anchor_col: tl.constexpr,
-    branch_row: tl.constexpr,
-    branch_col: tl.constexpr,
-    gate_stride: tl.constexpr,
-    block: tl.constexpr,
+    anchor_ptr,
+    branch_ptr,
+    gate_ptr,
+    out_ptr,
+    COUNT: tl.constexpr,
+    WIDTH: tl.constexpr,
+    ANCHOR_ROW: tl.constexpr,
+    ANCHOR_COL: tl.constexpr,
+    BRANCH_ROW: tl.constexpr,
+    BRANCH_COL: tl.constexpr,
+    GATE_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    index = tl.program_id(0) * block + tl.arange(0, block)
-    live = index < count
-    row = index // width
-    col = index % width
-    x = tl.load(anchor + row * anchor_row + col * anchor_col, live, 0).to(tl.float32)
-    y = tl.load(branch + row * branch_row + col * branch_col, live, 0).to(tl.float32)
-    gain = tl.load(gate + col * gate_stride, live, 0).to(tl.float32)
-    update = (gain * y).to(branch.dtype.element_ty).to(tl.float32)
-    tl.store(out + index, x + update, live)
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    live = index < COUNT
+    row = index // WIDTH
+    col = index % WIDTH
+    x = tl.load(anchor_ptr + row * ANCHOR_ROW + col * ANCHOR_COL, live, 0).to(tl.float32)
+    y = tl.load(branch_ptr + row * BRANCH_ROW + col * BRANCH_COL, live, 0).to(tl.float32)
+    gain = tl.load(gate_ptr + col * GATE_STRIDE, live, 0).to(tl.float32)
+    update = (gain * y).to(branch_ptr.dtype.element_ty).to(tl.float32)
+    tl.store(out_ptr + index, x + update, live)
 
 
 def dual_rms_concat(a, b, norm_a, norm_b):
@@ -179,30 +180,30 @@ def gated_residual(anchor, branch, gate):
 
 @triton.jit
 def _rounded_add_rms_kernel(
-    hidden,
-    residual,
-    gamma,
-    normalized,
-    updated,
-    width: tl.constexpr,
-    hs0: tl.constexpr,
-    hs1: tl.constexpr,
-    rs0: tl.constexpr,
-    rs1: tl.constexpr,
-    epsilon: tl.constexpr,
-    block: tl.constexpr,
+    hidden_ptr,
+    residual_ptr,
+    gamma_ptr,
+    normalized_ptr,
+    updated_ptr,
+    WIDTH: tl.constexpr,
+    HS0: tl.constexpr,
+    HS1: tl.constexpr,
+    RS0: tl.constexpr,
+    RS1: tl.constexpr,
+    EPSILON: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
-    col = tl.arange(0, block)
-    live = col < width
-    h = tl.load(hidden + row * hs0 + col * hs1, live, 0).to(tl.float32)
-    r = tl.load(residual + row * rs0 + col * rs1, live, 0).to(tl.float32)
-    value = (h + r).to(hidden.dtype.element_ty).to(tl.float32)
+    col = tl.arange(0, BLOCK)
+    live = col < WIDTH
+    h = tl.load(hidden_ptr + row * HS0 + col * HS1, live, 0).to(tl.float32)
+    r = tl.load(residual_ptr + row * RS0 + col * RS1, live, 0).to(tl.float32)
+    value = (h + r).to(hidden_ptr.dtype.element_ty).to(tl.float32)
     value = tl.where(live, value, 0.0)
-    inverse = tl.rsqrt(tl.sum(value * value, 0) / width + epsilon)
-    weight = tl.load(gamma + col, live, 0).to(tl.float32)
-    tl.store(updated + row * width + col, value, live)
-    tl.store(normalized + row * width + col, value * inverse * weight, live)
+    inverse = tl.rsqrt(tl.sum(value * value, 0) / WIDTH + EPSILON)
+    weight = tl.load(gamma_ptr + col, live, 0).to(tl.float32)
+    tl.store(updated_ptr + row * WIDTH + col, value, live)
+    tl.store(normalized_ptr + row * WIDTH + col, value * inverse * weight, live)
 
 
 def rounded_add_rms_norm(hidden, residual, norm):

@@ -119,10 +119,10 @@ _LOGIT_TILE = 512
 
 @triton.jit(do_not_specialize=["rows", "width", "candidate_row_stride"])
 def _build_mla_logits(
-    scores,
-    candidates,
-    sink,
-    logits,
+    scores_ptr,
+    candidates_ptr,
+    sink_ptr,
+    logits_ptr,
     rows,
     width,
     candidate_row_stride,
@@ -150,12 +150,12 @@ def _build_mla_logits(
     is_candidate = live & ~is_sink
 
     candidate_offset = row // HEADS * candidate_row_stride + column * CANDIDATE_COL_STRIDE
-    candidate = tl.load(candidates + candidate_offset, is_candidate, -1)
-    score = tl.load(scores + offsets - row, is_candidate, 0.0)
-    sink_score = tl.load(sink + row % HEADS * SINK_STRIDE, live & is_sink, 0.0)
+    candidate = tl.load(candidates_ptr + candidate_offset, is_candidate, -1)
+    score = tl.load(scores_ptr + offsets - row, is_candidate, 0.0)
+    sink_score = tl.load(sink_ptr + row % HEADS * SINK_STRIDE, live & is_sink, 0.0)
 
     logit = tl.where(candidate >= 0, score * SCALE, float("-inf"))
-    tl.store(logits + offsets, tl.where(is_sink, sink_score, logit), live)
+    tl.store(logits_ptr + offsets, tl.where(is_sink, sink_score, logit), live)
 
 
 def build_mla_logits(scores, candidates, sink, scale):
@@ -189,21 +189,21 @@ _E4M3_MAX_EXPONENT = 8
 
 @triton.jit(do_not_specialize=["num_groups"])
 def _gate_dynamic_mx_quant(
-    value,
-    gate_logits,
-    quantized,
-    scales,
+    value_ptr,
+    gate_logits_ptr,
+    quantized_ptr,
+    scales_ptr,
     num_groups,
     GROUP_SIZE: tl.constexpr,
     GROUPS_PER_PROGRAM: tl.constexpr,
-    E4M3_MAX: tl.constexpr,
-    E4M3_MAX_EXPONENT: tl.constexpr,
+    E4_M3_MAX: tl.constexpr,
+    E4_M3_MAX_EXPONENT: tl.constexpr,
 ):
     group = tl.program_id(0) * GROUPS_PER_PROGRAM + tl.arange(0, GROUPS_PER_PROGRAM)
     valid = group < num_groups
     offset = group[:, None] * GROUP_SIZE + tl.arange(0, GROUP_SIZE)[None, :]
-    value_f32 = tl.load(value + offset, valid[:, None], 0).to(tl.float32)
-    logits = tl.load(gate_logits + offset, valid[:, None], 0).to(tl.float32)
+    value_f32 = tl.load(value_ptr + offset, valid[:, None], 0).to(tl.float32)
+    logits = tl.load(gate_logits_ptr + offset, valid[:, None], 0).to(tl.float32)
     # Preserve the two BF16 outputs of the unfused sigmoid and multiplication.
     gate = (1.0 / (1.0 + tl.exp(-logits))).to(tl.bfloat16)
     product = (value_f32 * gate.to(tl.float32)).to(tl.bfloat16)
@@ -212,17 +212,17 @@ def _gate_dynamic_mx_quant(
     exponent = (bits & 0x7F80) >> 7
     group_exponent = tl.max(exponent, axis=1)
     nonfinite = group_exponent == 255
-    scale = tl.maximum(group_exponent - E4M3_MAX_EXPONENT, 0)
+    scale = tl.maximum(group_exponent - E4_M3_MAX_EXPONENT, 0)
     reciprocal = ((254 - scale) << 23).to(tl.float32, bitcast=True)
     scaled = product.to(tl.float32) * reciprocal[:, None]
-    clipped = tl.minimum(tl.maximum(scaled, -E4M3_MAX), E4M3_MAX)
+    clipped = tl.minimum(tl.maximum(scaled, -E4_M3_MAX), E4_M3_MAX)
     fp8 = tl.cast(clipped, tl.float8e4nv, fp_downcast_rounding="rtne")
     # CANN preserves signed zero for tiny groups, and emits all-zero payload
     # with an E8M0 NaN scale when a group contains any nonfinite value.
     signed_zero = (bits >> 8) & 0x80
     codes = tl.where(scale[:, None] == 0, signed_zero, fp8.to(tl.uint8, bitcast=True))
-    tl.store(quantized + offset, tl.where(nonfinite[:, None], 0, codes), valid[:, None])
-    tl.store(scales + group, tl.where(nonfinite, 255, scale), valid)
+    tl.store(quantized_ptr + offset, tl.where(nonfinite[:, None], 0, codes), valid[:, None])
+    tl.store(scales_ptr + group, tl.where(nonfinite, 255, scale), valid)
 
 
 def gate_dynamic_mx_quant(value: torch.Tensor, gate_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -258,9 +258,9 @@ _EXPAND_TILE = 512
 
 @triton.jit(do_not_specialize=["rows"])
 def _expand_decode_candidates(
-    groups,
-    visible,
-    output,
+    groups_ptr,
+    visible_ptr,
+    output_ptr,
     rows,
     TILE: tl.constexpr,
     RATIO: tl.constexpr,
@@ -273,13 +273,13 @@ def _expand_decode_candidates(
     group = column // RATIO
     lane = column % RATIO
     live = row < rows
-    position = tl.load(visible + row, live, other=-1).to(tl.int64)
+    position = tl.load(visible_ptr + row, live, other=-1).to(tl.int64)
     cutoff = position >> 2
-    selected = tl.load(groups + row * BUDGET + group, live & (group < BUDGET), other=-1).to(tl.int64)
+    selected = tl.load(groups_ptr + row * BUDGET + group, live & (group < BUDGET), other=-1).to(tl.int64)
     history = tl.where((selected >= 0) & (selected < cutoff), selected * RATIO + lane, -1)
     tail = cutoff * RATIO + lane
     candidate = tl.where(group < BUDGET, history, tl.where(tail <= position, tail, -1))
-    tl.store(output + index, candidate, live)
+    tl.store(output_ptr + index, candidate, live)
 
 
 def expand_decode_candidates(groups, visible):
@@ -505,26 +505,26 @@ def sparse_lengths(num_pages, queries, length, device):
 
 @triton.jit
 def _split_rope_projection(
-    projection, main, rotary, rows, program, MAIN: tl.constexpr, ROPE: tl.constexpr, BLOCK: tl.constexpr
+    projection_ptr, main_ptr, rotary_ptr, rows, program, MAIN: tl.constexpr, ROPE: tl.constexpr, BLOCK: tl.constexpr
 ):
     row = program * BLOCK + tl.arange(0, BLOCK)
     a = tl.arange(0, triton.next_power_of_2(MAIN))
     b = tl.arange(0, ROPE)
     base = row[:, None] * (MAIN + ROPE)
-    first = tl.load(projection + base + a[None, :], (row[:, None] < rows) & (a[None, :] < MAIN), other=0)
-    second = tl.load(projection + base + MAIN + b[None, :], row[:, None] < rows, other=0)
-    tl.store(main + row[:, None] * MAIN + a[None, :], first, (row[:, None] < rows) & (a[None, :] < MAIN))
-    tl.store(rotary + row[:, None] * ROPE + b[None, :], second, row[:, None] < rows)
+    first = tl.load(projection_ptr + base + a[None, :], (row[:, None] < rows) & (a[None, :] < MAIN), other=0)
+    second = tl.load(projection_ptr + base + MAIN + b[None, :], row[:, None] < rows, other=0)
+    tl.store(main_ptr + row[:, None] * MAIN + a[None, :], first, (row[:, None] < rows) & (a[None, :] < MAIN))
+    tl.store(rotary_ptr + row[:, None] * ROPE + b[None, :], second, row[:, None] < rows)
 
 
 @triton.jit(do_not_specialize=["rows", "q_programs"])
 def _pack_attention_projections(
-    q,
-    kv,
-    q_nope,
-    q_pe,
-    kv_latent,
-    k_pe,
+    q_ptr,
+    kv_ptr,
+    q_nope_ptr,
+    q_pe_ptr,
+    kv_latent_ptr,
+    k_pe_ptr,
     rows,
     q_programs,
     HEADS: tl.constexpr,
@@ -536,9 +536,9 @@ def _pack_attention_projections(
 ):
     program = tl.program_id(0)
     if program < q_programs:
-        _split_rope_projection(q, q_nope, q_pe, rows * HEADS, program, NOPE, ROPE, Q_TILE)
+        _split_rope_projection(q_ptr, q_nope_ptr, q_pe_ptr, rows * HEADS, program, NOPE, ROPE, Q_TILE)
     else:
-        _split_rope_projection(kv, kv_latent, k_pe, rows, program - q_programs, LATENT, ROPE, KV_TILE)
+        _split_rope_projection(kv_ptr, kv_latent_ptr, k_pe_ptr, rows, program - q_programs, LATENT, ROPE, KV_TILE)
 
 
 def pack_attention_projections(query, kv, rope_dim):
@@ -635,40 +635,40 @@ def attend_early(query, packed, selected, seq_len, sink, scale):
 # Sequence length and head strides may change with every prefill chunk.
 @triton.jit(do_not_specialize=["tokens", "max_head_stride", "sum_head_stride", "context_head_stride"])
 def _sink_correct_into(
-    context,
-    row_max,
-    row_sum,
-    sink,
-    output,
+    context_ptr,
+    row_max_ptr,
+    row_sum_ptr,
+    sink_ptr,
+    output_ptr,
     tokens,
-    first_head: tl.constexpr,
-    context_token_stride: tl.constexpr,
+    FIRST_HEAD: tl.constexpr,
+    CONTEXT_TOKEN_STRIDE: tl.constexpr,
     context_head_stride,
-    context_value_stride: tl.constexpr,
+    CONTEXT_VALUE_STRIDE: tl.constexpr,
     max_head_stride,
-    max_token_stride: tl.constexpr,
+    MAX_TOKEN_STRIDE: tl.constexpr,
     sum_head_stride,
-    sum_token_stride: tl.constexpr,
-    sink_stride: tl.constexpr,
-    output_heads: tl.constexpr,
-    value_dim: tl.constexpr,
-    tile_rows: tl.constexpr,
+    SUM_TOKEN_STRIDE: tl.constexpr,
+    SINK_STRIDE: tl.constexpr,
+    OUTPUT_HEADS: tl.constexpr,
+    VALUE_DIM: tl.constexpr,
+    TILE_ROWS: tl.constexpr,
 ):
-    token = tl.program_id(0) * tile_rows + tl.arange(0, tile_rows)
+    token = tl.program_id(0) * TILE_ROWS + tl.arange(0, TILE_ROWS)
     head = tl.program_id(1)
     active = token < tokens
-    channel = tl.arange(0, value_dim)
-    maximum = tl.load(row_max + head * max_head_stride + token * max_token_stride, active, other=0)
-    denominator = tl.load(row_sum + head * sum_head_stride + token * sum_token_stride, active, other=1)
-    bias = tl.load(sink + (first_head + head) * sink_stride)
+    channel = tl.arange(0, VALUE_DIM)
+    maximum = tl.load(row_max_ptr + head * max_head_stride + token * MAX_TOKEN_STRIDE, active, other=0)
+    denominator = tl.load(row_sum_ptr + head * sum_head_stride + token * SUM_TOKEN_STRIDE, active, other=1)
+    bias = tl.load(sink_ptr + (FIRST_HEAD + head) * SINK_STRIDE)
     # The learned sink has zero value and contributes only to the softmax denominator.
     weight = tl.sigmoid(maximum + tl.log(denominator) - bias)
-    source = token * context_token_stride + head * context_head_stride
-    value = tl.load(context + source[:, None] + channel[None, :] * context_value_stride, active[:, None], other=0).to(
-        tl.float32
-    )
-    destination = (token * output_heads + first_head + head) * value_dim
-    tl.store(output + destination[:, None] + channel[None, :], value * weight[:, None], active[:, None])
+    source = token * CONTEXT_TOKEN_STRIDE + head * context_head_stride
+    value = tl.load(
+        context_ptr + source[:, None] + channel[None, :] * CONTEXT_VALUE_STRIDE, active[:, None], other=0
+    ).to(tl.float32)
+    destination = (token * OUTPUT_HEADS + FIRST_HEAD + head) * VALUE_DIM
+    tl.store(output_ptr + destination[:, None] + channel[None, :], value * weight[:, None], active[:, None])
 
 
 def _write_window_output(context, row_max, row_sum, sink, output, first_head):
@@ -1023,11 +1023,11 @@ class PrefillAttentionOps:
 
 @triton.jit
 def _prepare_indexpool_geometry(
-    visible,
-    used,
-    residual,
-    cutoff,
-    offsets,
+    visible_ptr,
+    used_ptr,
+    residual_ptr,
+    cutoff_ptr,
+    offsets_ptr,
     ROWS: tl.constexpr,
     STRIDE: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -1037,17 +1037,17 @@ def _prepare_indexpool_geometry(
 ):
     lane = tl.arange(0, BLOCK)
     index = tl.program_id(0) * BLOCK + lane
-    position = tl.load(visible + index * STRIDE, index < ROWS, other=0)
+    position = tl.load(visible_ptr + index * STRIDE, index < ROWS, other=0)
     # Arithmetic shift is floor division for signed integers, including -1
     # padding. Keep the original int32 cast BEFORE the used-length clamp.
     quotient = position >> LOG2_RATIO
-    tl.store(cutoff + index, quotient, index < ROWS)
+    tl.store(cutoff_ptr + index, quotient, index < ROWS)
     if tl.program_id(0) == 0:
-        last_position = tl.load(visible + (ROWS - 1) * STRIDE)
+        last_position = tl.load(visible_ptr + (ROWS - 1) * STRIDE)
         last_cutoff = (last_position >> LOG2_RATIO).to(tl.int32)
-        tl.store(used, tl.maximum(last_cutoff, MIN_USED))
-        tl.store(residual, (last_position & (RATIO - 1)).to(tl.int32))
-        tl.store(offsets + lane, lane.to(tl.int64), lane < RATIO)
+        tl.store(used_ptr, tl.maximum(last_cutoff, MIN_USED))
+        tl.store(residual_ptr, (last_position & (RATIO - 1)).to(tl.int32))
+        tl.store(offsets_ptr + lane, lane.to(tl.int64), lane < RATIO)
 
 
 def _indexpool_selection_geometry(visible):
@@ -1086,10 +1086,10 @@ def _indexpool_selection_geometry(visible):
 
 @triton.jit
 def _compact_c8_metadata(
-    selected,
-    lengths,
-    used_lengths,
-    indices,
+    selected_ptr,
+    lengths_ptr,
+    used_lengths_ptr,
+    indices_ptr,
     WIDTH: tl.constexpr,
     ROW_STRIDE: tl.constexpr,
     COLUMN_STRIDE: tl.constexpr,
@@ -1097,11 +1097,11 @@ def _compact_c8_metadata(
 ):
     row = tl.program_id(0)
     lane = tl.arange(0, BLOCK)
-    position = tl.load(selected + row * ROW_STRIDE + lane * COLUMN_STRIDE, lane < WIDTH, other=-1)
+    position = tl.load(selected_ptr + row * ROW_STRIDE + lane * COLUMN_STRIDE, lane < WIDTH, other=-1)
     length = tl.sum((position >= 0).to(tl.int32), 0)
-    tl.store(lengths + row, length)
-    tl.store(used_lengths + row, tl.maximum(length, 1))
-    tl.store(indices + row * WIDTH + lane, lane, lane < WIDTH)
+    tl.store(lengths_ptr + row, length)
+    tl.store(used_lengths_ptr + row, tl.maximum(length, 1))
+    tl.store(indices_ptr + row * WIDTH + lane, lane, lane < WIDTH)
 
 
 def compact_c8_metadata(selected):
@@ -1124,11 +1124,11 @@ def compact_c8_metadata(selected):
 
 @triton.jit
 def _window_c8_selection(
-    logical,
-    selected,
-    lengths,
-    used_lengths,
-    indices,
+    logical_ptr,
+    selected_ptr,
+    lengths_ptr,
+    used_lengths_ptr,
+    indices_ptr,
     QUERIES: tl.constexpr,
     ROW_STRIDE: tl.constexpr,
     COLUMN_STRIDE: tl.constexpr,
@@ -1137,14 +1137,14 @@ def _window_c8_selection(
 ):
     row = tl.program_id(0)
     lane = tl.arange(0, BLOCK)
-    position = tl.load(logical + row // QUERIES * ROW_STRIDE + row % QUERIES * COLUMN_STRIDE).to(tl.int64)
+    position = tl.load(logical_ptr + row // QUERIES * ROW_STRIDE + row % QUERIES * COLUMN_STRIDE).to(tl.int64)
     length = tl.minimum(tl.maximum(position + 1, 0), WINDOW).to(tl.int32)
     start = tl.maximum(position + 1 - WINDOW, 0)
     value = tl.where(lane < length, start + lane, -1)
-    tl.store(selected + row * WINDOW + lane, value, lane < WINDOW)
-    tl.store(indices + row * WINDOW + lane, lane, lane < WINDOW)
-    tl.store(lengths + row, length)
-    tl.store(used_lengths + row, tl.maximum(length, 1))
+    tl.store(selected_ptr + row * WINDOW + lane, value, lane < WINDOW)
+    tl.store(indices_ptr + row * WINDOW + lane, lane, lane < WINDOW)
+    tl.store(lengths_ptr + row, length)
+    tl.store(used_lengths_ptr + row, tl.maximum(length, 1))
 
 
 def window_c8_selection(logical, window):

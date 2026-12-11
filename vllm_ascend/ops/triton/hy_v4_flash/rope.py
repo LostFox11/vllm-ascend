@@ -5,18 +5,20 @@ from functools import lru_cache
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.rope import rotate_pair_component
+
 
 @triton.jit
-def has_prefill_rope_row(linear, req, is_prefill):
-    if linear is not None:
-        is_prefill = is_prefill & (tl.load(linear + req) == 0)
+def has_prefill_rope_row(linear_ptr, req, is_prefill):
+    if linear_ptr is not None:
+        is_prefill = is_prefill & (tl.load(linear_ptr + req) == 0)
     return is_prefill
 
 
 @triton.jit
-def prefill_rope_position(row, absolute, delta, mask, use_table):
+def prefill_rope_position(row_ptr, absolute, delta, mask, use_table):
     if use_table:
-        pos = tl.load(row + tl.maximum(absolute, 0), mask=mask, other=0).to(tl.int64)
+        pos = tl.load(row_ptr + tl.maximum(absolute, 0), mask=mask, other=0).to(tl.int64)
     else:
         pos = absolute.to(tl.int64) + delta
     return pos
@@ -24,42 +26,42 @@ def prefill_rope_position(row, absolute, delta, mask, use_table):
 
 @triton.jit
 def _prepare_hy4_rope_positions(
-    positions,
-    table,
-    deltas,
-    linear,
-    mapping,
-    starts,
-    prefill_lens,
-    input_positions,
+    positions_ptr,
+    table_ptr,
+    deltas_ptr,
+    linear_ptr,
+    mapping_ptr,
+    starts_ptr,
+    prefill_lens_ptr,
+    input_positions_ptr,
     DIMS: tl.constexpr,
     STRIDE: tl.constexpr,
     ROW: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     batch = tl.program_id(0)
-    req = tl.load(mapping + batch)
-    first = tl.load(starts + batch)
-    end = tl.load(starts + batch + 1)
-    first_position = tl.load(input_positions + first, mask=first < end, other=0)
-    delta = tl.load(deltas + req)
-    use_table = has_prefill_rope_row(linear, req, first_position < tl.load(prefill_lens + req))
-    row = table + req.to(tl.int64) * DIMS * ROW
+    req = tl.load(mapping_ptr + batch)
+    first = tl.load(starts_ptr + batch)
+    end = tl.load(starts_ptr + batch + 1)
+    first_position = tl.load(input_positions_ptr + first, mask=first < end, other=0)
+    delta = tl.load(deltas_ptr + req)
+    use_table = has_prefill_rope_row(linear_ptr, req, first_position < tl.load(prefill_lens_ptr + req))
+    row = table_ptr + req.to(tl.int64) * DIMS * ROW
     for offset in range(0, end - first, BLOCK):
         lane = offset + tl.arange(0, BLOCK)
         mask = first + lane < end
-        absolute = tl.load(input_positions + first + lane, mask=mask, other=0)
+        absolute = tl.load(input_positions_ptr + first + lane, mask=mask, other=0)
         for dim in tl.static_range(DIMS):
             pos = prefill_rope_position(row + dim * ROW, absolute, delta, mask, use_table)
-            tl.store(positions + dim * STRIDE + first + lane, pos, mask)
+            tl.store(positions_ptr + dim * STRIDE + first + lane, pos, mask)
 
 
 @triton.jit(do_not_specialize=["rows"])
 def _gather_mrope_factors(
-    cache,
-    positions,
-    cosine,
-    sine,
+    cache_ptr,
+    positions_ptr,
+    cosine_ptr,
+    sine_ptr,
     rows,
     POS_SIZE: tl.constexpr,
     POS_AXIS: tl.constexpr,
@@ -74,14 +76,14 @@ def _gather_mrope_factors(
     hbits = tl.full((), HEIGHT_BITS, tl.uint32)
     wbits = tl.full((), WIDTH_BITS, tl.uint32)
     axis = ((hbits >> channel) & 1) + 2 * ((wbits >> channel) & 1)
-    position = tl.load(positions + axis[None, :] * POS_AXIS + row[:, None] * POS_ROW, row[:, None] < rows, other=0)
+    position = tl.load(positions_ptr + axis[None, :] * POS_AXIS + row[:, None] * POS_ROW, row[:, None] < rows, other=0)
     position = tl.where(position < 0, position + POS_SIZE, position).to(tl.int32)
     index = position * 64 + channel[None, :]
-    cos = tl.load(cache + index, row[:, None] < rows, other=0)
-    sin = tl.load(cache + index + 32, row[:, None] < rows, other=0)
+    cos = tl.load(cache_ptr + index, row[:, None] < rows, other=0)
+    sin = tl.load(cache_ptr + index + 32, row[:, None] < rows, other=0)
     offset = row[:, None] * 64 + lane[None, :]
-    tl.store(cosine + offset, cos, row[:, None] < rows)
-    tl.store(sine + offset, sin, row[:, None] < rows)
+    tl.store(cosine_ptr + offset, cos, row[:, None] < rows)
+    tl.store(sine_ptr + offset, sin, row[:, None] < rows)
 
 
 def mrope_channel_bits(section):
@@ -109,41 +111,41 @@ def gather_mrope_factors(cache, positions, channel_bits):
 
 @triton.jit
 def _pack_rope_inputs(
-    even,
-    odd,
-    cos,
-    sin,
-    packed,
-    packed_cos,
-    packed_sin,
+    even_ptr,
+    odd_ptr,
+    cos_ptr,
+    sin_ptr,
+    packed_ptr,
+    packed_cos_ptr,
+    packed_sin_ptr,
     count,
-    heads: tl.constexpr,
-    half: tl.constexpr,
-    even_row: tl.constexpr,
-    even_head: tl.constexpr,
-    even_col: tl.constexpr,
-    odd_row: tl.constexpr,
-    odd_head: tl.constexpr,
-    odd_col: tl.constexpr,
-    cos_row: tl.constexpr,
-    cos_col: tl.constexpr,
-    sin_row: tl.constexpr,
-    sin_col: tl.constexpr,
-    block: tl.constexpr,
+    HEADS: tl.constexpr,
+    HALF: tl.constexpr,
+    EVEN_ROW: tl.constexpr,
+    EVEN_HEAD: tl.constexpr,
+    EVEN_COL: tl.constexpr,
+    ODD_ROW: tl.constexpr,
+    ODD_HEAD: tl.constexpr,
+    ODD_COL: tl.constexpr,
+    COS_ROW: tl.constexpr,
+    COS_COL: tl.constexpr,
+    SIN_ROW: tl.constexpr,
+    SIN_COL: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    i = tl.program_id(0) * block + tl.arange(0, block)
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = i < count
-    col = i % (2 * half)
-    head = (i // (2 * half)) % heads
-    row = i // (heads * 2 * half)
-    lane = col % half
-    a = tl.load(even + row * even_row + head * even_head + lane * even_col, live & (col < half), 0)
-    b = tl.load(odd + row * odd_row + head * odd_head + lane * odd_col, live & (col >= half), 0)
-    tl.store(packed + i, tl.where(col < half, a, b), live)
-    c = tl.load(cos + row * cos_row + lane * cos_col, live & (head == 0), 0)
-    s = tl.load(sin + row * sin_row + lane * sin_col, live & (head == 0), 0)
-    tl.store(packed_cos + row * (2 * half) + col, c, live & (head == 0))
-    tl.store(packed_sin + row * (2 * half) + col, s, live & (head == 0))
+    col = i % (2 * HALF)
+    head = (i // (2 * HALF)) % HEADS
+    row = i // (HEADS * 2 * HALF)
+    lane = col % HALF
+    a = tl.load(even_ptr + row * EVEN_ROW + head * EVEN_HEAD + lane * EVEN_COL, live & (col < HALF), 0)
+    b = tl.load(odd_ptr + row * ODD_ROW + head * ODD_HEAD + lane * ODD_COL, live & (col >= HALF), 0)
+    tl.store(packed_ptr + i, tl.where(col < HALF, a, b), live)
+    c = tl.load(cos_ptr + row * COS_ROW + lane * COS_COL, live & (head == 0), 0)
+    s = tl.load(sin_ptr + row * SIN_ROW + lane * SIN_COL, live & (head == 0), 0)
+    tl.store(packed_cos_ptr + row * (2 * HALF) + col, c, live & (head == 0))
+    tl.store(packed_sin_ptr + row * (2 * HALF) + col, s, live & (head == 0))
 
 
 def pack_rope_inputs(even, odd, cos, sin):
@@ -219,9 +221,9 @@ def _make_factors(positions, theta, rotary_dim, sections, interleaved, stream):
 
 @triton.jit(do_not_specialize=["rows"])
 def _index_pool_rope_phase(
-    positions,
-    frequency,
-    phase,
+    positions_ptr,
+    frequency_ptr,
+    phase_ptr,
     rows,
     ROW_STRIDE: tl.constexpr,
     AXIS_STRIDE: tl.constexpr,
@@ -233,12 +235,12 @@ def _index_pool_rope_phase(
     col = tl.arange(0, 32)
     axis = tl.where((col % 3 == 2) & (col < WIDTH_LIMIT), 2, tl.where((col % 3 == 1) & (col < HEIGHT_LIMIT), 1, 0))
     position = tl.load(
-        positions + row[:, None] * ROW_STRIDE + axis[None, :] * AXIS_STRIDE,
+        positions_ptr + row[:, None] * ROW_STRIDE + axis[None, :] * AXIS_STRIDE,
         row[:, None] < rows,
         other=0,
     ).to(tl.float32)
-    inverse = tl.load(frequency + col)
-    tl.store(phase + row[:, None] * 32 + col[None, :], position * inverse[None, :], row[:, None] < rows)
+    inverse = tl.load(frequency_ptr + col)
+    tl.store(phase_ptr + row[:, None] * 32 + col[None, :], position * inverse[None, :], row[:, None] < rows)
 
 
 def make_indexpool_rope_factors(positions, theta, rotary_dim, sections, interleaved, stream):
@@ -268,64 +270,64 @@ def make_indexpool_rope_factors(positions, theta, rotary_dim, sections, interlea
     return phase.cos(), phase.sin()
 
 
-@triton.jit(do_not_specialize=["Rows", "Start"])
+@triton.jit(do_not_specialize=["rows", "start"])
 def _index_pool_rotate_rows(
-    Vectors,
-    Cos,
-    Sin,
-    Out,
-    Rows,
-    Heads: tl.constexpr,
-    Start,
-    Step: tl.constexpr,
-    Block: tl.constexpr,
-    GroupMap,
-    HistoryCos,
-    HistorySin,
+    vectors_ptr,
+    cos_ptr,
+    sin_ptr,
+    out_ptr,
+    rows,
+    HEADS: tl.constexpr,
+    start,
+    STEP: tl.constexpr,
+    BLOCK: tl.constexpr,
+    group_map_ptr,
+    history_cos_ptr,
+    history_sin_ptr,
     MAPPED: tl.constexpr,
     WITH_HISTORY: tl.constexpr,
-    NormWeight,
-    NormInverse,
+    norm_weight_ptr,
+    norm_inverse_ptr,
     APPLY_NORM: tl.constexpr,
 ):
-    row = tl.program_id(0) * Block + tl.arange(0, Block)
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     col = tl.arange(0, 64)
     angle = tl.arange(0, 32)
     base = row[:, None] * 128
-    mask = row[:, None] < Rows
-    rope = tl.load(Vectors + base + 64 + col[None, :], mask, other=0).to(tl.float32)
+    mask = row[:, None] < rows
+    rope = tl.load(vectors_ptr + base + 64 + col[None, :], mask, other=0).to(tl.float32)
     if APPLY_NORM:
-        inverse = tl.load(NormInverse + row, row < Rows, other=0)
-        rotary_weight = tl.load(NormWeight + 64 + col)
+        inverse = tl.load(norm_inverse_ptr + row, row < rows, other=0)
+        rotary_weight = tl.load(norm_weight_ptr + 64 + col)
         rope = (rope * inverse[:, None]) * rotary_weight[None, :]
         rope = tl.cast(rope, tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
-    even, odd = tl.split(tl.reshape(rope, (Block, 32, 2)))
+    even, odd = tl.split(tl.reshape(rope, (BLOCK, 32, 2)))
     if MAPPED:
-        pos = tl.load(GroupMap + row, row < Rows, other=0)
+        pos = tl.load(group_map_ptr + row, row < rows, other=0)
     else:
-        pos = Start + row // Heads * Step
+        pos = start + row // HEADS * STEP
     offset = pos[:, None] * 32 + angle[None, :]
     if WITH_HISTORY:
         is_history = pos[:, None] < 0
         history_offset = (-1 - pos[:, None]) * 32 + angle[None, :]
-        cos = tl.load(Cos + offset, mask & ~is_history, other=0)
-        sin = tl.load(Sin + offset, mask & ~is_history, other=0)
-        old_cos = tl.load(HistoryCos + history_offset, mask & is_history, other=0)
-        old_sin = tl.load(HistorySin + history_offset, mask & is_history, other=0)
+        cos = tl.load(cos_ptr + offset, mask & ~is_history, other=0)
+        sin = tl.load(sin_ptr + offset, mask & ~is_history, other=0)
+        old_cos = tl.load(history_cos_ptr + history_offset, mask & is_history, other=0)
+        old_sin = tl.load(history_sin_ptr + history_offset, mask & is_history, other=0)
         cos = tl.where(is_history, old_cos, cos)
         sin = tl.where(is_history, old_sin, sin)
     else:
-        cos = tl.load(Cos + offset, mask, other=0)
-        sin = tl.load(Sin + offset, mask, other=0)
-    even_rotated = even * cos - odd * sin
-    odd_rotated = odd * cos + even * sin
-    nope = tl.load(Vectors + base + col[None, :], mask, other=0)
+        cos = tl.load(cos_ptr + offset, mask, other=0)
+        sin = tl.load(sin_ptr + offset, mask, other=0)
+    even_rotated = rotate_pair_component(even, odd, cos, sin)
+    odd_rotated = rotate_pair_component(even, odd, cos, sin, SECOND=True)
+    nope = tl.load(vectors_ptr + base + col[None, :], mask, other=0)
     if APPLY_NORM:
-        nope_weight = tl.load(NormWeight + col)
+        nope_weight = tl.load(norm_weight_ptr + col)
         nope = (nope * inverse[:, None]) * nope_weight[None, :]
-    tl.store(Out + base + col[None, :], nope, mask)
-    tl.store(Out + base + 64 + angle[None, :], even_rotated, mask)
-    tl.store(Out + base + 96 + angle[None, :], odd_rotated, mask)
+    tl.store(out_ptr + base + col[None, :], nope, mask)
+    tl.store(out_ptr + base + 64 + angle[None, :], even_rotated, mask)
+    tl.store(out_ptr + base + 96 + angle[None, :], odd_rotated, mask)
 
 
 def apply_indexpool_rope_factors(
@@ -358,10 +360,10 @@ def apply_indexpool_rope_factors(
 
 @triton.jit
 def _pack_decode_rotary_inputs(
-    query,
-    key,
-    query_out,
-    key_out,
+    query_ptr,
+    key_ptr,
+    query_out_ptr,
+    key_out_ptr,
     ROWS: tl.constexpr,
     HEADS: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -376,18 +378,18 @@ def _pack_decode_rotary_inputs(
     head = tl.program_id(1) * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)
     col = tl.arange(0, WIDTH)
     value = tl.load(
-        query + row * Q_ROW + head[:, None] * Q_HEAD + col[None, :] * Q_COL,
+        query_ptr + row * Q_ROW + head[:, None] * Q_HEAD + col[None, :] * Q_COL,
         head[:, None] < HEADS,
         other=0,
     )
     tl.store(
-        query_out + row * HEADS * WIDTH + head[:, None] * WIDTH + col[None, :],
+        query_out_ptr + row * HEADS * WIDTH + head[:, None] * WIDTH + col[None, :],
         value,
         head[:, None] < HEADS,
     )
     if tl.program_id(1) == 0:
-        key_value = tl.load(key + row * K_ROW + col * K_COL)
-        tl.store(key_out + row * WIDTH + col, key_value)
+        key_value = tl.load(key_ptr + row * K_ROW + col * K_COL)
+        tl.store(key_out_ptr + row * WIDTH + col, key_value)
 
 
 def pack_decode_rotary_inputs(query, key):

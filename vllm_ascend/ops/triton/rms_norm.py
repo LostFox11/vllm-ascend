@@ -13,6 +13,28 @@ from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes
 
 
+@triton.jit
+def rms_inverse(
+    value,
+    epsilon,
+    WIDTH: tl.constexpr,
+    AXIS: tl.constexpr = -1,
+    SCALE_MEAN: tl.constexpr = False,
+    CORRECT_RECIPROCAL: tl.constexpr = False,
+):
+    """Share RMS reduction while retaining the caller's FP32 arithmetic order."""
+    square_sum = tl.sum(value * value, axis=AXIS)
+    if SCALE_MEAN:
+        mean = square_sum * (1.0 / WIDTH)
+    else:
+        mean = square_sum / WIDTH
+    if CORRECT_RECIPROCAL:
+        root = tl.sqrt(mean + epsilon)
+        inverse = 1.0 / root
+        return tl.fma(inverse, tl.fma(-root, inverse, 1.0), inverse)
+    return tl.rsqrt(mean + epsilon)
+
+
 @triton.jit(
     do_not_specialize=[
         "total_batch",
@@ -42,8 +64,8 @@ def triton_rms_kernel(
 
         x = tl.load(hidden_state_ptr + offset_hidden, mask=mask_row)
 
-        variance = tl.sum(x * x, axis=-1) / DIM
-        output = x * tl.rsqrt(variance[:, None] + variance_epsilon)
+        inverse = rms_inverse(x, variance_epsilon, DIM)
+        output = x * inverse[:, None]
 
         tl.store(norm_output_ptr + offset_hidden, output, mask=mask_row)
 

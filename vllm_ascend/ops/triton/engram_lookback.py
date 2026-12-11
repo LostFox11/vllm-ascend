@@ -40,3 +40,21 @@ def _gather_lookback_kernel(
         other=-1,
     )
     tl.store(lookback_ptr + batch_idx * DEPTH + offs, ids, mask=offs < DEPTH)
+
+
+def gather_engram_lookback(output, idx_mapping, num_computed_tokens, all_token_ids, num_reqs=None):
+    """Write request-local history in reverse order, padding missing tokens with -1."""
+    count = output.shape[0] if num_reqs is None else num_reqs
+    depth = output.shape[1]
+    if count and depth:
+        _gather_lookback_kernel[(count,)](
+            output,
+            idx_mapping,
+            num_computed_tokens,
+            all_token_ids,
+            all_token_ids.stride(0),
+            count,
+            DEPTH=depth,
+            BLOCK_DEPTH=triton.next_power_of_2(depth),
+        )
+    return output
