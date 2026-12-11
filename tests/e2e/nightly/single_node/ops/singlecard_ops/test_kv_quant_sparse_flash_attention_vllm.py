@@ -322,6 +322,23 @@ def test_a5_c8_lse(length, count, heads):
     if count == 2048:
         builtin = torch_npu.npu_kv_quant_sparse_flash_attention(**kwargs).cpu().float()
         torch.testing.assert_close(output, builtin, atol=0, rtol=0)
+    if (length, count, heads) == (4096, 2048, 32):
+        # DFly uses BSND queries and explicit sparse indices. Alternate the
+        # output-only and LSE paths on the same stream before synchronizing.
+        kwargs.update(
+            query=kwargs["query"].unsqueeze(1),
+            sparse_indices=kwargs["sparse_indices"].unsqueeze(1),
+            layout_query="BSND",
+            sparse_mode=0,
+        )
+        launches = [(return_lse, _run_custom_op(kwargs, return_lse)) for return_lse in (False, True) * 4]
+        torch.npu.synchronize()
+        expected_lse = torch.logsumexp(scores, -1)
+        for return_lse, (attention, maximum, denominator) in launches:
+            torch.testing.assert_close(attention[0, 0].cpu().float(), reference, atol=1e-3, rtol=1e-2)
+            if return_lse:
+                lse = maximum.cpu() + denominator.cpu().log()
+                torch.testing.assert_close(lse.reshape(-1), expected_lse, atol=1e-5, rtol=1e-5)
 
 
 NOPE_DIM = 512
