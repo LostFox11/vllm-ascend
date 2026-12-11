@@ -163,7 +163,17 @@ configuration rather than the runner input or sampling interface.
 | [quantize_indexer_query.py](quantize_indexer_query.py) | Model/attention primitive or shared utility |
 | [quantize_mxfp4_indexer.py](quantize_mxfp4_indexer.py) | DeepSeek V4.1 [MXFP4 index cache writer](docs/quantize_mxfp4_indexer.md) |
 | [query_gather_prep.py](query_gather_prep.py) | Model/attention primitive or shared utility |
-| [hy_v4_flash/](hy_v4_flash/README.md) | HY4 Flash attention, IndexPool, Engram and input-preparation kernels, relocated without implementation changes. |
+| [hy_v4_flash/attention_ops.py](hy_v4_flash/attention_ops.py) | [HY4 attention preparation and native attention dispatch](docs/hy4_flash_attention_ops.md) |
+| [hy_v4_flash/cache.py](hy_v4_flash/cache.py) | [HY4 packed C8 cache operations](docs/hy4_flash_cache.md) |
+| [hy_v4_flash/indexpool_ops.py](hy_v4_flash/indexpool_ops.py) | [HY4 IndexPool page operations](docs/hy4_flash_indexpool_ops.md) |
+| [hy_v4_flash/engram_kernels.py](hy_v4_flash/engram_kernels.py) | [HY4 Engram hash, lookup and gate operators](docs/hy4_flash_engram_kernels.md) |
+| [hy_v4_flash/ihc.py](hy_v4_flash/ihc.py) | [HY4 HyperConnection operators](docs/hy4_flash_ihc.md) |
+| [hy_v4_flash/rope.py](hy_v4_flash/rope.py) | [HY4 RoPE and IndexPool rotary preparation](docs/hy4_flash_rope.md) |
+| [hy_v4_flash/dfly.py](hy_v4_flash/dfly.py) | [HY4 DFly tensor operations](docs/hy4_flash_dfly.md) |
+| [hy_v4_flash/prepare.py](hy_v4_flash/prepare.py) | [HY4 graph input preparation](docs/hy4_flash_prepare.md) |
+| [hy_v4_flash/window_flash256.py](hy_v4_flash/window_flash256.py) | [HY4 expanded-window native attention adapter](docs/hy4_flash_window_flash256.md) |
+| [vocab_parallel_embedding.py](vocab_parallel_embedding.py) | [Shared vocabulary-shard indices](docs/vocab_parallel_embedding.md) |
+| [local_expert_mask.py](local_expert_mask.py) | [Shared local-expert weight mask](docs/local_expert_mask.md) |
 | [qwen4_exp/gbsa_input_preparation.py](qwen4_exp/gbsa_input_preparation.py) | [QSA group packing, visibility and GBSA inputs](docs/qwen4_exp_qsa_dispatch.md) for the [GBSA model wrapper](../../models/qwen4_exp/gbsa.py) |
 | [qwen4_exp/hc.py](qwen4_exp/hc.py) | HyperConnection glue operators; row-block `gate_mix`, final-injection `combine_final`, and row-wise `combine_norm` are documented in [qwen4_exp_hc_gate_mix.md](docs/qwen4_exp_hc_gate_mix.md), [qwen4_exp_hc_combine_final.md](docs/qwen4_exp_hc_combine_final.md), and [qwen4_exp_hc_combine_norm.md](docs/qwen4_exp_hc_combine_norm.md). |
 | [qwen4_exp/lightning_v2_prepare.py](qwen4_exp/lightning_v2_prepare.py) | Native QSA LightningIndexerV2 input preparation; [operator documentation](docs/prepare_qsa_lightning_v2_inputs.md) |

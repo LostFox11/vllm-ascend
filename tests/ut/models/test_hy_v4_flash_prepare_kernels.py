@@ -5,13 +5,124 @@ import os
 
 import pytest
 import torch
+from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.engram_hash import bucket_ngram_hash, update_ngram_hash
+from vllm_ascend.ops.triton.engram_lookup import gather_bf16_row
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as attention_ops
 from vllm_ascend.ops.triton.hy_v4_flash import cache as cache_ops
+from vllm_ascend.ops.triton.hy_v4_flash import prepare as prepare_ops
 from vllm_ascend.ops.triton.hy_v4_flash.cache import PackedC8KV
+from vllm_ascend.ops.triton.rms_norm import rms_inverse
+from vllm_ascend.ops.triton.rope import rotate_pair_component
 from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
 
 pytestmark = pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="requires CPU Triton interpreter")
+
+
+@triton.jit
+def _shared_hash_reference_kernel(
+    previous_ptr, token_ptr, multiplier_ptr, prime_ptr, offset_ptr, output_ptr, FLOOR: tl.constexpr
+):
+    lane = tl.arange(0, 8)
+    previous = tl.load(previous_ptr + lane)
+    token = tl.load(token_ptr + lane)
+    multiplier = tl.load(multiplier_ptr + lane)
+    prime = tl.load(prime_ptr + lane)
+    offset = tl.load(offset_ptr + lane)
+    rolling = update_ngram_hash(previous, token, multiplier)
+    hashed = bucket_ngram_hash(rolling, prime, offset, FLOOR_REMAINDER=FLOOR)
+    tl.store(output_ptr + lane, hashed)
+
+
+@pytest.mark.parametrize("floor_remainder", [False, True])
+def test_shared_engram_hash_keeps_signed_overflow_and_remainder_policy(floor_remainder):
+    previous = torch.tensor([0, -1, 17, -91, 2**62, -(2**62), 2**63 - 1, -(2**63)])
+    token = torch.tensor([1, 2, -3, 7, 11, -13, 17, 19])
+    multiplier = torch.tensor([2**62 + 1, -(2**62) + 1, 31, -37, 41, 43, -47, 53])
+    prime = torch.tensor([3, 5, 7, 11, 13, 17, 19, 23])
+    offset = torch.arange(8, dtype=torch.int64) * 100
+    actual = torch.empty_like(previous)
+    _shared_hash_reference_kernel[(1,)](previous, token, multiplier, prime, offset, actual, floor_remainder)
+    rolling = previous ^ (token * multiplier)
+    remainder = torch.remainder(rolling, prime) if floor_remainder else torch.fmod(rolling, prime)
+    torch.testing.assert_close(actual, remainder + offset, rtol=0, atol=0)
+
+
+@triton.jit
+def _shared_numeric_reference_kernel(
+    first_ptr,
+    second_ptr,
+    cosine_ptr,
+    sine_ptr,
+    even_ptr,
+    odd_ptr,
+    inverse_ptr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CORRECT: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    offset = row * WIDTH + col
+    first = tl.load(first_ptr + offset, col < WIDTH, other=0).to(tl.float32)
+    second = tl.load(second_ptr + offset, col < WIDTH, other=0).to(tl.float32)
+    cosine = tl.load(cosine_ptr + col, col < WIDTH, other=0)
+    sine = tl.load(sine_ptr + col, col < WIDTH, other=0)
+    even = rotate_pair_component(first, second, cosine, sine)
+    odd = rotate_pair_component(first, second, cosine, sine, SECOND=True)
+    inverse = rms_inverse(first, 1.0e-6, WIDTH, AXIS=0, SCALE_MEAN=CORRECT, CORRECT_RECIPROCAL=CORRECT)
+    tl.store(even_ptr + offset, even, col < WIDTH)
+    tl.store(odd_ptr + offset, odd, col < WIDTH)
+    tl.store(inverse_ptr + row, inverse)
+
+
+@pytest.mark.parametrize("width", [96, 128, 256])
+@pytest.mark.parametrize("correct_reciprocal", [False, True])
+def test_shared_rotary_and_rms_helpers_match_independent_reference(width, correct_reciprocal):
+    generator = torch.Generator().manual_seed(1024)
+    first = torch.randn(3, width, generator=generator).bfloat16()
+    first[0].zero_()
+    second = torch.randn(3, width, generator=generator).bfloat16()
+    angle = torch.linspace(-3, 3, width)
+    cosine, sine = angle.cos(), angle.sin()
+    even, odd = torch.empty_like(first, dtype=torch.float32), torch.empty_like(first, dtype=torch.float32)
+    inverse = torch.empty(3)
+    _shared_numeric_reference_kernel[(3,)](
+        first,
+        second,
+        cosine,
+        sine,
+        even,
+        odd,
+        inverse,
+        width,
+        triton.next_power_of_2(width),
+        correct_reciprocal,
+        enable_fp_fusion=False,
+    )
+    torch.testing.assert_close(even, first.float() * cosine - second.float() * sine, rtol=0, atol=0)
+    torch.testing.assert_close(odd, second.float() * cosine + first.float() * sine, rtol=0, atol=0)
+    expected = torch.rsqrt(first.float().square().mean(-1) + 1.0e-6)
+    torch.testing.assert_close(inverse, expected, rtol=2.0e-6, atol=1.0e-7)
+
+
+@triton.jit
+def _shared_row_reference_kernel(weight_ptr, rows_ptr, output_ptr, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    source = tl.load(rows_ptr + row)
+    col = tl.arange(0, BLOCK)
+    value = gather_bf16_row(weight_ptr, tl.maximum(source, 0), col, (source >= 0) & (col < WIDTH), WIDTH)
+    tl.store(output_ptr + row * WIDTH + col, value.to(tl.float32), col < WIDTH)
+
+
+def test_shared_bf16_row_load_preserves_invalid_mask_and_fp32_output():
+    weight = (torch.arange(5 * 96).reshape(5, 96) / 17).bfloat16()
+    rows = torch.tensor([4, -1, 0, 4, 2])
+    actual = torch.empty(5, 96)
+    _shared_row_reference_kernel[(5,)](weight, rows, actual, 96, 128)
+    expected = weight[rows.clamp_min(0)].float().masked_fill(rows[:, None] < 0, 0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("candidates", [1, 7, 128, 2048, 2054])
@@ -54,7 +165,7 @@ def test_fused_c8_metadata_overwrites_padding_and_matches_reference(batch, padde
     shape = (padded, width, topk + window + width)
     actual = torch.full(shape, -77, dtype=torch.int64)
     table = torch.full((padded, columns), -77, dtype=torch.int32)
-    dfly_speculator._prepare_c8_metadata_kernel[(padded, width)](
+    prepare_ops._prepare_c8_metadata_kernel[(padded, width)](
         actual,
         table,
         snapshot,
@@ -73,7 +184,7 @@ def test_fused_c8_metadata_overwrites_padding_and_matches_reference(batch, padde
         table.stride(0),
         columns,
         shape[-1],
-        dfly_speculator.PREPARE_BLOCK,
+        prepare_ops.PREPARE_BLOCK,
     )
     expected = dfly_speculator.build_reuse_indices(snapshot[sources], anchors, width, window, active)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

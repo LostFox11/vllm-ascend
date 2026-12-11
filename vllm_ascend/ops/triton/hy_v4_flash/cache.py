@@ -72,12 +72,12 @@ def _decode_e4m3fn(bits):
 
 @triton.jit(do_not_specialize=["count"])
 def _read_c8_rows(
-    cache,
-    rope_cache,
-    scale_cache,
-    block_table,
-    positions,
-    output,
+    cache_ptr,
+    rope_cache_ptr,
+    scale_cache_ptr,
+    block_table_ptr,
+    positions_ptr,
+    output_ptr,
     count,
     ROW_BYTES: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
@@ -91,18 +91,18 @@ def _read_c8_rows(
 ):
     i = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     in_bounds = i < count
-    position = tl.load(positions + i, in_bounds, -1)
+    position = tl.load(positions_ptr + i, in_bounds, -1)
     live = in_bounds & (position >= 0)
     table_offset = (position // PAGE_SIZE) * TABLE_COLUMN_STRIDE
     if TABLE_ROW_STRIDE:
         table_offset += (i // POSITIONS_PER_REQUEST) * TABLE_ROW_STRIDE
-    page = tl.load(block_table + table_offset, live, 0).to(tl.int64)
+    page = tl.load(block_table_ptr + table_offset, live, 0).to(tl.int64)
     slot = page * PAGE_SIZE + position % PAGE_SIZE
     lane = tl.arange(0, LATENT)
-    bits = tl.load(cache + slot[:, None] * ROW_BYTES + lane[None, :], live[:, None], 0)
+    bits = tl.load(cache_ptr + slot[:, None] * ROW_BYTES + lane[None, :], live[:, None], 0)
     groups = tl.arange(0, LATENT // SCALE_TILE)
     scale = tl.load(
-        scale_cache + slot[:, None] * (ROW_BYTES // 4) + (LATENT + 2 * ROPE) // 4 + groups[None, :],
+        scale_cache_ptr + slot[:, None] * (ROW_BYTES // 4) + (LATENT + 2 * ROPE) // 4 + groups[None, :],
         live[:, None],
         0.0,
     )
@@ -110,12 +110,12 @@ def _read_c8_rows(
     value = _decode_e4m3fn(bits).reshape((ROWS, LATENT // SCALE_TILE, SCALE_TILE))
     latent = (value * scale[:, :, None]).reshape((ROWS, LATENT))
     dst = i[:, None] * (LATENT + ROPE)
-    tl.store(output + dst + lane[None, :], latent, in_bounds[:, None])
+    tl.store(output_ptr + dst + lane[None, :], latent, in_bounds[:, None])
     r = tl.arange(0, ROPE)
-    rope = tl.load(rope_cache + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + r[None, :], live[:, None], 0.0).to(
+    rope = tl.load(rope_cache_ptr + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + r[None, :], live[:, None], 0.0).to(
         tl.float32
     )
-    tl.store(output + dst + LATENT + r[None, :], rope, in_bounds[:, None])
+    tl.store(output_ptr + dst + LATENT + r[None, :], rope, in_bounds[:, None])
 
 
 def gather_c8_rows(cache, block_table, block_size, positions, *, output=None):
@@ -180,12 +180,12 @@ def gather_c8_rows_torch(cache, block_table, block_size, positions, *, padding_m
 
 @triton.jit(do_not_specialize=["count"])
 def _read_c8_banded(
-    cache,
-    rope_cache,
-    scale_cache,
-    block_table,
-    key,
-    value,
+    cache_ptr,
+    rope_cache_ptr,
+    scale_cache_ptr,
+    block_table_ptr,
+    key_ptr,
+    value_ptr,
     count,
     ROW_BYTES: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
@@ -196,24 +196,24 @@ def _read_c8_banded(
 ):
     row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     live = row < count
-    page = tl.load(block_table + row // PAGE_SIZE, live, 0).to(tl.int64)
+    page = tl.load(block_table_ptr + row // PAGE_SIZE, live, 0).to(tl.int64)
     slot = page * PAGE_SIZE + row % PAGE_SIZE
     lane = tl.arange(0, LATENT)
     group = tl.arange(0, LATENT // SCALE_TILE)
-    bits = tl.load(cache + slot[:, None] * ROW_BYTES + lane[None, :], live[:, None], 0)
+    bits = tl.load(cache_ptr + slot[:, None] * ROW_BYTES + lane[None, :], live[:, None], 0)
     scales = tl.load(
-        scale_cache + slot[:, None] * (ROW_BYTES // 4) + (LATENT + 2 * ROPE) // 4 + group[None, :],
+        scale_cache_ptr + slot[:, None] * (ROW_BYTES // 4) + (LATENT + 2 * ROPE) // 4 + group[None, :],
         live[:, None],
         0.0,
     )
     decoded = _decode_e4m3fn(bits).reshape((ROWS, LATENT // SCALE_TILE, SCALE_TILE))
     latent = (decoded * scales[:, :, None]).reshape((ROWS, LATENT)).to(tl.bfloat16)
-    key_row = key + row[:, None] * (LATENT + ROPE)
+    key_row = key_ptr + row[:, None] * (LATENT + ROPE)
     tl.store(key_row + lane[None, :], latent, live[:, None])
-    tl.store(value + row[:, None] * LATENT + lane[None, :], latent, live[:, None])
+    tl.store(value_ptr + row[:, None] * LATENT + lane[None, :], latent, live[:, None])
     rope_lane = tl.arange(0, ROPE)
     rope = tl.load(
-        rope_cache + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + rope_lane[None, :],
+        rope_cache_ptr + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + rope_lane[None, :],
         live[:, None],
         0.0,
     )
@@ -245,14 +245,14 @@ def read_c8_banded(cache, block_table, block_size, rows):
 
 @triton.jit
 def _read_c8_qk(
-    query,
-    cache,
-    rope_cache,
-    scale_cache,
-    block_table,
-    positions,
-    scores,
-    values,
+    query_ptr,
+    cache_ptr,
+    rope_cache_ptr,
+    scale_cache_ptr,
+    block_table_ptr,
+    positions_ptr,
+    scores_ptr,
+    values_ptr,
     ROW_BYTES: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     LATENT: tl.constexpr,
@@ -266,9 +266,9 @@ def _read_c8_qk(
     qi = tl.program_id(0)
     row = tl.program_id(1) * CANDIDATE_TILE + tl.arange(0, CANDIDATE_TILE)
     head = tl.arange(0, HEAD_TILE)
-    position = tl.load(positions + qi * TOPK + row, row < TOPK, -1)
+    position = tl.load(positions_ptr + qi * TOPK + row, row < TOPK, -1)
     live = position >= 0
-    page = tl.load(block_table + position // PAGE_SIZE, live, 0).to(tl.int64)
+    page = tl.load(block_table_ptr + position // PAGE_SIZE, live, 0).to(tl.int64)
     slot = page * PAGE_SIZE + position % PAGE_SIZE
     q_base = (qi * HEADS + head[:, None]) * (LATENT + ROPE)
     value_base = (qi * TOPK + row[:, None]) * LATENT
@@ -277,21 +277,21 @@ def _read_c8_qk(
     lane = tl.arange(0, SCALE_TILE)
     for group in tl.static_range(LATENT // SCALE_TILE):
         col = group * SCALE_TILE + lane
-        q = tl.load(query + q_base + col[None, :], head[:, None] < HEADS, 0).to(tl.float32)
-        bits = tl.load(cache + slot[:, None] * ROW_BYTES + col[None, :], live[:, None], 0)
-        scale = tl.load(scale_cache + slot * (ROW_BYTES // 4) + (LATENT + 2 * ROPE) // 4 + group, live, 0)
+        q = tl.load(query_ptr + q_base + col[None, :], head[:, None] < HEADS, 0).to(tl.float32)
+        bits = tl.load(cache_ptr + slot[:, None] * ROW_BYTES + col[None, :], live[:, None], 0)
+        scale = tl.load(scale_cache_ptr + slot * (ROW_BYTES // 4) + (LATENT + 2 * ROPE) // 4 + group, live, 0)
         k = _decode_e4m3fn(bits) * scale[:, None]
-        tl.store(values + value_base + col[None, :], k, row[:, None] < TOPK)
+        tl.store(values_ptr + value_base + col[None, :], k, row[:, None] < TOPK)
         acc = tl.dot(q, tl.trans(k), acc, input_precision="ieee")
 
     rope = tl.arange(0, ROPE)
-    q_rope = tl.load(query + q_base + LATENT + rope[None, :], head[:, None] < HEADS, 0).to(tl.float32)
-    k_rope = tl.load(rope_cache + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + rope[None, :], live[:, None], 0).to(
-        tl.float32
-    )
+    q_rope = tl.load(query_ptr + q_base + LATENT + rope[None, :], head[:, None] < HEADS, 0).to(tl.float32)
+    k_rope = tl.load(
+        rope_cache_ptr + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + rope[None, :], live[:, None], 0
+    ).to(tl.float32)
     acc = tl.dot(q_rope, tl.trans(k_rope), acc, input_precision="ieee")
     tl.store(
-        scores + (qi * HEADS + head[:, None]) * TOPK + row[None, :],
+        scores_ptr + (qi * HEADS + head[:, None]) * TOPK + row[None, :],
         acc,
         (head[:, None] < HEADS) & (row[None, :] < TOPK),
     )
@@ -344,13 +344,13 @@ _PREFILL_THRESHOLD = 256
 
 @triton.jit(do_not_specialize=["tokens", "position_axis_stride"])
 def _write_c8_rows(
-    cache,
-    slots,
-    latent,
-    rope,
-    scales,
-    keys,
-    positions,
+    cache_ptr,
+    slots_ptr,
+    latent_ptr,
+    rope_ptr,
+    scales_ptr,
+    keys_ptr,
+    positions_ptr,
     tokens,
     position_axis_stride,
     POSITION_TOKEN_STRIDE: tl.constexpr,
@@ -362,27 +362,27 @@ def _write_c8_rows(
     C8_END: tl.constexpr,
     INDEX_END: tl.constexpr,
     POSITIONS_END: tl.constexpr,
-    norm_weight,
-    norm_inverse,
-    normalized_keys,
+    norm_weight_ptr,
+    norm_inverse_ptr,
+    normalized_keys_ptr,
     APPLY_NORM: tl.constexpr,
 ):
     token = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
-    slot = tl.load(slots + token, token < tokens, -1).to(tl.int64)
+    slot = tl.load(slots_ptr + token, token < tokens, -1).to(tl.int64)
     valid = (token < tokens) & (slot >= 0)
     word = tl.arange(0, triton.next_power_of_2(ROW_WIDTH))
     row = token[:, None]
     live = valid[:, None]
     lane = word[None, :]
 
-    bits = tl.load(latent + row * LATENT_WORDS + lane, live & (lane < LATENT_WORDS), 0)
+    bits = tl.load(latent_ptr + row * LATENT_WORDS + lane, live & (lane < LATENT_WORDS), 0)
     bits |= tl.load(
-        rope + row * (ROPE_END - LATENT_WORDS) + lane - LATENT_WORDS,
+        rope_ptr + row * (ROPE_END - LATENT_WORDS) + lane - LATENT_WORDS,
         live & (lane >= LATENT_WORDS) & (lane < ROPE_END),
         0,
     )
     bits |= tl.load(
-        scales + row * (C8_END - ROPE_END) + lane - ROPE_END,
+        scales_ptr + row * (C8_END - ROPE_END) + lane - ROPE_END,
         live & (lane >= ROPE_END) & (lane < C8_END),
         0,
     )
@@ -391,43 +391,43 @@ def _write_c8_rows(
             channel = tl.arange(0, 128)
             coord = row * 128 + channel[None, :]
             token_valid = token[:, None] < tokens
-            key = tl.load(keys + coord, token_valid, other=0).to(tl.float32)
-            weight = tl.load(norm_weight + channel).to(tl.float32)
-            inverse = tl.load(norm_inverse + token, token < tokens, other=0)
+            key = tl.load(keys_ptr + coord, token_valid, other=0).to(tl.float32)
+            weight = tl.load(norm_weight_ptr + channel).to(tl.float32)
+            inverse = tl.load(norm_inverse_ptr + token, token < tokens, other=0)
             key = tl.cast((key * inverse[:, None]) * weight[None, :], tl.bfloat16, fp_downcast_rounding="rtne")
-            tl.store(normalized_keys + coord, key, token_valid)
+            tl.store(normalized_keys_ptr + coord, key, token_valid)
             low, high = tl.split(tl.reshape(key, (ROWS, 64, 2)))
             low = low.to(tl.uint16, bitcast=True).to(tl.uint32)
             high = high.to(tl.uint16, bitcast=True).to(tl.uint32)
             channels = tl.arange(0, 64)
-            tl.store(cache + slot[:, None] * ROW_WIDTH + C8_END + channels[None, :], low | (high << 16), live)
+            tl.store(cache_ptr + slot[:, None] * ROW_WIDTH + C8_END + channels[None, :], low | (high << 16), live)
         else:
             bits |= tl.load(
-                keys + row * (INDEX_END - C8_END) + lane - C8_END,
+                keys_ptr + row * (INDEX_END - C8_END) + lane - C8_END,
                 live & (lane >= C8_END) & (lane < INDEX_END),
                 0,
             )
         position_lane = lane - INDEX_END
         bits |= tl.load(
-            positions + row * POSITION_TOKEN_STRIDE + position_lane // 2 * position_axis_stride + position_lane % 2,
+            positions_ptr + row * POSITION_TOKEN_STRIDE + position_lane // 2 * position_axis_stride + position_lane % 2,
             live & (lane >= INDEX_END) & (lane < POSITIONS_END),
             0,
         )
     write = live & (lane < ROW_WIDTH)
     if APPLY_NORM:
         write &= (lane < C8_END) | (lane >= INDEX_END)
-    tl.store(cache + slot[:, None] * ROW_WIDTH + lane, bits, write)
+    tl.store(cache_ptr + slot[:, None] * ROW_WIDTH + lane, bits, write)
 
 
 @triton.jit(do_not_specialize=["tokens", "position_axis_stride"])
 def _write_c8_segments(
-    cache,
-    slots,
-    latent,
-    rope,
-    scales,
-    keys,
-    positions,
+    cache_ptr,
+    slots_ptr,
+    latent_ptr,
+    rope_ptr,
+    scales_ptr,
+    keys_ptr,
+    positions_ptr,
     tokens,
     position_axis_stride,
     POSITION_TOKEN_STRIDE: tl.constexpr,
@@ -439,28 +439,28 @@ def _write_c8_segments(
     C8_END: tl.constexpr,
     INDEX_END: tl.constexpr,
     POSITIONS_END: tl.constexpr,
-    norm_weight,
-    norm_inverse,
-    normalized_keys,
+    norm_weight_ptr,
+    norm_inverse_ptr,
+    normalized_keys_ptr,
     APPLY_NORM: tl.constexpr,
 ):
     token = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     present = token < tokens
-    slot = tl.load(slots + token, present, -1).to(tl.int64)
+    slot = tl.load(slots_ptr + token, present, -1).to(tl.int64)
     live = (present & (slot >= 0))[:, None]
-    dst = cache + slot[:, None] * ROW_WIDTH
+    dst = cache_ptr + slot[:, None] * ROW_WIDTH
     row = token[:, None]
 
     latent_lane = tl.arange(0, LATENT_WORDS)[None, :]
-    payload = tl.load(latent + row * LATENT_WORDS + latent_lane, live, 0)
+    payload = tl.load(latent_ptr + row * LATENT_WORDS + latent_lane, live, 0)
     tl.store(dst + latent_lane, payload, live)
 
     rope_lane = tl.arange(0, ROPE_END - LATENT_WORDS)[None, :]
-    rotary = tl.load(rope + row * (ROPE_END - LATENT_WORDS) + rope_lane, live, 0)
+    rotary = tl.load(rope_ptr + row * (ROPE_END - LATENT_WORDS) + rope_lane, live, 0)
     tl.store(dst + LATENT_WORDS + rope_lane, rotary, live)
 
     scale_lane = tl.arange(0, C8_END - ROPE_END)[None, :]
-    scale = tl.load(scales + row * (C8_END - ROPE_END) + scale_lane, live, 0)
+    scale = tl.load(scales_ptr + row * (C8_END - ROPE_END) + scale_lane, live, 0)
     tl.store(dst + ROPE_END + scale_lane, scale, live)
 
     key_lane = tl.arange(0, INDEX_END - C8_END)[None, :]
@@ -468,19 +468,19 @@ def _write_c8_segments(
         if APPLY_NORM:
             channel = tl.arange(0, (INDEX_END - C8_END) * 2)
             coord = row * ((INDEX_END - C8_END) * 2) + channel[None, :]
-            index_key = tl.load(keys + coord, present[:, None], other=0).to(tl.float32)
-            weight = tl.load(norm_weight + channel).to(tl.float32)
-            inverse = tl.load(norm_inverse + token, present, other=0)
+            index_key = tl.load(keys_ptr + coord, present[:, None], other=0).to(tl.float32)
+            weight = tl.load(norm_weight_ptr + channel).to(tl.float32)
+            inverse = tl.load(norm_inverse_ptr + token, present, other=0)
             index_key = tl.cast(
                 (index_key * inverse[:, None]) * weight[None, :], tl.bfloat16, fp_downcast_rounding="rtne"
             )
-            tl.store(normalized_keys + coord, index_key, present[:, None])
+            tl.store(normalized_keys_ptr + coord, index_key, present[:, None])
             low, high = tl.split(tl.reshape(index_key, (ROWS, INDEX_END - C8_END, 2)))
             low = low.to(tl.uint16, bitcast=True).to(tl.uint32)
             high = high.to(tl.uint16, bitcast=True).to(tl.uint32)
             key_bits = low | (high << 16)
         else:
-            key_bits = tl.load(keys + row * (INDEX_END - C8_END) + key_lane, live, 0)
+            key_bits = tl.load(keys_ptr + row * (INDEX_END - C8_END) + key_lane, live, 0)
         tl.store(dst + C8_END + key_lane, key_bits, live)
     else:
         tl.store(dst + C8_END + key_lane, 0, live)
@@ -489,7 +489,7 @@ def _write_c8_segments(
         tail = tl.arange(0, triton.next_power_of_2(ROW_WIDTH - INDEX_END))[None, :]
         if HAS_INDEXER:
             coord = row * POSITION_TOKEN_STRIDE + tail // 2 * position_axis_stride + tail % 2
-            tail_bits = tl.load(positions + coord, live & (tail < POSITIONS_END - INDEX_END), 0)
+            tail_bits = tl.load(positions_ptr + coord, live & (tail < POSITIONS_END - INDEX_END), 0)
         else:
             tail_bits = 0
         tl.store(dst + INDEX_END + tail, tail_bits, live & (tail < ROW_WIDTH - INDEX_END))
@@ -557,17 +557,17 @@ def write_c8_rows(cache, slots, latent, rope, scales, keys=None, positions=None,
 
 @triton.jit
 def _compact_c8_positions_and_mask(
-    positions, output, mask, candidates: tl.constexpr, input_stride: tl.constexpr, block: tl.constexpr
+    positions_ptr, output_ptr, mask_ptr, CANDIDATES: tl.constexpr, INPUT_STRIDE: tl.constexpr, BLOCK: tl.constexpr
 ):
     row = tl.program_id(0)
-    col = tl.arange(0, block)
-    value = tl.load(positions + row * input_stride + col, col < candidates, -1)
-    valid = (col < candidates) & (value >= 0)
+    col = tl.arange(0, BLOCK)
+    value = tl.load(positions_ptr + row * INPUT_STRIDE + col, col < CANDIDATES, -1)
+    valid = (col < CANDIDATES) & (value >= 0)
     destination = tl.cumsum(valid.to(tl.int32), 0) - 1
     count = tl.sum(valid.to(tl.int32), 0)
-    tl.store(output + row * candidates + col, -1, (col < candidates) & (col >= count))
-    tl.store(output + row * candidates + destination, value, valid)
-    tl.store(mask + row * candidates + col, col >= count, col < candidates)
+    tl.store(output_ptr + row * CANDIDATES + col, -1, (col < CANDIDATES) & (col >= count))
+    tl.store(output_ptr + row * CANDIDATES + destination, value, valid)
+    tl.store(mask_ptr + row * CANDIDATES + col, col >= count, col < CANDIDATES)
 
 
 def empty_packed_c8_rows(queries, candidates, device):
@@ -704,28 +704,28 @@ _CACHE_ROW_BYTES = 1000
 
 @triton.jit
 def _gather_paged_field(
-    cache,
-    table,
-    positions,
-    out,
+    cache_ptr,
+    table_ptr,
+    positions_ptr,
+    out_ptr,
     count,
     per_batch,
     table_stride,
-    page_size: tl.constexpr,
-    row_words: tl.constexpr,
-    first: tl.constexpr,
-    width: tl.constexpr,
-    rows: tl.constexpr,
-    cols: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    ROW_WORDS: tl.constexpr,
+    FIRST: tl.constexpr,
+    WIDTH: tl.constexpr,
+    ROWS: tl.constexpr,
+    COLS: tl.constexpr,
 ):
-    i = tl.program_id(0) * rows + tl.arange(0, rows)
-    j = tl.arange(0, cols)
-    pos = tl.load(positions + i, mask=i < count, other=0)
-    page = tl.load(table + (i // per_batch) * table_stride + pos // page_size, mask=i < count, other=0)
-    slot = page.to(tl.int64) * page_size + pos % page_size
-    mask = (i[:, None] < count) & (j[None, :] < width)
-    values = tl.load(cache + slot[:, None] * row_words + first + j[None, :], mask=mask, other=0)
-    tl.store(out + i[:, None] * width + j[None, :], values, mask=mask)
+    i = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    j = tl.arange(0, COLS)
+    pos = tl.load(positions_ptr + i, mask=i < count, other=0)
+    page = tl.load(table_ptr + (i // per_batch) * table_stride + pos // PAGE_SIZE, mask=i < count, other=0)
+    slot = page.to(tl.int64) * PAGE_SIZE + pos % PAGE_SIZE
+    mask = (i[:, None] < count) & (j[None, :] < WIDTH)
+    values = tl.load(cache_ptr + slot[:, None] * ROW_WORDS + FIRST + j[None, :], mask=mask, other=0)
+    tl.store(out_ptr + i[:, None] * WIDTH + j[None, :], values, mask=mask)
 
 
 def gather_paged_field(cache, table, positions, page_size, start, end):
@@ -770,9 +770,9 @@ def supports_paged_cache_copy(cache, table, block_size):
 
 @triton.jit(do_not_specialize=["rows"])
 def _copy_paged_cache_lanes(
-    cache,
-    table,
-    output,
+    cache_ptr,
+    table_ptr,
+    output_ptr,
     rows,
     PAGE_ROWS: tl.constexpr,
     CACHE_WORDS: tl.constexpr,
@@ -781,14 +781,14 @@ def _copy_paged_cache_lanes(
     TILE_WORDS: tl.constexpr,
 ):
     logical_page = tl.program_id(0)
-    physical_page = tl.load(table + logical_page).to(tl.int64)
+    physical_page = tl.load(table_ptr + logical_page).to(tl.int64)
     in_page = tl.arange(0, PAGE_ROWS)
     logical_row = logical_page * PAGE_ROWS + in_page
     physical_row = physical_page * PAGE_ROWS + in_page
     word = tl.arange(0, TILE_WORDS)
     mask = (logical_row[:, None] < rows) & (word[None, :] < WORDS)
-    data = tl.load(cache + physical_row[:, None] * CACHE_WORDS + FIRST_WORD + word[None, :], mask, other=0)
-    tl.store(output + logical_row[:, None] * WORDS + word[None, :], data, mask)
+    data = tl.load(cache_ptr + physical_row[:, None] * CACHE_WORDS + FIRST_WORD + word[None, :], mask, other=0)
+    tl.store(output_ptr + logical_row[:, None] * WORDS + word[None, :], data, mask)
 
 
 def copy_paged_cache_lanes(cache, table, rows, first_byte, row_bytes):
@@ -809,21 +809,21 @@ def copy_paged_cache_lanes(cache, table, rows, first_byte, row_bytes):
     return output
 
 
-@triton.jit(do_not_specialize=["First", "Past", "Current", "Rows", "Destination", "HistoryIndex"])
+@triton.jit(do_not_specialize=["first", "past", "current_start", "rows", "destination", "history_index"])
 def _assemble_index_pool_groups(
-    Keys,
-    CacheKeys,
-    CachePositions,
-    BlockTable,
-    Raw,
-    GroupMap,
-    HistoryPositions,
-    First,
-    Past,
-    Current,
-    Rows,
-    Destination,
-    HistoryIndex,
+    keys_ptr,
+    cache_keys_ptr,
+    cache_positions_ptr,
+    block_table_ptr,
+    raw_ptr,
+    group_map_ptr,
+    history_positions_ptr,
+    first,
+    past,
+    current_start,
+    rows,
+    destination,
+    history_index,
     PAGE_ROWS: tl.constexpr,
     KEY_ROW: tl.constexpr,
     POSITION_ROW: tl.constexpr,
@@ -837,43 +837,43 @@ def _assemble_index_pool_groups(
     row = tile * TILE + tl.arange(0, TILE)
     channel = tl.arange(0, 128)
     if WITH_HISTORY and tile == 0:
-        is_history = row < Past
-        token = First + row
-        page = tl.load(BlockTable + token // PAGE_ROWS, is_history, other=0).to(tl.int64)
+        is_history = row < past
+        token = first + row
+        page = tl.load(block_table_ptr + token // PAGE_ROWS, is_history, other=0).to(tl.int64)
         slot = page * PAGE_ROWS + token % PAGE_ROWS
         history = tl.load(
-            CacheKeys + slot[:, None] * KEY_ROW + KEY_START + channel[None, :],
+            cache_keys_ptr + slot[:, None] * KEY_ROW + KEY_START + channel[None, :],
             is_history[:, None],
             other=0,
         )
         current = tl.load(
-            Keys + (Current + row[:, None] - Past) * 128 + channel[None, :],
-            ((row < Rows) & ~is_history)[:, None],
+            keys_ptr + (current_start + row[:, None] - past) * 128 + channel[None, :],
+            ((row < rows) & ~is_history)[:, None],
             other=0,
         )
         key = tl.where(is_history[:, None], history, current)
-        first_page = tl.load(BlockTable + First // PAGE_ROWS).to(tl.int64)
-        first_slot = first_page * PAGE_ROWS + First % PAGE_ROWS
+        first_page = tl.load(block_table_ptr + first // PAGE_ROWS).to(tl.int64)
+        first_slot = first_page * PAGE_ROWS + first % PAGE_ROWS
         axis = tl.arange(0, 1 if AXES == 1 else 4)
         coordinate = tl.load(
-            CachePositions + first_slot * POSITION_ROW + POSITION_START + axis,
+            cache_positions_ptr + first_slot * POSITION_ROW + POSITION_START + axis,
             axis < AXES,
             other=0,
         )
-        tl.store(HistoryPositions + HistoryIndex * AXES + axis, coordinate, axis < AXES)
+        tl.store(history_positions_ptr + history_index * AXES + axis, coordinate, axis < AXES)
     else:
         key = tl.load(
-            Keys + (Current + row[:, None] - Past) * 128 + channel[None, :],
-            row[:, None] < Rows,
+            keys_ptr + (current_start + row[:, None] - past) * 128 + channel[None, :],
+            row[:, None] < rows,
             other=0,
         )
-    tl.store(Raw + (Destination + row[:, None]) * 128 + channel[None, :], key.to(tl.float32), row[:, None] < Rows)
+    tl.store(raw_ptr + (destination + row[:, None]) * 128 + channel[None, :], key.to(tl.float32), row[:, None] < rows)
 
     group = tile * (TILE // 4) + tl.arange(0, TILE // 4)
     first_row = group * 4
     # Negative entries address the compact history instead of the current batch.
-    source = tl.where(first_row < Past, -1 - HistoryIndex, Current + first_row - Past)
-    tl.store(GroupMap + Destination // 4 + group, source, first_row < Rows)
+    source = tl.where(first_row < past, -1 - history_index, current_start + first_row - past)
+    tl.store(group_map_ptr + destination // 4 + group, source, first_row < rows)
 
 
 def assemble_index_pool_groups(cache, block_table, block_size, key_offset, keys, positions_ndim, segments):
@@ -990,10 +990,10 @@ def copy_prefill_pool_keys(cache, block_table, keys, first_group, block_size, ra
 
 @triton.jit(do_not_specialize=["first_token"])
 def _read_index_history(
-    cache,
-    table,
-    keys,
-    positions,
+    cache_ptr,
+    table_ptr,
+    keys_ptr,
+    positions_ptr,
     first_token,
     PAGE_ROWS: tl.constexpr,
     ROW_WORDS: tl.constexpr,
@@ -1002,15 +1002,15 @@ def _read_index_history(
 ):
     row = tl.program_id(0)
     token = first_token + row
-    page = tl.load(table + token // PAGE_ROWS).to(tl.int64)
+    page = tl.load(table_ptr + token // PAGE_ROWS).to(tl.int64)
     slot = page * PAGE_ROWS + token % PAGE_ROWS
-    source = cache + slot * ROW_WORDS + KEY_OFFSET
+    source = cache_ptr + slot * ROW_WORDS + KEY_OFFSET
     key = tl.arange(0, KEY_WORDS)
-    tl.store(keys + row * KEY_WORDS + key, tl.load(source + key))
+    tl.store(keys_ptr + row * KEY_WORDS + key, tl.load(source + key))
     coord = tl.arange(0, 8)
     valid_coord = coord < 6
     coord_words = tl.load(source + KEY_WORDS + coord, valid_coord, other=0)
-    tl.store(positions + row * 6 + coord, coord_words, valid_coord)
+    tl.store(positions_ptr + row * 6 + coord, coord_words, valid_coord)
 
 
 def read_index_history(cache, table, block_size, first_token, count, key_offset, position_ndim):
@@ -1032,10 +1032,10 @@ def read_index_history(cache, table, block_size, first_token, count, key_offset,
 
 @triton.jit
 def _gather_packed_c8_rows(
-    cache,
-    table,
-    positions,
-    output,
+    cache_ptr,
+    table_ptr,
+    positions_ptr,
+    output_ptr,
     ROWS: tl.constexpr,
     ROWS_PER_REQUEST: tl.constexpr,
     CACHE_ROW_STRIDE: tl.constexpr,
@@ -1054,7 +1054,7 @@ def _gather_packed_c8_rows(
     request = row // ROWS_PER_REQUEST
     offset = row % ROWS_PER_REQUEST
     position = tl.load(
-        positions + request * POSITION_ROW_STRIDE + offset * POSITION_COLUMN_STRIDE,
+        positions_ptr + request * POSITION_ROW_STRIDE + offset * POSITION_COLUMN_STRIDE,
         row < ROWS,
         other=0,
     )
@@ -1062,18 +1062,18 @@ def _gather_packed_c8_rows(
     position = tl.maximum(position, 0).to(tl.int64)
     page = position // BLOCK_SIZE
     block = tl.load(
-        table + request * TABLE_ROW_STRIDE + page * TABLE_COLUMN_STRIDE,
+        table_ptr + request * TABLE_ROW_STRIDE + page * TABLE_COLUMN_STRIDE,
         row < ROWS,
         other=0,
     ).to(tl.int64)
     slot = block * BLOCK_SIZE + position % BLOCK_SIZE
     live = (row[:, None] < ROWS) & (column[None, :] < FIELD_BYTES)
     value = tl.load(
-        cache + slot[:, None] * CACHE_ROW_STRIDE + column[None, :] * CACHE_COLUMN_STRIDE,
+        cache_ptr + slot[:, None] * CACHE_ROW_STRIDE + column[None, :] * CACHE_COLUMN_STRIDE,
         live,
         other=0,
     )
-    tl.store(output + row[:, None] * FIELD_BYTES + column[None, :], value, live)
+    tl.store(output_ptr + row[:, None] * FIELD_BYTES + column[None, :], value, live)
 
 
 def gather_packed_c8_rows(cache, table, block_size, positions):

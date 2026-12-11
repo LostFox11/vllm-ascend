@@ -12,6 +12,12 @@ _ENCODE_BLOCK = 128
 
 
 @triton.jit
+def gather_bf16_row(weight_ptr, row, columns, mask, WIDTH: tl.constexpr):
+    """Load a resolved BF16 row; the caller owns addressing and invalid-ID policy."""
+    return tl.load(weight_ptr + row * WIDTH + columns, mask=mask, other=0)
+
+
+@triton.jit
 def _decode_e8m0(scale):
     # E8M0 has no sign or mantissa. 0 is 2^-127 (not FP32 zero),
     # and 255 is NaN (not FP32 infinity).

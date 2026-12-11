@@ -289,3 +289,9 @@ include invalid IDs and shard offsets above the int32 range.
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_int8_engram.py
 ```
+
+## Shared HY4 device helpers
+
+`engram_hash.update_ngram_hash` and `bucket_ngram_hash` share XOR/multiply and bucket math. `FLOOR_REMAINDER=True` retains HY4 signed floor modulo; the existing generic path keeps its truncating policy. `prepare_engram_request_indices` and `gather_engram_lookback` are host wrappers for the existing kernels.
+
+`engram_lookup.gather_bf16_row` reads an already-resolved row pointer. Qwen PLE and HY4 share this load while keeping their own pointer resolution, invalid-ID masks, FP32/BF16 output casts and scheduling. It performs no host registration or allocation. See [HY4 Engram operators](hy4_flash_engram_kernels.md).

@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Single-launch vocabulary-shard indices with optional padding-row selection."""
+
 import torch
 from vllm.triton_utils import tl, triton
+
+_VOCAB_INDEX_TILE = 512
 
 
 @triton.jit
@@ -14,10 +18,10 @@ def rank_local_vocab_index(token, org_start, org_end, added_start, added_end, ad
 
 
 @triton.jit(do_not_specialize=["rows", "org_start", "org_end", "added_start", "added_end", "added_local"])
-def _hy4_vocab_indices(
-    tokens,
-    indices,
-    padding,
+def _mask_vocab_indices_kernel(
+    tokens_ptr,
+    indices_ptr,
+    padding_ptr,
     rows,
     org_start,
     org_end,
@@ -29,7 +33,7 @@ def _hy4_vocab_indices(
     WRITE_MASK: tl.constexpr,
 ):
     row = tl.program_id(0) * TILE + tl.arange(0, TILE)
-    token = tl.load(tokens + row, row < rows, other=-1)
+    token = tl.load(tokens_ptr + row, row < rows, other=-1)
     index, valid = rank_local_vocab_index(
         token,
         org_start,
@@ -39,19 +43,26 @@ def _hy4_vocab_indices(
         added_local,
         invalid_index,
     )
-    tl.store(indices + row, index, row < rows)
+    tl.store(indices_ptr + row, index, row < rows)
     if WRITE_MASK:
-        tl.store(padding + row, ~valid, row < rows)
+        tl.store(padding_ptr + row, ~valid, row < rows)
 
 
 def vocab_indices(tokens, shard, *, padding_index=None):
+    """Map contiguous token IDs into one shard without modifying the input.
+
+    With padding_index, invalid tokens select that row and only INT32 indices
+    are returned. Otherwise return INT64 indices (invalid=0) and a BOOL mask.
+    """
     rows = tokens.numel()
     write_mask = padding_index is None
     indices = torch.empty_like(tokens, dtype=torch.int64 if write_mask else torch.int32)
     padding = torch.empty_like(tokens, dtype=torch.bool) if write_mask else None
     added_local = shard.org_vocab_end_index - shard.org_vocab_start_index + shard.num_org_vocab_padding
-    tile = 512
-    _hy4_vocab_indices[(triton.cdiv(rows, tile),)](
+    if rows == 0:
+        return indices, padding
+    tile = _VOCAB_INDEX_TILE
+    _mask_vocab_indices_kernel[(triton.cdiv(rows, tile),)](
         tokens,
         indices,
         padding,

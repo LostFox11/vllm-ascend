@@ -165,3 +165,7 @@ pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_rope.py 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_rope.py -k "fp8"
 ```
+
+## Shared rotary-pair device helper
+
+`rotate_pair_component(first, second, cosine, sine, SECOND=False)` is inlined by the existing public RoPE kernel and HY4 IndexPool rotation. It returns the first component `first*cosine-second*sine`, or the second component `second*cosine+first*sine` when `SECOND=True`. Each caller retains its original compute/store sequence and temporary-value lifetimes. Loads, BF16 casts, history mapping and `enable_fp_fusion` stay with the caller; no extra launch or temporary tensor is introduced. See [HY4 RoPE](hy4_flash_rope.md).

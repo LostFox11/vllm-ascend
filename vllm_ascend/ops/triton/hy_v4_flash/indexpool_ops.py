@@ -19,7 +19,7 @@ _GROUPS_PER_PROGRAM = 16
 
 @triton.jit
 def pool_key_addresses(
-    block_table,
+    block_table_ptr,
     group,
     lane,
     live,
@@ -29,7 +29,7 @@ def pool_key_addresses(
     LANES_PER_ROW: tl.constexpr,
 ):
     token = group * RATIO
-    block = tl.load(block_table + token // BLOCK_SIZE, mask=live, other=0).to(tl.int64)
+    block = tl.load(block_table_ptr + token // BLOCK_SIZE, mask=live, other=0).to(tl.int64)
     slot = block * BLOCK_SIZE + token % BLOCK_SIZE
     # Spread each key across the spare lanes of its group's token rows.
     return (
@@ -40,16 +40,16 @@ def pool_key_addresses(
     )
 
 
-@triton.jit(do_not_specialize=["first_group", "num_groups"])
+@triton.jit(do_not_specialize=["first_group_ptr", "num_groups"])
 def _copy_pool_keys(
-    cache,
-    block_table,
-    keys,
-    pages,
-    scales,
-    first_group,
+    cache_ptr,
+    block_table_ptr,
+    keys_ptr,
+    pages_ptr,
+    scales_ptr,
+    first_group_ptr,
     num_groups,
-    end_group,
+    end_group_ptr,
     ROW_WIDTH: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     RATIO: tl.constexpr,
@@ -63,25 +63,25 @@ def _copy_pool_keys(
 ):
     row = tl.program_id(0) * GROUPS + tl.arange(0, GROUPS)
     lane = tl.arange(0, WIDTH)
-    start = tl.load(first_group) if DEVICE_START else first_group
+    start = tl.load(first_group_ptr) if DEVICE_START else first_group_ptr
     group = row + start
     live = row < num_groups
     if DEVICE_END:
-        live = live & (group < tl.load(end_group))
-    address = pool_key_addresses(block_table, group, lane, live, ROW_WIDTH, BLOCK_SIZE, RATIO, LANES_PER_ROW)
+        live = live & (group < tl.load(end_group_ptr))
+    address = pool_key_addresses(block_table_ptr, group, lane, live, ROW_WIDTH, BLOCK_SIZE, RATIO, LANES_PER_ROW)
     key_address = row[:, None] * WIDTH + lane[None, :]
     mask = live[:, None]
     if WRITE:
-        values = tl.load(keys + key_address, mask=mask, other=0)
-        tl.store(cache + address, values, mask=mask)
+        values = tl.load(keys_ptr + key_address, mask=mask, other=0)
+        tl.store(cache_ptr + address, values, mask=mask)
         if WRITE_C8:
             page_groups = BLOCK_SIZE // RATIO
-            block = tl.load(block_table + group // page_groups, live, 0).to(tl.int64)
+            block = tl.load(block_table_ptr + group // page_groups, live, 0).to(tl.int64)
             target = block * page_groups + group % page_groups
-            _store_c8_rows(values, pages, scales, target, lane, live, WIDTH)
+            _store_c8_rows(values, pages_ptr, scales_ptr, target, lane, live, WIDTH)
     else:
-        values = tl.load(cache + address, mask=mask, other=0).to(tl.float32)
-        tl.store(keys + key_address, values, mask=row[:, None] < num_groups)
+        values = tl.load(cache_ptr + address, mask=mask, other=0).to(tl.float32)
+        tl.store(keys_ptr + key_address, values, mask=row[:, None] < num_groups)
 
 
 def copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, *, write, end_group=None, c8_pages=None):
@@ -119,23 +119,23 @@ _C8_FP8_MAX = tl.constexpr(FP8_MAX)
 
 
 @triton.jit
-def _store_c8_rows(values, data, scales, rows, lanes, live, width: tl.constexpr):
+def _store_c8_rows(values, data_ptr, scales_ptr, rows, lanes, live, WIDTH: tl.constexpr):
     # Match the BF16 scorer's inputs and the Prefill LIC8 scale convention.
     values = values.to(tl.bfloat16).to(tl.float32)
     largest = tl.maximum(tl.max(tl.abs(values), 1), _C8_MIN_AMAX)
     scale = tl.exp2(tl.ceil(tl.log2(largest / _C8_FP8_MAX)))
     encoded = tl.clamp(values / scale[:, None], -_C8_FP8_MAX, _C8_FP8_MAX).to(tl.float8e4nv)
-    tl.store(data + rows[:, None] * width + lanes[None, :], encoded, live[:, None])
-    tl.store(scales + rows, scale, live)
+    tl.store(data_ptr + rows[:, None] * WIDTH + lanes[None, :], encoded, live[:, None])
+    tl.store(scales_ptr + rows, scale, live)
 
 
 @triton.jit(do_not_specialize=["num_rows"])
-def _pack_c8_queries(query, output, scales, num_rows, WIDTH: tl.constexpr, TILE: tl.constexpr):
+def _pack_c8_queries(query_ptr, output_ptr, scales_ptr, num_rows, WIDTH: tl.constexpr, TILE: tl.constexpr):
     rows = tl.program_id(0) * TILE + tl.arange(0, TILE)
     lanes = tl.arange(0, WIDTH)
     live = rows < num_rows
-    values = tl.load(query + rows[:, None] * WIDTH + lanes[None, :], live[:, None], 0)
-    _store_c8_rows(values, output, scales, rows, lanes, live, WIDTH)
+    values = tl.load(query_ptr + rows[:, None] * WIDTH + lanes[None, :], live[:, None], 0)
+    _store_c8_rows(values, output_ptr, scales_ptr, rows, lanes, live, WIDTH)
 
 
 def pack_c8_queries(query):
@@ -151,10 +151,10 @@ def pack_c8_queries(query):
 
 @triton.jit(do_not_specialize=["end_group"])
 def _refresh_pages(
-    cache,
-    pages,
-    scales,
-    table,
+    cache_ptr,
+    pages_ptr,
+    scales_ptr,
+    table_ptr,
     end_group,
     ROW_WIDTH: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
@@ -166,23 +166,23 @@ def _refresh_pages(
     group = tl.program_id(0) * COPY_GROUPS + tl.arange(0, COPY_GROUPS)
     lane = tl.arange(0, WIDTH)
     live = group < end_group
-    address = pool_key_addresses(table, group, lane, live, ROW_WIDTH, PAGE_SIZE, RATIO, WIDTH // RATIO)
-    block = tl.load(table + group // (PAGE_SIZE // RATIO), live, 0).to(tl.int64)
+    address = pool_key_addresses(table_ptr, group, lane, live, ROW_WIDTH, PAGE_SIZE, RATIO, WIDTH // RATIO)
+    block = tl.load(table_ptr + group // (PAGE_SIZE // RATIO), live, 0).to(tl.int64)
     row = block * (PAGE_SIZE // RATIO) + group % (PAGE_SIZE // RATIO)
-    key = tl.load(cache + address, live[:, None], 0)
+    key = tl.load(cache_ptr + address, live[:, None], 0)
     if QUANTIZED:
-        _store_c8_rows(key, pages, scales, row, lane, live, WIDTH)
+        _store_c8_rows(key, pages_ptr, scales_ptr, row, lane, live, WIDTH)
     else:
-        tl.store(pages + row[:, None] * WIDTH + lane[None, :], key, live[:, None])
+        tl.store(pages_ptr + row[:, None] * WIDTH + lane[None, :], key, live[:, None])
 
 
 @triton.jit(do_not_specialize=["count"])
 def _write_pages(
-    keys,
-    pages,
-    table,
-    first,
-    end,
+    keys_ptr,
+    pages_ptr,
+    table_ptr,
+    first_ptr,
+    end_ptr,
     count,
     PAGE_SIZE: tl.constexpr,
     COPY_GROUPS: tl.constexpr = 16,
@@ -190,13 +190,13 @@ def _write_pages(
     RATIO: tl.constexpr = 4,
 ):
     row = tl.program_id(0) * COPY_GROUPS + tl.arange(0, COPY_GROUPS)
-    group = tl.load(first) + row
-    live = (row < count) & (group < tl.load(end))
+    group = tl.load(first_ptr) + row
+    live = (row < count) & (group < tl.load(end_ptr))
     lane = tl.arange(0, WIDTH)
-    block = tl.load(table + group // (PAGE_SIZE // RATIO), live, 0).to(tl.int64)
+    block = tl.load(table_ptr + group // (PAGE_SIZE // RATIO), live, 0).to(tl.int64)
     target = block * (PAGE_SIZE // RATIO) + group % (PAGE_SIZE // RATIO)
-    value = tl.load(keys + row[:, None] * WIDTH + lane[None, :], live[:, None], 0)
-    tl.store(pages + target[:, None] * WIDTH + lane[None, :], value, live[:, None])
+    value = tl.load(keys_ptr + row[:, None] * WIDTH + lane[None, :], live[:, None], 0)
+    tl.store(pages_ptr + target[:, None] * WIDTH + lane[None, :], value, live[:, None])
 
 
 def supports_c8_page_layout(block_size, ratio):
@@ -282,9 +282,9 @@ def encode_prefill_pool_fp8(vectors: torch.Tensor) -> torch.Tensor:
 
 @triton.jit
 def _indexpool_hadamard(
-    vectors,
-    transformed,
-    maxima,
+    vectors_ptr,
+    transformed_ptr,
+    maxima_ptr,
     WIDTH: tl.constexpr,
     LEVELS: tl.constexpr,
     NORMALIZE: tl.constexpr,
@@ -292,7 +292,7 @@ def _indexpool_hadamard(
     row = tl.program_id(0)
     lane = tl.arange(0, WIDTH)
     offset = row * WIDTH + lane
-    values = tl.load(vectors + offset).to(tl.float32)
+    values = tl.load(vectors_ptr + offset).to(tl.float32)
     for level in tl.static_range(LEVELS):
         stride = 1 << level
         partner = tl.gather(values, lane ^ stride, 0)
@@ -302,23 +302,23 @@ def _indexpool_hadamard(
     magnitude = tl.abs(values)
     nonfinite = tl.max(tl.where(magnitude < float("inf"), 0, 1), 0) != 0
     amax = tl.where(nonfinite, float("nan"), tl.max(magnitude, 0))
-    tl.store(transformed + offset, values)
-    tl.store(maxima + row, amax)
+    tl.store(transformed_ptr + offset, values)
+    tl.store(maxima_ptr + row, amax)
 
 
 @triton.jit
 def _indexpool_round_e4m3(
-    transformed,
-    normalized,
-    scales,
+    transformed_ptr,
+    normalized_ptr,
+    scales_ptr,
     WIDTH: tl.constexpr,
     QUANT_MAX: tl.constexpr,
 ):
     row = tl.program_id(0)
     offset = row * WIDTH + tl.arange(0, WIDTH)
-    values = tl.load(transformed + offset)
-    scale = tl.load(scales + row)
-    magnitude = tl.minimum(tl.abs(tl.load(normalized + offset)), QUANT_MAX)
+    values = tl.load(transformed_ptr + offset)
+    scale = tl.load(scales_ptr + row)
+    magnitude = tl.minimum(tl.abs(tl.load(normalized_ptr + offset)), QUANT_MAX)
     # The FP32 exponent gives the normal E4M3 spacing. Clamping at the
     # smallest normal magnitude also gives the fixed subnormal spacing.
     magnitude_bits = tl.maximum(magnitude, _E4M3_MIN_NORMAL).to(tl.int32, bitcast=True)
@@ -328,7 +328,7 @@ def _indexpool_round_e4m3(
     rounded = tl.extra.cann.libdevice.nearbyint(magnitude * inverse_unit)
     sign = tl.where(values > 0, 1.0, tl.where(values < 0, -1.0, 0.0))
     result = tl.where(scale == scale, rounded * unit * sign * scale, float("nan"))
-    tl.store(normalized + offset, result)
+    tl.store(normalized_ptr + offset, result)
 
 
 def encode_indexpool_fp8(vectors: torch.Tensor) -> torch.Tensor:
@@ -357,26 +357,26 @@ def encode_indexpool_fp8(vectors: torch.Tensor) -> torch.Tensor:
 
 @triton.jit
 def _indexpool_encode_fused(
-    vectors, output, width: tl.constexpr, levels: tl.constexpr, quant_max: tl.constexpr, min_amax: tl.constexpr
+    vectors_ptr, output_ptr, WIDTH: tl.constexpr, LEVELS: tl.constexpr, QUANT_MAX: tl.constexpr, MIN_AMAX: tl.constexpr
 ):
     row = tl.program_id(0)
-    lane = tl.arange(0, width)
-    value = tl.load(vectors + row * width + lane).to(tl.float32)
-    for level in tl.static_range(levels):
+    lane = tl.arange(0, WIDTH)
+    value = tl.load(vectors_ptr + row * WIDTH + lane).to(tl.float32)
+    for level in tl.static_range(LEVELS):
         stride = 1 << level
         partner = tl.gather(value, lane ^ stride, 0)
         value = tl.where((lane & stride) == 0, value + partner, partner - value)
-    value = value * (width**-0.5)
-    maximum = tl.maximum(tl.max(tl.abs(value), 0), min_amax)
-    scale = tl.exp2(tl.ceil(tl.log2(maximum / quant_max)))
-    magnitude = tl.minimum(tl.abs(value / scale), quant_max)
+    value = value * (WIDTH**-0.5)
+    maximum = tl.maximum(tl.max(tl.abs(value), 0), MIN_AMAX)
+    scale = tl.exp2(tl.ceil(tl.log2(maximum / QUANT_MAX)))
+    magnitude = tl.minimum(tl.abs(value / scale), QUANT_MAX)
     bits = tl.maximum(magnitude, _E4M3_MIN_NORMAL).to(tl.int32, bitcast=True)
     exponent = (bits >> _FP32_FRACTION_BITS) - _FP32_EXPONENT_BIAS - _E4M3_FRACTION_BITS
     unit = ((exponent + _FP32_EXPONENT_BIAS) << _FP32_FRACTION_BITS).to(tl.float32, bitcast=True)
     inverse_unit = ((_FP32_EXPONENT_BIAS - exponent) << _FP32_FRACTION_BITS).to(tl.float32, bitcast=True)
     rounded = tl.extra.cann.libdevice.nearbyint(magnitude * inverse_unit)
     sign = tl.where(value > 0, 1.0, tl.where(value < 0, -1.0, 0.0))
-    tl.store(output + row * width + lane, rounded * unit * sign * scale)
+    tl.store(output_ptr + row * WIDTH + lane, rounded * unit * sign * scale)
 
 
 def encode_indexpool_fp8_fused(vectors):
@@ -396,8 +396,8 @@ def encode_indexpool_fp8_fused(vectors):
 
 @triton.jit(do_not_specialize=["rows"])
 def _round_prefill_fp8_rows(
-    transformed,
-    output,
+    transformed_ptr,
+    output_ptr,
     rows,
     TILE_ROWS: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -408,7 +408,7 @@ def _round_prefill_fp8_rows(
     row = tl.program_id(0) * TILE_ROWS + tl.arange(0, TILE_ROWS)
     lane = tl.arange(0, WIDTH)
     offset = row[:, None] * WIDTH + lane[None, :]
-    data = tl.load(transformed + offset, row[:, None] < rows, other=0) * NORMALIZE
+    data = tl.load(transformed_ptr + offset, row[:, None] < rows, other=0) * NORMALIZE
     magnitude = tl.abs(data)
     valid = tl.sum((~(magnitude < float("inf"))).to(tl.int32), axis=1) == 0
     amax = tl.maximum(tl.max(magnitude, axis=1), MIN_AMAX)
@@ -427,7 +427,7 @@ def _round_prefill_fp8_rows(
     sign = data.to(tl.int32, bitcast=True) & -2147483648
     signed = (restored.to(tl.int32, bitcast=True) | sign).to(tl.float32, bitcast=True)
     result = tl.where(valid[:, None], signed, float("nan"))
-    tl.store(output + offset, result, row[:, None] < rows)
+    tl.store(output_ptr + offset, result, row[:, None] < rows)
 
 
 def round_prefill_fp8_rows(transformed: torch.Tensor, *, output_dtype: torch.dtype = torch.float32) -> torch.Tensor:
@@ -458,19 +458,21 @@ def pooled_keys(raw, value_weight, gate_weight, ape, norm_weight, eps):
 
 
 @triton.jit
-def _pool_norm_kernel(projected, ape, gamma, output, ratio: tl.constexpr, width: tl.constexpr, epsilon: tl.constexpr):
+def _pool_norm_kernel(
+    projected_ptr, ape_ptr, gamma_ptr, output_ptr, RATIO: tl.constexpr, WIDTH: tl.constexpr, EPSILON: tl.constexpr
+):
     group = tl.program_id(0)
-    token = tl.arange(0, ratio)
-    col = tl.arange(0, width)
-    offset = (group * ratio + token[:, None]) * (2 * width) + col[None, :]
-    value = tl.load(projected + offset)
-    gate = tl.load(projected + offset + width) + tl.load(ape + token[:, None] * width + col[None, :])
+    token = tl.arange(0, RATIO)
+    col = tl.arange(0, WIDTH)
+    offset = (group * RATIO + token[:, None]) * (2 * WIDTH) + col[None, :]
+    value = tl.load(projected_ptr + offset)
+    gate = tl.load(projected_ptr + offset + WIDTH) + tl.load(ape_ptr + token[:, None] * WIDTH + col[None, :])
     probability = tl.exp(gate - tl.max(gate, 0)[None, :])
     probability = probability / tl.sum(probability, 0)[None, :]
     pooled = tl.sum(value * probability, 0)
-    inverse = tl.rsqrt(tl.sum(pooled * pooled, 0) / width + epsilon)
-    gain = tl.load(gamma + col)
-    tl.store(output + group * width + col, (pooled * inverse) * gain)
+    inverse = tl.rsqrt(tl.sum(pooled * pooled, 0) / WIDTH + EPSILON)
+    gain = tl.load(gamma_ptr + col)
+    tl.store(output_ptr + group * WIDTH + col, (pooled * inverse) * gain)
 
 
 def pool_norm(raw, projection, ape, gamma, epsilon):
@@ -492,13 +494,13 @@ def pool_norm(raw, projection, ape, gamma, epsilon):
 
 
 @triton.jit(do_not_specialize=["rows", "epsilon"])
-def _index_pool_mean_square(keys, stats, rows, epsilon, TILE: tl.constexpr):
+def _index_pool_mean_square(keys_ptr, stats_ptr, rows, epsilon, TILE: tl.constexpr):
     row = tl.program_id(0) * TILE + tl.arange(0, TILE)
     channel = tl.arange(0, 128)
     valid = row < rows
-    key = tl.load(keys + row[:, None] * 128 + channel[None, :], valid[:, None], other=0).to(tl.float32)
+    key = tl.load(keys_ptr + row[:, None] * 128 + channel[None, :], valid[:, None], other=0).to(tl.float32)
     mean = tl.sum(key * key, axis=1) * (1.0 / 128.0)
-    tl.store(stats + row, mean + epsilon, valid)
+    tl.store(stats_ptr + row, mean + epsilon, valid)
 
 
 def token_key_norm_inverse(keys, epsilon):
@@ -510,21 +512,21 @@ def token_key_norm_inverse(keys, epsilon):
 
 
 @triton.jit(do_not_specialize=["rows", "epsilon"])
-def _index_pool_weighted_stats(values, probabilities, output, stats, rows, epsilon, TILE: tl.constexpr):
+def _index_pool_weighted_stats(values_ptr, probabilities_ptr, output_ptr, stats_ptr, rows, epsilon, TILE: tl.constexpr):
     row = tl.program_id(0) * TILE + tl.arange(0, TILE)
     channel = tl.arange(0, 128)
     source = row[:, None] * 512 + channel[None, :]
     valid = row < rows
     live = valid[:, None]
-    p0 = tl.load(values + source, live, other=0) * tl.load(probabilities + source, live, other=0)
-    p1 = tl.load(values + source + 128, live, other=0) * tl.load(probabilities + source + 128, live, other=0)
-    p2 = tl.load(values + source + 256, live, other=0) * tl.load(probabilities + source + 256, live, other=0)
-    p3 = tl.load(values + source + 384, live, other=0) * tl.load(probabilities + source + 384, live, other=0)
+    p0 = tl.load(values_ptr + source, live, other=0) * tl.load(probabilities_ptr + source, live, other=0)
+    p1 = tl.load(values_ptr + source + 128, live, other=0) * tl.load(probabilities_ptr + source + 128, live, other=0)
+    p2 = tl.load(values_ptr + source + 256, live, other=0) * tl.load(probabilities_ptr + source + 256, live, other=0)
+    p3 = tl.load(values_ptr + source + 384, live, other=0) * tl.load(probabilities_ptr + source + 384, live, other=0)
     # The four-lane CANN reduction pairs opposite lanes before the final add.
     pooled = (p0 + p2) + (p1 + p3)
     mean = tl.sum(pooled * pooled, axis=1) * (1.0 / 128.0)
-    tl.store(stats + row, mean + epsilon, valid)
-    tl.store(output + row[:, None] * 128 + channel[None, :], pooled, live)
+    tl.store(stats_ptr + row, mean + epsilon, valid)
+    tl.store(output_ptr + row[:, None] * 128 + channel[None, :], pooled, live)
 
 
 def pool_with_inverse_norm(values, probabilities, epsilon):
@@ -576,10 +578,10 @@ def sparse_candidates(query, weights, keys, positions, ratio, history_budget):
 
 @triton.jit
 def _score_query_block(
-    query,
-    head_weight,
-    visible,
-    scores,
+    query_ptr,
+    head_weight_ptr,
+    visible_ptr,
+    scores_ptr,
     key,
     group,
     QUERY_START: tl.constexpr,
@@ -597,8 +599,8 @@ def _score_query_block(
     lane = tl.arange(0, WIDTH)
     # IndexPool encodes E4M3 values with power-of-two row scales. The
     # reconstructed query values, like the pooled keys, fit in BF16.
-    q = tl.load(query + q_head[:, None] * WIDTH + lane[None, :]).to(tl.bfloat16)
-    weight = tl.load(head_weight + q_head)
+    q = tl.load(query_ptr + q_head[:, None] * WIDTH + lane[None, :]).to(tl.bfloat16)
+    weight = tl.load(head_weight_ptr + q_head)
     if GROUP_MAJOR:
         # Keep the head axis contiguous through the vector epilogue. Only the
         # reduced [group, query] tensor is transposed for query-major stores.
@@ -609,10 +611,10 @@ def _score_query_block(
         qk = tl.dot(q, tl.trans(key), out_dtype=tl.float32)
         weighted = tl.maximum(qk, 0.0) * weight[:, None]
         score = tl.sum(weighted.reshape((QUERY_BLOCK, HEADS, GROUP_TILE)), axis=1)
-    end_group = tl.load(visible + qid) // RATIO
+    end_group = tl.load(visible_ptr + qid) // RATIO
     recall = (end_group[:, None] > BUDGET) & (group[None, :] < end_group[:, None])
     tl.store(
-        scores + qid[:, None] * MAX_GROUPS + group[None, :],
+        scores_ptr + qid[:, None] * MAX_GROUPS + group[None, :],
         tl.where(recall, score, float("-inf")),
         group[None, :] < MAX_GROUPS,
     )
@@ -620,12 +622,12 @@ def _score_query_block(
 
 @triton.jit
 def _score_paged_pool(
-    query,
-    head_weight,
-    cache,
-    block_table,
-    visible,
-    scores,
+    query_ptr,
+    head_weight_ptr,
+    cache_ptr,
+    block_table_ptr,
+    visible_ptr,
+    scores_ptr,
     MAX_GROUPS: tl.constexpr,
     WIDTH: tl.constexpr,
     HEADS: tl.constexpr,
@@ -641,20 +643,20 @@ def _score_paged_pool(
     start = tl.program_id(0) * GROUP_TILE
     group = start + tl.arange(0, GROUP_TILE)
     qid = tl.arange(0, QUERY_TILE)
-    end_group = tl.load(visible + qid, qid < QUERIES, -1) // RATIO
+    end_group = tl.load(visible_ptr + qid, qid < QUERIES, -1) // RATIO
     recall = (end_group > BUDGET) & (qid < QUERIES)
     max_visible = tl.max(tl.where(recall, end_group, 0), axis=0)
     if start < max_visible:
         lane = tl.arange(0, WIDTH)
         live = (group < max_visible) & (group < MAX_GROUPS)
-        address = pool_key_addresses(block_table, group, lane, live, ROW_WIDTH, PAGE_SIZE, RATIO, WIDTH // RATIO)
-        key = tl.load(cache + address, live[:, None], 0)
+        address = pool_key_addresses(block_table_ptr, group, lane, live, ROW_WIDTH, PAGE_SIZE, RATIO, WIDTH // RATIO)
+        key = tl.load(cache_ptr + address, live[:, None], 0)
         # Both layouts share one key tile across the same 4+2 query split.
         _score_query_block(
-            query,
-            head_weight,
-            visible,
-            scores,
+            query_ptr,
+            head_weight_ptr,
+            visible_ptr,
+            scores_ptr,
             key,
             group,
             0,
@@ -668,10 +670,10 @@ def _score_paged_pool(
             GROUP_MAJOR,
         )
         _score_query_block(
-            query,
-            head_weight,
-            visible,
-            scores,
+            query_ptr,
+            head_weight_ptr,
+            visible_ptr,
+            scores_ptr,
             key,
             group,
             4,
@@ -686,7 +688,7 @@ def _score_paged_pool(
         )
     else:
         tl.store(
-            scores + qid[:, None] * MAX_GROUPS + group[None, :],
+            scores_ptr + qid[:, None] * MAX_GROUPS + group[None, :],
             float("-inf"),
             (qid[:, None] < QUERIES) & (group[None, :] < MAX_GROUPS),
         )
@@ -879,9 +881,9 @@ def select_pages(
 
 @triton.jit(do_not_specialize=["rows"])
 def _expand_paged_c8_positions(
-    groups,
-    visible,
-    output,
+    groups_ptr,
+    visible_ptr,
+    output_ptr,
     rows,
     TILE: tl.constexpr,
     BUDGET: tl.constexpr,
@@ -894,13 +896,13 @@ def _expand_paged_c8_positions(
     group_slot = column // RATIO
     lane = column % RATIO
     live = row < rows
-    position = tl.load(visible + row, live, -1).to(tl.int64)
+    position = tl.load(visible_ptr + row, live, -1).to(tl.int64)
     cutoff = position // RATIO
-    group = tl.load(groups + row * BUDGET + group_slot, live & (group_slot < BUDGET), -1).to(tl.int64)
+    group = tl.load(groups_ptr + row * BUDGET + group_slot, live & (group_slot < BUDGET), -1).to(tl.int64)
     history = tl.where((group >= 0) & (group < cutoff), group * RATIO + lane, -1)
     tail = cutoff * RATIO + lane
     sparse = tl.where(group_slot < BUDGET, history, tl.where(tail <= position, tail, -1))
-    tl.store(output + index, tl.where(cutoff > BUDGET, sparse, tl.where(column <= position, column, -1)), live)
+    tl.store(output_ptr + index, tl.where(cutoff > BUDGET, sparse, tl.where(column <= position, column, -1)), live)
 
 
 def _expand_paged_c8_candidates(groups, visible, max_groups, ratio, budget):
@@ -923,10 +925,10 @@ def _expand_paged_c8_candidates(groups, visible, max_groups, ratio, budget):
 
 @triton.jit(do_not_specialize=["key_rows", "key_tiles", "query_rows"])
 def _fuse_partial_index_scores(
-    per_head,
-    weights,
-    positions,
-    output,
+    per_head_ptr,
+    weights_ptr,
+    positions_ptr,
+    output_ptr,
     key_rows,
     key_tiles,
     query_rows,
@@ -938,41 +940,41 @@ def _fuse_partial_index_scores(
     head = tl.arange(0, 16)
     live = key < key_rows
     head_scores = tl.load(
-        per_head + (head[:, None] * query_rows + query) * key_rows + key[None, :],
+        per_head_ptr + (head[:, None] * query_rows + query) * key_rows + key[None, :],
         live[None, :],
         other=0,
     )
-    head_weight = tl.load(weights + query * 16 + head)
+    head_weight = tl.load(weights_ptr + query * 16 + head)
     scores = tl.sum(tl.maximum(head_scores, 0.0) * head_weight[:, None], axis=0)
-    visible_group = tl.load(positions + query).to(tl.int32) >> 2
+    visible_group = tl.load(positions_ptr + query).to(tl.int32) >> 2
     scores = tl.where(key < visible_group, scores, -float("inf"))
-    tl.store(output + query * key_rows + key, scores, live)
+    tl.store(output_ptr + query * key_rows + key, scores, live)
 
 
 @triton.jit(do_not_specialize=["count", "sentinel"])
-def _mask_partial_topk_indices(values, selected, masked, count, sentinel, TILE: tl.constexpr):
+def _mask_partial_topk_indices(values_ptr, selected_ptr, masked_ptr, count, sentinel, TILE: tl.constexpr):
     index = tl.program_id(0) * TILE + tl.arange(0, TILE)
     live = index < count
-    score = tl.load(values + index, live, other=0)
-    group = tl.load(selected + index, live, other=0)
-    tl.store(masked + index, tl.where(score == -float("inf"), sentinel, group), live)
+    score = tl.load(values_ptr + index, live, other=0)
+    group = tl.load(selected_ptr + index, live, other=0)
+    tl.store(masked_ptr + index, tl.where(score == -float("inf"), sentinel, group), live)
 
 
 @triton.jit(do_not_specialize=["rows"])
-def _expand_partial_index_candidates(ordered, positions, output, rows, TILE: tl.constexpr):
+def _expand_partial_index_candidates(ordered_ptr, positions_ptr, output_ptr, rows, TILE: tl.constexpr):
     index = tl.program_id(0) * TILE + tl.arange(0, TILE)
     row = index >> 11
     group = (index & 2047) >> 2
     lane = index & 3
     live = row < rows
     history = group < 511
-    position = tl.load(positions + row, live, other=0).to(tl.int64)
+    position = tl.load(positions_ptr + row, live, other=0).to(tl.int64)
     cutoff = position >> 2
-    group_id = tl.load(ordered + row * 511 + group, live & history, other=0)
+    group_id = tl.load(ordered_ptr + row * 511 + group, live & history, other=0)
     history_id = tl.where(group_id < cutoff, (group_id << 2) + lane, -1)
     tail = (cutoff << 2) + lane
     candidate = tl.where(history, history_id, tl.where(tail <= position, tail, -1))
-    tl.store(output + index, candidate, live)
+    tl.store(output_ptr + index, candidate, live)
 
 
 def _select_partial_candidates(scores, positions, num_keys):
@@ -1047,14 +1049,14 @@ def select_partial_prefill_pool(query, weights, keys, positions, ratio, budget):
 
 
 @triton.jit(do_not_specialize=["rows"])
-def _build_li_tail(positions, output, rows, TILE: tl.constexpr):
+def _build_li_tail(positions_ptr, output_ptr, rows, TILE: tl.constexpr):
     row = tl.program_id(0) * TILE + tl.arange(0, TILE)
-    pos = tl.load(positions + row, row < rows, other=0).to(tl.int32)
+    pos = tl.load(positions_ptr + row, row < rows, other=0).to(tl.int32)
     lane = tl.arange(0, 4)
     group_start = pos & -4
     candidates = group_start[:, None] + lane[None, :]
     tail = tl.where(candidates <= pos[:, None], candidates, -1)
-    tl.store(output + row[:, None] * 4 + lane[None, :], tail, row[:, None] < rows)
+    tl.store(output_ptr + row[:, None] * 4 + lane[None, :], tail, row[:, None] < rows)
 
 
 def build_li_tail(positions):
@@ -1066,12 +1068,12 @@ def build_li_tail(positions):
 
 
 @triton.jit(do_not_specialize=["count", "sentinel"])
-def _mask_group_ids(groups, output, count, sentinel, TILE: tl.constexpr):
+def _mask_group_ids(groups_ptr, output_ptr, count, sentinel, TILE: tl.constexpr):
     index = tl.program_id(0) * TILE + tl.arange(0, TILE)
     valid = index < count
-    group = tl.load(groups + index, valid, other=-1)
+    group = tl.load(groups_ptr + index, valid, other=-1)
     sortable = tl.where(group >= 0, group, sentinel)
-    tl.store(output + index, sortable, valid)
+    tl.store(output_ptr + index, sortable, valid)
 
 
 def mask_group_ids(groups, sentinel, dtype):
@@ -1083,41 +1085,43 @@ def mask_group_ids(groups, sentinel, dtype):
 
 
 @triton.jit(do_not_specialize=["rows", "sentinel"])
-def _expand_group_tile(groups, tail, output, rows, sentinel, ROW_TILE: tl.constexpr):
+def _expand_group_tile(groups_ptr, tail_ptr, output_ptr, rows, sentinel, ROW_TILE: tl.constexpr):
     row = tl.program_id(0) * ROW_TILE + tl.arange(0, ROW_TILE)
     column = tl.arange(0, 512)
     lane = tl.arange(0, 4)
     group = tl.load(
-        groups + row[:, None] * 511 + column[None, :], (row[:, None] < rows) & (column[None, :] < 511), other=sentinel
+        groups_ptr + row[:, None] * 511 + column[None, :],
+        (row[:, None] < rows) & (column[None, :] < 511),
+        other=sentinel,
     ).to(tl.int32)
-    current = tl.load(tail + row[:, None] * 4 + lane[None, :], row[:, None] < rows, other=-1)
+    current = tl.load(tail_ptr + row[:, None] * 4 + lane[None, :], row[:, None] < rows, other=-1)
     history = tl.where(group[:, :, None] == sentinel, -1, group[:, :, None] * 4 + lane[None, None, :])
     index = tl.where(column[None, :, None] < 511, history, current[:, None, :])
     out = row[:, None, None] * 2048 + column[None, :, None] * 4 + lane[None, None, :]
-    tl.store(output + out, index, row[:, None, None] < rows)
+    tl.store(output_ptr + out, index, row[:, None, None] < rows)
 
 
 @triton.jit(do_not_specialize=["rows", "sentinel"])
-def _expand_group_rows(groups, tail, output, rows, sentinel, TILE: tl.constexpr):
+def _expand_group_rows(groups_ptr, tail_ptr, output_ptr, rows, sentinel, TILE: tl.constexpr):
     row = tl.program_id(0) * TILE + tl.arange(0, TILE)
     col = tl.arange(0, 512)
     valid_row = row < rows
     history = col < 511
     valid = valid_row[:, None] & history[None, :]
-    group = tl.load(groups + row[:, None] * 511 + col[None, :], valid, other=sentinel).to(tl.int32)
+    group = tl.load(groups_ptr + row[:, None] * 511 + col[None, :], valid, other=sentinel).to(tl.int32)
     start = group * 4
     has_group = group != sentinel
-    tail0 = tl.load(tail + row * 4, valid_row, other=-1)
-    tail1 = tl.load(tail + row * 4 + 1, valid_row, other=-1)
-    tail2 = tl.load(tail + row * 4 + 2, valid_row, other=-1)
-    tail3 = tl.load(tail + row * 4 + 3, valid_row, other=-1)
+    tail0 = tl.load(tail_ptr + row * 4, valid_row, other=-1)
+    tail1 = tl.load(tail_ptr + row * 4 + 1, valid_row, other=-1)
+    tail2 = tl.load(tail_ptr + row * 4 + 2, valid_row, other=-1)
+    tail3 = tl.load(tail_ptr + row * 4 + 3, valid_row, other=-1)
     p0 = tl.where(history[None, :], tl.where(has_group, start, -1), tail0[:, None])
     p1 = tl.where(history[None, :], tl.where(has_group, start + 1, -1), tail1[:, None])
     p2 = tl.where(history[None, :], tl.where(has_group, start + 2, -1), tail2[:, None])
     p3 = tl.where(history[None, :], tl.where(has_group, start + 3, -1), tail3[:, None])
     packed = tl.join(tl.join(p0, p2), tl.join(p1, p3)).reshape(TILE, 2048)
     lane = tl.arange(0, 2048)
-    tl.store(output + row[:, None] * 2048 + lane[None, :], packed, valid_row[:, None])
+    tl.store(output_ptr + row[:, None] * 2048 + lane[None, :], packed, valid_row[:, None])
 
 
 def expand_sorted_group_ids(groups, sentinel, tail):
@@ -1130,7 +1134,7 @@ def expand_sorted_group_ids(groups, sentinel, tail):
 
 
 @triton.jit(do_not_specialize=["first", "rows"])
-def _build_full_recall_rows(output, first, rows, BUDGET: tl.constexpr, RATIO: tl.constexpr, TILE: tl.constexpr):
+def _build_full_recall_rows(output_ptr, first, rows, BUDGET: tl.constexpr, RATIO: tl.constexpr, TILE: tl.constexpr):
     width = (BUDGET + 1) * RATIO
     index = tl.program_id(0) * TILE + tl.arange(0, TILE)
     row, column = index // width, index % width
@@ -1140,7 +1144,7 @@ def _build_full_recall_rows(output, first, rows, BUDGET: tl.constexpr, RATIO: tl
     candidate = tl.where(
         column < BUDGET * RATIO, tl.where(column < cutoff, column, -1), tl.where(tail <= position, tail, -1)
     )
-    tl.store(output + index, candidate, row < rows)
+    tl.store(output_ptr + index, candidate, row < rows)
 
 
 def build_full_recall_rows(first, rows, budget, ratio, device, dtype):
@@ -1160,9 +1164,9 @@ def build_full_recall_rows(first, rows, budget, ratio, device, dtype):
 
 @triton.jit
 def _paged_indexer_lengths(
-    visible,
-    lengths,
-    residual,
+    visible_ptr,
+    lengths_ptr,
+    residual_ptr,
     BATCH: tl.constexpr,
     QUERIES: tl.constexpr,
     ROW_STRIDE: tl.constexpr,
@@ -1176,7 +1180,7 @@ def _paged_indexer_lengths(
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     column = tl.arange(0, QUERY_BLOCK)
     position = tl.load(
-        visible + row[:, None] * ROW_STRIDE + column[None, :] * COLUMN_STRIDE,
+        visible_ptr + row[:, None] * ROW_STRIDE + column[None, :] * COLUMN_STRIDE,
         (row[:, None] < BATCH) & (column[None, :] < QUERIES),
         other=-1,
     ).to(tl.int64)
@@ -1185,15 +1189,15 @@ def _paged_indexer_lengths(
     position = tl.max(right, axis=1)
     # Preserve conversion to int32 before the used-length clamp.
     used = (position >> LOG2_RATIO).to(tl.int32)
-    tl.store(lengths + row, tl.maximum(used, MIN_USED), row < BATCH)
-    tl.store(residual + row, (position & (RATIO - 1)).to(tl.int32), row < BATCH)
+    tl.store(lengths_ptr + row, tl.maximum(used, MIN_USED), row < BATCH)
+    tl.store(residual_ptr + row, (position & (RATIO - 1)).to(tl.int32), row < BATCH)
 
 
 @triton.jit
 def _mask_paged_indexer_groups(
-    groups,
-    visible,
-    output,
+    groups_ptr,
+    visible_ptr,
+    output_ptr,
     ROWS: tl.constexpr,
     QUERIES: tl.constexpr,
     VISIBLE_ROW_STRIDE: tl.constexpr,
@@ -1205,19 +1209,19 @@ def _mask_paged_indexer_groups(
 ):
     row = tl.program_id(0)
     lane = tl.arange(0, BLOCK)
-    group = tl.load(groups + row * BUDGET + lane, lane < BUDGET, other=0)
-    position = tl.load(visible + row // QUERIES * VISIBLE_ROW_STRIDE + row % QUERIES * VISIBLE_COLUMN_STRIDE)
+    group = tl.load(groups_ptr + row * BUDGET + lane, lane < BUDGET, other=0)
+    position = tl.load(visible_ptr + row // QUERIES * VISIBLE_ROW_STRIDE + row % QUERIES * VISIBLE_COLUMN_STRIDE)
     # Arithmetic shift preserves floor division for negative padding positions.
     cutoff = position >> LOG2_RATIO
     value = tl.where((group < 0) | (group >= cutoff), SENTINEL, group)
-    tl.store(output + row * BUDGET + lane, value, lane < BUDGET)
+    tl.store(output_ptr + row * BUDGET + lane, value, lane < BUDGET)
 
 
 @triton.jit
 def _expand_paged_indexer_groups(
-    ordered,
-    visible,
-    output,
+    ordered_ptr,
+    visible_ptr,
+    output_ptr,
     QUERIES: tl.constexpr,
     VISIBLE_ROW_STRIDE: tl.constexpr,
     VISIBLE_COLUMN_STRIDE: tl.constexpr,
@@ -1230,10 +1234,10 @@ def _expand_paged_indexer_groups(
 ):
     row = tl.program_id(0)
     lane = tl.arange(0, BLOCK)
-    position = tl.load(visible + row // QUERIES * VISIBLE_ROW_STRIDE + row % QUERIES * VISIBLE_COLUMN_STRIDE)
+    position = tl.load(visible_ptr + row // QUERIES * VISIBLE_ROW_STRIDE + row % QUERIES * VISIBLE_COLUMN_STRIDE)
     cutoff = position >> LOG2_RATIO
     group_lane = lane // RATIO
-    group = tl.load(ordered + row * BUDGET + group_lane, group_lane < BUDGET, other=SENTINEL)
+    group = tl.load(ordered_ptr + row * BUDGET + group_lane, group_lane < BUDGET, other=SENTINEL)
     history = (group * RATIO).to(tl.int64) + lane % RATIO
     history = tl.where(group == SENTINEL, -1, history)
     tail = (cutoff * RATIO).to(tl.int64) + lane % RATIO
@@ -1241,7 +1245,7 @@ def _expand_paged_indexer_groups(
     sparse = tl.where(group_lane < BUDGET, history, tail)
     dense = tl.where(lane > position, -1, lane.to(tl.int64))
     value = tl.where(cutoff > BUDGET, sparse, dense)
-    tl.store(output + row * WIDTH + lane, value, lane < WIDTH)
+    tl.store(output_ptr + row * WIDTH + lane, value, lane < WIDTH)
 
 
 def paged_indexer_lengths(visible):

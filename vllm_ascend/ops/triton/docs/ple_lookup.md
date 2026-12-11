@@ -87,3 +87,7 @@ from vllm_ascend.ops.triton.qwen4_exp.ple_lookup import lookup
 
 lookup(shared_ptrs, ids, output, vocab_start, vocab_end, rows_per_mapping, global_rows=True)
 ```
+
+## Shared BF16 row load
+
+The kernel uses `engram_lookup.gather_bf16_row` after its existing chunk-pointer lookup. The helper is shared with HY4 and preserves this operator's owned-ID mask, BF16 output, pointer-load placement and launch geometry. It does not broaden the supported input contract or qualify an untested device.

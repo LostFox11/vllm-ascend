@@ -3,6 +3,7 @@
 
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.engram_lookup import gather_bf16_row
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 
@@ -24,7 +25,7 @@ def _lookup(
     local = tl.where(owned, index if GLOBAL_ROWS else index - start, 0)
     base = tl.load(ptrs + local // CHUNK).to(tl.pointer_type(tl.bfloat16))
     col = tl.arange(0, BLOCK)
-    value = tl.load(base + (local % CHUNK) * WIDTH + col, mask=owned & (col < WIDTH), other=0)
+    value = gather_bf16_row(base, local % CHUNK, col, owned & (col < WIDTH), WIDTH)
     tl.store(out + row * WIDTH + col, value, mask=col < WIDTH)
 
 
