@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import logging
 import threading
 import time
@@ -44,7 +45,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
     MooncakeSchedulerRecvingThread,
     MooncakeSchedulerSendingThread,
 )
-from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, hy4_transfer_layout
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill
+from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, hy4_kv_handoff
 
 from .helpers import (
     make_blocks,
@@ -83,7 +85,7 @@ def make_sending_thread(
 
 def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> MooncakePullConnectorScheduler:
     scheduler = scheduler_cls.__new__(scheduler_cls)
-    scheduler._hy4_cache_layout = None
+    scheduler._kv_handoff = None
     scheduler.need_truncate = False
     scheduler._logged_mamba_allocation = False
     scheduler.num_speculative_tokens = 0
@@ -635,15 +637,18 @@ def test_pull_swa_tail_covers_all_windows_in_uniform_group(extra_retained_tokens
     ]
     blocks = (list(range(100, 120)), list(range(200, 220)))
     assert scheduler._get_transfer_block_ids(blocks, 256) == (list(range(first_block, 116)), list(range(200, 216)))
-    # The shared base helper still supplies complete positional tables to push.
+    # Push and Pull share the same SWA suffix publication contract.
     assert MooncakeBaseConnectorScheduler._get_transfer_block_ids(scheduler, blocks, 256) == (
-        list(range(100, 116)),
+        list(range(first_block, 116)),
         list(range(200, 216)),
     )
+    # Intermediate P chunks still publish every allocated page.
+    partial = tuple(group[:4] for group in blocks)
+    assert scheduler._get_transfer_block_ids(partial, 256) == partial
 
 
-@pytest.mark.parametrize("missing_group", [None, 0, 1, 2, 6])
-def test_hy4_handoff_requires_all_groups(missing_group: int | None) -> None:
+@pytest.mark.parametrize("missing_group", [None, 0, 1, 2, 6, "ranges", "tail", "layout", "missing", "length"])
+def test_hy4_handoff_requires_all_groups(missing_group: int | str | None) -> None:
     scheduler = make_pull_scheduler()
     layout_kwargs = dict(
         block_size=64, num_kv_heads=1, head_size=1000, dtype=torch.uint8, cache_dtype_str=PACKED_CACHE_FORMAT
@@ -652,27 +657,40 @@ def test_hy4_handoff_requires_all_groups(missing_group: int | None) -> None:
     swa = SlidingWindowMLASpec(**layout_kwargs, sliding_window=512, extra_retained_tokens=1)
     specs = [dsa, dsa] + [swa] * 5
     scheduler.kv_cache_groups = [KVCacheGroupSpec([f"attn.{i}"], spec) for i, spec in enumerate(specs)]
-    scheduler._hy4_cache_layout = hy4_transfer_layout(scheduler.kv_cache_groups)
+    scheduler._kv_handoff = hy4_kv_handoff(scheduler.kv_cache_groups)
     scheduler.group_block_size = [64] * len(specs)
     scheduler.group_unique_specs = [[spec] for spec in specs]
     # The producer must retain logical indices beyond its ten-page SWA tail.
     tables = [list(range(1, 13)) for _ in range(2)] + [[0, 0, 0, *range(4, 13)] for _ in range(5)]
-    if missing_group is not None:
+    if isinstance(missing_group, int):
         tables[missing_group][3] = 0
+    producer_request = make_request(
+        prompt_token_ids=list(range(705)),
+        num_prompt_tokens=705,
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        output_token_ids=[123],
+        kv_transfer_params={"do_remote_decode": True},
+    )
+    scheduler._sending_thread = MagicMock()
+    delayed, published = scheduler.request_finished(producer_request, tuple(tables))
+    assert delayed and published is not None
+    assert published["kv_handoff"] == scheduler._kv_handoff.wire(705)
     request = make_request(
         prompt_token_ids=list(range(705)),
         num_prompt_tokens=705,
-        kv_transfer_params={
-            "do_remote_prefill": True,
-            "remote_engine_id": "producer",
-            "remote_host": "127.0.0.1",
-            "remote_port": 6000,
-            "remote_request_id": "transfer",
-            "remote_num_prompt_tokens": 705,
-            "remote_block_ids": scheduler._get_transfer_block_ids(tuple(tables), 705),
-            "hy4_cache_layout": scheduler._hy4_cache_layout,
-        },
+        kv_transfer_params=json.loads(json.dumps(published)),
     )
+    params = request.kv_transfer_params
+    if missing_group == "ranges":
+        params["kv_handoff"]["groups"][2]["required_pages"][0] += 1
+    elif missing_group == "tail":
+        params["kv_handoff"]["retain_prompt_tail"] = False
+    elif missing_group == "layout":
+        params["kv_handoff"]["groups"][0]["page_bytes"] += 1
+    elif missing_group == "missing":
+        params.pop("kv_handoff")
+    elif missing_group == "length":
+        params["remote_block_ids"][0].pop()
     assert scheduler.can_restore_sliding_window(request) == (missing_group is None)
     expected = (449, True) if missing_group is None else (0, False)
     assert scheduler.get_num_new_matched_tokens(request, 256) == expected
@@ -714,7 +732,7 @@ def test_hy4_pp_producer_uses_full_cache_layout(monkeypatch) -> None:
     ]
     stage_zero_groups = _project_kv_cache_groups_to_worker(full_groups, stage_zero_specs)
     builder.get_kv_cache_groups(config, stage_zero_specs, resolve_dcp_interleave=False)
-    assert hy4_transfer_layout(stage_zero_groups) != hy4_transfer_layout(full_groups)
+    assert hy4_kv_handoff(stage_zero_groups) != hy4_kv_handoff(full_groups)
 
     def init_base(scheduler, vllm_config, engine_id, kv_cache_config):
         scheduler.engine_id = engine_id
@@ -722,7 +740,7 @@ def test_hy4_pp_producer_uses_full_cache_layout(monkeypatch) -> None:
 
     monkeypatch.setattr(MooncakeBaseConnectorScheduler, "__init__", init_base)
     scheduler = MooncakePullConnectorScheduler(config, "producer", KVCacheConfig(32, [], stage_zero_groups))
-    assert scheduler._hy4_cache_layout == hy4_transfer_layout(full_groups)
+    assert scheduler._kv_handoff == hy4_kv_handoff(full_groups)
     assert not scheduler.need_truncate
 
 
@@ -1020,6 +1038,43 @@ def test_base_scheduler_detects_state_and_compressed_prefill_truncation() -> Non
     assert scheduler._needs_prefill_token_truncation() is False
 
 
+def test_truncate_request_for_prefill_is_idempotent_for_token_ids() -> None:
+    request = make_request(
+        prompt_token_ids=[1, 2, 3],
+        num_prompt_tokens=3,
+        _all_token_ids=[1, 2, 3],
+        kv_transfer_params={},
+        max_tokens=8,
+    )
+
+    request.block_hashes = ["full-prompt-hash"]
+    truncate_request_for_prefill(request, hash_block_size=2)
+    truncate_request_for_prefill(request, hash_block_size=2)
+
+    assert request.prompt_token_ids == [1, 2]
+    assert request._all_token_ids == [1, 2]
+    assert request.num_prompt_tokens == 2
+    assert request.max_tokens == 1
+    assert request.kv_transfer_params["_p_side_truncated"] is True
+    request.truncate_block_hashes.assert_called_once_with(2, 0)
+
+
+def test_truncate_request_for_prefill_supports_prompt_embeddings() -> None:
+    prompt_embeds = torch.arange(12).reshape(3, 4)
+    request = make_request(
+        prompt_token_ids=None,
+        prompt_embeds=prompt_embeds,
+        num_prompt_tokens=3,
+        _all_token_ids=[1, 2, 3],
+        kv_transfer_params={},
+    )
+
+    truncate_request_for_prefill(request, hash_block_size=2)
+
+    assert torch.equal(request.prompt_embeds, prompt_embeds[:2])
+    assert request.num_prompt_tokens == 2
+
+
 def test_sending_busy_loop_serves_metadata_and_completion_ack() -> None:
     thread = make_sending_thread()
     thread._handle_finished_request = MagicMock()  # type: ignore[method-assign]
@@ -1110,7 +1165,7 @@ def test_set_worker_metadata_is_ignored_on_consumer() -> None:
 def prefix_connector():
     result = MooncakePullConnector.__new__(MooncakePullConnector)
     result.connector_scheduler = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
-    result.connector_scheduler._hy4_cache_layout = None
+    result.connector_scheduler._kv_handoff = None
     result.connector_scheduler.need_truncate = True
     result.connector_scheduler.kv_cache_config = SimpleNamespace(hash_block_size=128)
     result.connector_scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
@@ -1726,13 +1781,14 @@ def test_heartbeat_logs_batch_outcomes_outside_state_lock(monkeypatch) -> None:
 
     logger = MagicMock()
     logger.debug.side_effect = record
-    logger.error.side_effect = record
+    logger.warning.side_effect = record
     monkeypatch.setattr(pull_scheduler, "logger", logger)
     thread._handle_heartbeat(("extend", "unchanged", "expired", "missing"))
 
     assert messages == [
         "MooncakeHeartbeat event=process engine_id=engine-p received=4 extended=1 unchanged=1 expired=1 unknown=1",
         "Force freed expired Mooncake request expired after KV lease expired; "
+        "coordinator retries may also leave KV from an earlier attempt pending cleanup until lease expiry; "
         "MooncakeHeartbeat event=lease_finish engine_id=engine-p request_id=expired "
         "reason=expired expired_by_s=0.000 action=queued_for_release",
     ]
@@ -1740,7 +1796,8 @@ def test_heartbeat_logs_batch_outcomes_outside_state_lock(monkeypatch) -> None:
     assert thread.delayed_free_requests == {"unchanged": 40.0}
     assert thread.get_and_clear_finished_requests() == {"expired"}
     assert len(messages) == 2  # Reaping must not log the same expiry twice.
-    logger.warning.assert_not_called()  # An unknown heartbeat is not an error.
+    logger.warning.assert_called_once()  # Only expiry warns; an unknown heartbeat does not.
+    logger.error.assert_not_called()
     thread._handle_heartbeat(())
     assert messages[-1].endswith("received=0 extended=0 unchanged=0 expired=0 unknown=0")
 
@@ -1775,12 +1832,19 @@ def test_lease_finish_logs_once_outside_state_lock(monkeypatch, finish, renewed)
 
     ends = [message for message in messages if "event=lease_finish" in message]
     reason = "reason=done" if finish == "done" else "reason=expired expired_by_s=0.500"
-    prefix = "" if finish == "done" else "Force freed expired Mooncake request request after KV lease expired; "
+    prefix = (
+        ""
+        if finish == "done"
+        else "Force freed expired Mooncake request request after KV lease expired; "
+        "coordinator retries may also leave KV from an earlier attempt pending cleanup until lease expiry; "
+    )
     assert ends == [
         f"{prefix}MooncakeHeartbeat event=lease_finish engine_id=engine-p "
         f"request_id=request {reason} action=queued_for_release"
     ]
-    assert logger.error.call_count == (0 if finish == "done" else 1)
+    logger.error.assert_not_called()
+    # The duplicate DONE warns in every case; expiry adds one warning.
+    assert logger.warning.call_count == (1 if finish == "done" else 2)
 
 
 def test_heartbeat_logs_only_successfully_sent_batches(monkeypatch) -> None:

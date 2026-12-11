@@ -23,8 +23,8 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.models.hy_v4_flash.nvidia.engram import FlashNgramHashState as UpstreamFlashNgramHashState
-from vllm.models.hy_v4_flash.nvidia.engram import head_range
+from vllm.models.hy_v4_flash.common.engram import FlashNgramHashState as UpstreamFlashNgramHashState
+from vllm.models.hy_v4_flash.common.engram import head_range
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config

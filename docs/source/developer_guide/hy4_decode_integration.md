@@ -7,13 +7,14 @@ TP2/PP2 in eager mode; match its topology at both connector endpoints.
 
 ## Dependencies and launch
 
-This branch uses upstream vLLM `65ada0c40e18d1100deee9c3deb351326a309e82` and the Ascend plugin.
+This branch uses upstream vLLM `9d86a6a39254f81fc16a0d45b6c1c4c6162f9d27` and the Ascend plugin.
 Install vLLM from that revision directly, then install the plugin.
 
-The recorded environment uses Python 3.12, CANN/HIXL 9.3, torch-npu
-2.10.0.post7, triton-ascend 3.6.0.post2 and CANN transformer custom operators.
-These native dependencies are external. Register torch-npu before probing
-Triton or loading RoPE kernels.
+Use Python 3.12 and the native dependencies pinned by this revision's
+[requirements.txt](../../../requirements.txt) and A5 image. The aligned main
+requires torch 2.13.0, torch-npu 2.13.0.post1 and triton-ascend 3.6.0.post2.
+CANN/HIXL and CANN transformer custom operators are external dependencies.
+Register torch-npu before probing Triton or loading RoPE kernels.
 
 For one service handling both prefill and decode, pass the checkpoint as the
 first launcher argument. Subsequent arguments are passed directly to vLLM.
@@ -118,8 +119,10 @@ The CANN Decode paths target TP1/DP4, PCP1 and DFly 5 with six verification
 slots. Sparse attention uses 32 local heads and 2,048 candidates.
 Sliding attention uses 64 local heads and a 512-token window. The paged
 IndexPool path uses 64-token cache blocks, 16 heads, a pooling ratio of 4,
-and a history budget of 511. An eligible per-rank batch is processed in
-tiles of up to eight requests, including a partial final tile.
+and a history budget of 511. Paged IndexPool selection uses per-rank batches
+of two, four or eight requests. Other batch sizes use per-request IndexPool
+selection. Compact C8 attention processes larger batches in tiles of up to
+eight requests, including a partial final tile.
 
 IndexPool pages are derived from the packed KV cache. Decode refreshes them
 when a request acquires pages through prefix caching or KV transfer and
@@ -140,6 +143,24 @@ set output length to one and retain raw TTFT. For pure Decode, warm the prefix
 through P, retain the P-to-D route, then measure steady-state ITL at the
 requested concurrency. Pin P and D to the same revision and record graph
 replay and the optimized operator paths actually executed.
+
+## KV handoff contract
+
+The HY4 cache adapter supplies a model-neutral `KVHandoffDescriptor` through
+`cache_config.kv_handoff`. It declares prompt-tail retention, absolute block
+tables and each group's layer ownership, page geometry and required history.
+The producer publishes the versioned `kv_handoff` descriptor with the required
+logical page ranges for that prompt. The consumer checks the complete contract
+before admitting remote KV. An absent or incompatible descriptor, a missing
+required page or a prompt-length mismatch uses local computation instead.
+Evicted pages outside the required range may remain as zero placeholders;
+removing them would change absolute logical page indices.
+
+Both PD endpoints must use this contract. Older producers that publish only
+`hy4_cache_layout` are not accepted for remote restore. Deploy matching P and D
+versions together. PP producers keep the full descriptor before projecting
+cache groups onto workers. Mooncake's scheduler and worker consume the generic
+contract and do not import the HY4 model or infer its packed-cache format.
 
 ## 可选 Decode 算子组合
 

@@ -15,6 +15,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 import zmq
+from cachetools import LRUCache
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.logger import logger
@@ -49,7 +50,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
-    SizedDict,
+    REMOTE_ENGINE_CACHE_MAX_SIZE,
     ensure_zmq_recv,
     ensure_zmq_send,
     worker_rank_to_dcp_rank,
@@ -57,12 +58,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     batch_transfer_sync_read,
+    invalidate_cached_metadata,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     as_uint64_transfer_array,
     concat_uint64_chunks,
 )
-from vllm_ascend.models.hy_v4_flash.config import hy4_required_pages, is_hy4_packed_cache
 
 
 class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
@@ -108,6 +109,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.layer_name_to_group_index = layer_name_to_group_index
         self.layer_name_to_spec_index = layer_name_to_spec_index
         self.local_metadata = local_metadata
+        handoff = getattr(vllm_config.cache_config, "kv_handoff", None)
+        self._handoff_groups = {
+            layer_name_to_spec_index[layer]: group
+            for group in (handoff.groups if handoff is not None and handoff.absolute_block_ids else ())
+            for layer in group.layers
+            if layer in layer_name_to_spec_index
+        }
 
         self.block_size = local_metadata.block_size
         self.layer_names = local_metadata.layer_names
@@ -148,17 +156,24 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.decoder: msgspec.msgpack.Decoder[MooncakeTransferMetadataGroups] = msgspec.msgpack.Decoder(
             MooncakeTransferMetadataGroups
         )
-        self.remote_metadata: SizedDict[str, MooncakeTransferMetadataGroups] = SizedDict()
+        self.remote_metadata_lock = threading.Lock()
+        self.remote_metadata: LRUCache[str, MooncakeTransferMetadataGroups] = LRUCache(
+            maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE
+        )
         # Candidate producer TP ranks cached independently for each engine:
         # engine_id -> remote_pp_rank -> (local_layer_index, remote_layer_index)
         # -> candidate_groups. Each outer candidate group represents one
         # remote head/TP piece required by this local worker. With remote DCP=1,
         # ranks inside a group are interchangeable replicas and one is selected;
         # with remote DCP>1, they are the DCP shards that jointly provide it.
-        self.remote_tp_rank_groups: SizedDict[str, dict[int, dict[tuple[int, int], list[list[int]]]]] = SizedDict()
+        self.remote_tp_rank_groups: LRUCache[str, dict[int, dict[tuple[int, int], list[list[int]]]]] = LRUCache(
+            maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE
+        )
         # engine_id -> remote_pp_rank
         # -> [(local_layer_index, remote_layer_index), ...]
-        self.remote_layer_index_pairs: SizedDict[str, dict[int, list[tuple[int, int]]]] = SizedDict()
+        self.remote_layer_index_pairs: LRUCache[str, dict[int, list[tuple[int, int]]]] = LRUCache(
+            maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE
+        )
         self.request_queue: queue.Queue[tuple[str, dict[str, ReqMeta]]] = queue.Queue()
         self.finished_requests: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
         self.invalid_block_ids: set[int] = set()
@@ -720,6 +735,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         remote_metadata.dcp_size,
                         pp_metadata,
                         transfer_entries_by_spec,
+                        metadata_snapshot=remote_metadata,
                     )
                     future_to_task[future] = (
                         remote_pp_rank,
@@ -891,6 +907,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         is_dcp_transfer = (
             (local_dcp_size > 1 or remote_dcp_size > 1) and full_attention and not is_replicated_sfa_indexer
         )
+        handoff_group = self._handoff_groups.get(spec_index)
         if is_circular_kv_cache_spec(spec):
             if len(local_group_block_ids) != 1 or len(remote_group_block_ids) != 1:
                 raise ValueError(
@@ -912,18 +929,19 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     f"request={request_id!r}, local={len(local_kernel_block_ids)}, "
                     f"remote={len(remote_kernel_block_ids)}"
                 )
-        elif is_hy4_packed_cache(spec):
+        elif handoff_group is not None:
             if (
-                local_block_size != remote_block_size
+                local_block_size != handoff_group.block_size
+                or local_block_size != remote_block_size
                 or local_block_size_scale != remote_block_size_scale
                 or local_num_prompt_tokens != remote_num_prompt_tokens
                 or local_dcp_size != 1
                 or remote_dcp_size != 1
             ):
-                raise ValueError(f"Mooncake HY4 P/D page geometry differs for {request_id}.")
-            required = hy4_required_pages(spec, remote_num_prompt_tokens)
+                raise ValueError(f"Mooncake absolute-page P/D page geometry differs for {request_id}.")
+            required = handoff_group.required_pages(remote_num_prompt_tokens)
             if len(local_full_group_block_ids) < required.stop or len(remote_group_block_ids) != required.stop:
-                raise ValueError(f"Mooncake HY4 P/D block tables are incomplete for {request_id}.")
+                raise ValueError(f"Mooncake absolute-page P/D block tables are incomplete for {request_id}.")
             missing = set(local_group_block_ids)
             local_pages = []
             remote_pages = []
@@ -931,7 +949,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 local_id = local_full_group_block_ids[position]
                 remote_id = remote_group_block_ids[position]
                 if local_id <= 0 or remote_id <= 0:
-                    raise ValueError(f"Mooncake HY4 required page {position} is missing for {request_id}.")
+                    raise ValueError(f"Mooncake absolute-page required page {position} is missing for {request_id}.")
                 if local_id in missing:
                     local_pages.append(local_id)
                     remote_pages.append(remote_id)
@@ -1052,7 +1070,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         else:
             raise NotImplementedError(f"Mooncake block ID expansion does not support {type(spec).__name__}")
 
-        if not is_hy4_packed_cache(spec):
+        if handoff_group is None:
             num_kernel_blocks = min(len(local_kernel_block_ids), len(remote_kernel_block_ids))
             local_kernel_block_ids = local_kernel_block_ids[:num_kernel_blocks]
             remote_kernel_block_ids = remote_kernel_block_ids[:num_kernel_blocks]
@@ -1394,6 +1412,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             int,
             dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
         ],
+        metadata_snapshot: MooncakeTransferMetadataGroups | None = None,
     ) -> None:
         """Calculate addresses and execute one remote PP/PCP/TP transfer bucket.
 
@@ -1439,6 +1458,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         transfer_start_time = time.perf_counter()
         ret = batch_transfer_sync_read(self.engine, session_id, src_addrs, dst_addrs, lengths)
         if ret < 0:
+            if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
+                invalidate_cached_metadata(
+                    self.remote_metadata,
+                    metadata_snapshot.engine_id,
+                    metadata_snapshot,
+                    self.remote_metadata_lock,
+                )
             raise RuntimeError(
                 "Mooncake KV transfer failed for remote "
                 f"PP/PCP/TP rank {remote_pp_rank}/{remote_pcp_rank}/{remote_tp_rank}, ret={ret}"
@@ -1528,9 +1554,15 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_host: str,
         remote_port: int,
     ) -> MooncakeTransferMetadataGroups:
-        cached_metadata = self.remote_metadata.get(remote_engine_id)
-        if cached_metadata is not None:
-            return cached_metadata
+        # Refresh all three LRUs together; re-fetch an incomplete layout.
+        with self.remote_metadata_lock:
+            cached_metadata = self.remote_metadata.get(remote_engine_id)
+            if (
+                cached_metadata is not None
+                and self.remote_tp_rank_groups.get(remote_engine_id) is not None
+                and self.remote_layer_index_pairs.get(remote_engine_id) is not None
+            ):
+                return cached_metadata
 
         path = make_zmq_path("tcp", remote_host, remote_port)
         with zmq_ctx(zmq.REQ, path) as sock:  # type: ignore[attr-defined]
@@ -1551,9 +1583,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         transfer_metadata = self.decoder.decode(metadata_bytes)
         self._validate_remote_metadata(transfer_metadata, remote_engine_id)
         remote_tp_rank_groups, remote_layer_index_pairs = self._build_remote_transfer_layout(transfer_metadata)
-        self.remote_metadata[remote_engine_id] = transfer_metadata
-        self.remote_tp_rank_groups[remote_engine_id] = remote_tp_rank_groups
-        self.remote_layer_index_pairs[remote_engine_id] = remote_layer_index_pairs
+        with self.remote_metadata_lock:
+            self.remote_tp_rank_groups[remote_engine_id] = remote_tp_rank_groups
+            self.remote_layer_index_pairs[remote_engine_id] = remote_layer_index_pairs
+            self.remote_metadata[remote_engine_id] = transfer_metadata
         logger.debug(
             "Mooncake remote transfer layout for engine %s: TP candidates=%s, layer index pairs=%s",
             remote_engine_id,

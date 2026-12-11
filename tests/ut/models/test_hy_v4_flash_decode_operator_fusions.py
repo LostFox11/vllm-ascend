@@ -149,4 +149,3 @@ def test_prolog_runtime_preserves_bf16_projection_boundaries(monkeypatch):
     torch.testing.assert_close(kc, norm(kv[:, :512]), rtol=0, atol=0)
     torch.testing.assert_close(kr, kv[:, 512:], rtol=0, atol=0)
     assert actual_qc is qc
-

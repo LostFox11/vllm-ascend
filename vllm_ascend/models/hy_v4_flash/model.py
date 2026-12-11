@@ -3,6 +3,7 @@
 
 from contextlib import contextmanager
 from copy import copy
+from dataclasses import replace
 from functools import cache
 
 import torch
@@ -415,6 +416,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
     def _init_stage_engram(self, vllm_config, prefix):
         config = self.config
         local_ids = [layer_index + 1 for layer_index in self.engram_hash_indices]
+        self.local_engram_layer_ids = local_ids
         self.loaded_parts = {}
         self.engram_hash = None
         if local_ids:
@@ -591,7 +593,16 @@ class AscendHYV4FlashModel(HYV4FlashModel):
 class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
     supports_pp = True
     model_cls = AscendHYV4FlashModel
-    hf_to_vllm_mapper = HYV4FlashForCausalLM.hf_to_vllm_mapper | WeightsMapper(
+    # Ascend retains separate Q/KV projections; NVIDIA's stacked mapping
+    # targets a fused module that does not exist in this implementation.
+    hf_to_vllm_mapper = replace(
+        HYV4FlashForCausalLM.hf_to_vllm_mapper,
+        orig_to_new_stacked={
+            name: target
+            for name, target in HYV4FlashForCausalLM.hf_to_vllm_mapper.orig_to_new_stacked.items()
+            if name not in (".self_attn.q_a_proj.", ".self_attn.kv_a_proj_with_mqa.")
+        },
+    ) | WeightsMapper(
         orig_to_new_prefix={"language_model.model.model.": "model.", "language_model.model.lm_head.": "lm_head."},
     )
 
