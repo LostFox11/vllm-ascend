@@ -1,0 +1,11 @@
+pr: 59
+entries:
+  - category: feature
+    text: >-
+      Enable HY4 Flash DFly speculative decoding on Ascend 950DT with Model
+      Runner V2, including embedded ModelSlim draft weights and draft graph
+      replay on supported layouts. Enable it with --speculative-config
+      '{"method":"dfly","num_speculative_tokens":5}'; the checkpoint must
+      contain the draft layers and their configuration.
+    model: hy4-flash
+    hardware: [950DT]
