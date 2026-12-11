@@ -23,10 +23,10 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_prefill_batch
 
 from .attention import AscendHYV4FlashAttention, FlashAttentionBackend
 from .attention_metadata import get_flash_attention_metadata
-from .attention_ops import is_prefill_batch
 from .config import (
     has_cann_prefill_operators,
     is_decode_consumer,

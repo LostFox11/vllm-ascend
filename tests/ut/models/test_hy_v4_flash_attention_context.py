@@ -2,8 +2,8 @@
 import pytest
 import torch
 
-from vllm_ascend.models.hy_v4_flash import attention_ops as attention_ops
-from vllm_ascend.models.hy_v4_flash.cache import compact_kv_rows
+from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as attention_ops
+from vllm_ascend.ops.triton.hy_v4_flash.cache import compact_kv_rows
 
 
 def test_flash_backend_supports_updatable_graph():

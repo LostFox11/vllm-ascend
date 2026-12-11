@@ -5,9 +5,8 @@ import torch
 import torch_npu
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-from .attention_ops import ACL_FORMAT_ND, _band_mask
-from .cache import read_c8_banded
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import ACL_FORMAT_ND, _band_mask
+from vllm_ascend.ops.triton.hy_v4_flash.cache import read_c8_banded
 
 
 def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, projection_weights=None):

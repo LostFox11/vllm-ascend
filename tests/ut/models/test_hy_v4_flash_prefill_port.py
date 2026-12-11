@@ -8,7 +8,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_ascend.models.hy_v4_flash import attention_backend, attention_ops
+from vllm_ascend.models.hy_v4_flash import attention_backend
+from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
 
 
 @pytest.mark.parametrize(("allow_wide_queries", "expected"), [(False, [4096, 4096]), (True, [8192])])

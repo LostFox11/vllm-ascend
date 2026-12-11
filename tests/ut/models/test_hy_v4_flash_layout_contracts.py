@@ -9,17 +9,18 @@ import pytest
 import torch
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.models.hy_v4_flash import attention, attention_backend, attention_ops
-from vllm_ascend.models.hy_v4_flash import cache as cache_ops
-from vllm_ascend.models.hy_v4_flash.attention_metadata import PackedC8KV
-from vllm_ascend.models.hy_v4_flash.attention_ops import native_mla_context
-from vllm_ascend.models.hy_v4_flash.rope import pack_rope_inputs
+from vllm_ascend.models.hy_v4_flash import attention, attention_backend
+from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
+from vllm_ascend.ops.triton.hy_v4_flash import cache as cache_ops
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import native_mla_context
+from vllm_ascend.ops.triton.hy_v4_flash.cache import PackedC8KV
+from vllm_ascend.ops.triton.hy_v4_flash.rope import pack_rope_inputs
 
 
 @pytest.mark.parametrize("layout", ["dense", "packed"])
 def test_native_fia_adapter_accepts_shared_compaction_layout(layout):
-    from vllm_ascend.models.hy_v4_flash.attention_ops import _fia_kv_inputs
-    from vllm_ascend.models.hy_v4_flash.cache import compact_kv_rows
+    from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import _fia_kv_inputs
+    from vllm_ascend.ops.triton.hy_v4_flash.cache import compact_kv_rows
 
     selected = torch.tensor([[-1, 3, -1, 7]])
     values = torch.arange(4 * 576).reshape(1, 4, 576).float()
@@ -37,8 +38,8 @@ def test_native_fia_adapter_accepts_shared_compaction_layout(layout):
 
 
 def test_restored_native_attention_dispatches_to_cann_with_host_lengths(monkeypatch):
-    from vllm_ascend.models.hy_v4_flash import attention_ops
     from vllm_ascend.models.hy_v4_flash.attention_metadata import FIALengthProvider
+    from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
 
     tensor = torch.zeros(1, 2, 576, dtype=torch.bfloat16)
 
@@ -74,7 +75,7 @@ def test_restored_native_attention_dispatches_to_cann_with_host_lengths(monkeypa
 
 
 def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypatch):
-    from vllm_ascend.models.hy_v4_flash import sparse_catlass_decode
+    from vllm_ascend.ops.catlass.hy_v4_flash import sparse_catlass_decode
 
     monkeypatch.setattr(
         sparse_catlass_decode, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_decode_catlass=False)
@@ -235,7 +236,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
 @pytest.mark.parametrize("batch", [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32, 64, 128])
 @pytest.mark.parametrize("quantized,ratio,budget", [(False, 4, 511), (True, 4, 511), (True, 8, 255)])
 def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, batch, quantized, ratio, budget):
-    from vllm_ascend.models.hy_v4_flash import indexpool_ops
+    from vllm_ascend.ops.triton.hy_v4_flash import indexpool_ops
 
     queries = 6
     rows = torch.arange(batch * queries).view(-1, 1)
@@ -395,7 +396,7 @@ def test_batched_indexpool_encoding_preserves_scalar_page_write_order(monkeypatc
 def test_paged_selection_metadata_preserves_padded_query_window(monkeypatch, batch, quantized):
     ops = SimpleNamespace()
 
-    from vllm_ascend.models.hy_v4_flash.indexpool_ops import prepare_paged_indexpool_selection
+    from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import prepare_paged_indexpool_selection
 
     visible = torch.arange(4090, 4096).expand(batch, -1).clone()
     visible[-1, -2:] = -1
