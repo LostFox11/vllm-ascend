@@ -5,6 +5,7 @@
 import math
 import os
 from multiprocessing import shared_memory
+from typing import Any, cast
 from unittest.mock import patch
 
 import numpy as np
@@ -27,15 +28,49 @@ from vllm.models.hy_v4_flash.common.engram import FlashNgramHashState as Upstrea
 from vllm.models.hy_v4_flash.common.engram import head_range
 from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_decode_batch, is_prefill_batch
 
 from .attention_metadata import get_flash_attention_metadata
-from .attention_ops import is_decode_batch, is_prefill_batch
 from .config import is_decode_consumer, uses_decode_fusions, uses_prefill_ops
 
 _CANN_ENGRAM_MAX_TOKENS = 512
 _CANN_RMS_ALIGNMENT = 32
+_ACL_HOST_REG_READONLY = 0x8
+
+
+class _ReadOnlyHostLibrary:
+    """Add the read-only bit to this HY4 instance's host registration only."""
+
+    def __init__(self, library):
+        self._library = library
+
+    def aclrtHostRegisterV2(self, pointer, size, flags):
+        return self._library.aclrtHostRegisterV2(pointer, size, flags | _ACL_HOST_REG_READONLY)
+
+    def __getattr__(self, name):
+        return getattr(self._library, name)
+
+
+class _ReadOnlyRegistration:
+    @property
+    def lib(self):
+        return self._registration_library
+
+    @lib.setter
+    def lib(self, library):
+        # Base constructors bind their runtime here. Wrap it per instance;
+        # never replace a function on the shared CDLL or DeviceOperator.
+        self._registration_library = _ReadOnlyHostLibrary(library)
+
+
+class ReadOnlyHostUvaBuffer(_ReadOnlyRegistration, HostUvaBuffer):
+    """HY4 read-only registration with the inherited private-buffer lifetime."""
+
+
+class ReadOnlySharedUvaBuffer(_ReadOnlyRegistration, SharedUvaBuffer):
+    """HY4 read-only registration with the inherited shared-buffer lifetime."""
 
 
 def decode_e4m3fn(bits: torch.Tensor) -> torch.Tensor:
@@ -251,6 +286,7 @@ class DecodeHashGraph:
 
 
 class FlashNgramHashState(UpstreamFlashNgramHashState):
+    primes: torch.Tensor
     use_fused_prefill = False
 
     def __init__(self, config, *, dummy=False):
@@ -281,7 +317,7 @@ class FlashNgramHashState(UpstreamFlashNgramHashState):
             and self.primes.shape[-1] == 8
             and all(t.is_contiguous() for t in (input_ids, lookback, output))
         ):
-            from .engram_kernels import flash_prefill_hash
+            from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import flash_prefill_hash
 
             flash_prefill_hash(
                 input_ids,
@@ -388,7 +424,7 @@ class PageableEngramBuffer:
         count = math.prod(shape)
         size = count * torch.empty((), dtype=dtype).element_size()
         leader = dist.get_global_rank(group.cpu_group, 0)
-        payload = [None]
+        payload: list[str | None] = [None]
         if group.rank_in_group == 0:
             try:
                 self.shm = shared_memory.SharedMemory(create=True, size=size)
@@ -410,7 +446,7 @@ class PageableEngramBuffer:
         dist.all_gather_object(errors, error, group=group.cpu_group)
         dist.barrier(group=group.cpu_group)
         if group.rank_in_group == 0:
-            self.shm.unlink()
+            cast(shared_memory.SharedMemory, self.shm).unlink()
         if any(errors):
             raise RuntimeError(f"CPU shared Engram mapping failed: {errors}")
 
@@ -478,6 +514,7 @@ class FlashEmbedding(nn.Module):
                 set_weight_attrs(parameter, {"weight_loader": self._load_shard})
 
     def _allocate_storage(self, shape, dtype, leaf):
+        buffer: Any
         read_only = self.map_decode_bf16 and leaf == "weight" and dtype == torch.bfloat16
         map_prefill_weight = self.map_host_weight and dtype != torch.int8 and leaf != "scale"
         map_weight = map_prefill_weight or read_only
@@ -485,16 +522,14 @@ class FlashEmbedding(nn.Module):
             if not map_weight:
                 buffer = PageableEngramBuffer(shape, dtype, self._shared_group)
             else:
-                from vllm_ascend.models.deepseek_v41.engram.npu import SharedUvaBuffer
-
-                buffer = SharedUvaBuffer(
+                buffer_cls = ReadOnlySharedUvaBuffer if read_only else SharedUvaBuffer
+                buffer = buffer_cls(
                     shape,
                     dtype,
                     torch.device("npu", torch.npu.current_device()),
                     self._shared_group,
                     f"_host_{leaf}",
                     self,
-                    read_only=read_only,
                 )
             self._host_buffers[leaf] = buffer
             logger.info(
@@ -508,16 +543,14 @@ class FlashEmbedding(nn.Module):
             )
             return buffer.tensor
         if map_weight and shape[0]:
-            from vllm_ascend.models.deepseek_v41.engram.npu import HostUvaBuffer
-
+            buffer_cls = ReadOnlyHostUvaBuffer if read_only else HostUvaBuffer
             try:
-                buffer = HostUvaBuffer(
+                buffer = buffer_cls(
                     shape,
                     dtype,
                     torch.device("npu", torch.npu.current_device()),
                     f"_host_{leaf}",
                     self,
-                    read_only=read_only,
                 )
             except RuntimeError as exc:
                 # HostUvaBuffer cleans up before re-raising registration errors.
@@ -586,6 +619,8 @@ class FlashEmbedding(nn.Module):
     def _load_shard(self, parameter, value):
         is_weight = parameter is self.embedding.weight
         is_scale = parameter is getattr(self.embedding, "scale", None)
+        expected: tuple[int, ...]
+        dtypes: tuple[torch.dtype, ...]
         if is_scale:
             expected = (self.num_embeddings, value.shape[1])
             dtypes = (torch.float32,)
@@ -662,9 +697,7 @@ class FlashEmbedding(nn.Module):
         if self.int8:
             return self._prefetch_int8(hashes)
 
-        from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
-
-        from .engram_kernels import gather_flash_engram_rows
+        from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import gather_flash_engram_rows
 
         weight = self._host_buffers["weight"]
         scale = self._host_buffers.get("weight_scale_inv") if self.fp8 else None
@@ -679,7 +712,7 @@ class FlashEmbedding(nn.Module):
             width=weight.tensor.size(1),
             chunk_rows=CHUNK_ROWS,
             contiguous_bf16=isinstance(weight, (HostUvaBuffer, SharedUvaBuffer))
-            and weight.tensor.dtype == torch.bfloat16,
+            and cast(torch.Tensor, weight.tensor).dtype == torch.bfloat16,
             out=out,
         )
 
@@ -725,7 +758,6 @@ class FlashEngram(nn.Module):
             and is_950()
             and is_decode_consumer(vllm_config)
             and vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
-            and get_ascend_config().enable_decode_engram_uva
         )
         self.multi_head_embedding = FlashEmbedding(
             sizes,
@@ -867,7 +899,7 @@ class FlashEngram(nn.Module):
             type(norm) is nn.RMSNorm
             and norm.weight.shape == (self.hidden_size,)
             and norm.weight.dtype == torch.bfloat16
-            and norm.weight.device == self._decode_kv_weight.device
+            and norm.weight.device == cast(torch.Tensor, self._decode_kv_weight).device
             and norm.weight.is_contiguous()
             for norm in norms
         ):
@@ -901,7 +933,7 @@ class FlashEngram(nn.Module):
             or projections[0].stride() != ((self.hc_mult + 1) * self.hidden_size, 1)
         ):
             return None
-        from .engram_kernels import fused_norm_dot_gates
+        from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import fused_norm_dot_gates
 
         return fused_norm_dot_gates(
             projections[0], hidden, self._decode_gate_key_gamma, self._decode_gate_query_gamma, *self._decode_gate_eps
@@ -958,7 +990,7 @@ class FlashEngram(nn.Module):
             and self._lookup_gamma.device == hidden.device
         )
         if use_fused:
-            from . import engram_kernels
+            from vllm_ascend.ops.triton.hy_v4_flash import engram_kernels
 
         gamma = (
             self._lookup_gamma
@@ -989,7 +1021,7 @@ class FlashEngram(nn.Module):
             else _engram_inverse_rms(x, gamma[0], eps, self.use_cann_inverse_rms, layer_name=self.metadata_layer_name)
         )
         if use_lookup_kernel and (inverse is None or (inverse.dtype == torch.float32 and inverse.is_contiguous())):
-            from .engram_kernels import apply_lookup_norm
+            from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import apply_lookup_norm
 
             x = apply_lookup_norm(x, gamma, hidden.dtype, eps, inverse=inverse)
         else:
@@ -1014,6 +1046,7 @@ class FlashEngram(nn.Module):
             packed = projected.unflatten(-1, (self.hc_mult + 1, self.hidden_size))
             *packed_keys, value = packed.transpose(0, 1).contiguous().unbind(0)
 
+        dots: tuple[Any, ...] | list[torch.Tensor]
         # Match CANN reductions for the two full Prefill scheduling buckets.
         if use_fused and x.shape[0] in (2048, 4096) and self._key_gamma is not None:
             dots = tuple(
@@ -1122,7 +1155,11 @@ class FlashEngram(nn.Module):
         return hidden + result.masked_fill((hashes < 0).all(-1)[:, None, None], 0)
 
     def _forward_decode(self, hidden, hashes, embedding_rows=None):
-        from .engram_kernels import fused_lookup_norm, fused_norm_dot_gate, fused_residual
+        from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import (
+            fused_lookup_norm,
+            fused_norm_dot_gate,
+            fused_residual,
+        )
 
         rows = self.multi_head_embedding(hashes) if embedding_rows is None else embedding_rows
         eps = torch.finfo(torch.float32).eps

@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Prefill numerical behavior, launch eligibility and projection reuse."""
 
 import sys
 from dataclasses import replace
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from vllm_ascend.hisparse.c8 import pack_c8_components
-from vllm_ascend.models.hy_v4_flash import attention, attention_backend, attention_metadata, attention_ops
-from vllm_ascend.models.hy_v4_flash import cache as hy4_cache
+from vllm_ascend.models.hy_v4_flash import attention, attention_backend, attention_metadata
 from vllm_ascend.models.hy_v4_flash import config as hy4_config
+from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
+from vllm_ascend.ops.triton.hy_v4_flash import cache as hy4_cache
 
 
 @pytest.mark.parametrize("block_size", [64, 128])
@@ -194,7 +196,7 @@ def test_prefill_history_reuse_preserves_candidates_and_outputs(
     gather = model._gather_attention_rows
     for prefill_metadata in (replace(metadata, prefill_reqs=()), metadata):
         model.topk_snapshot = torch.full((starts[-1], 80), -1, dtype=torch.int64)
-        count = []
+        count: list[int] = []
 
         def recorded_gather(*args, recorded=count, **kwargs):
             recorded.append(args[3].numel())
@@ -327,7 +329,7 @@ def test_banded_heads_use_native_call_with_sink_correction(monkeypatch, heads):
 def test_split_window_sink_kernel_writes_each_head_slice():
     if not attention_ops.HAS_TRITON or not attention_ops.is_950():
         pytest.skip("requires the 950 Triton sink path")
-    from vllm_ascend.models.hy_v4_flash.attention_ops import _write_window_output
+    from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import _write_window_output
 
     tokens, heads = 35, 16
     generator = torch.Generator().manual_seed(19)
@@ -396,7 +398,7 @@ def test_sparse_kv_preserves_logical_page_order(monkeypatch, heads, queries, lay
 def test_pack_prefill_attention_projections_with_tp1_heads(heads):
     if not attention_ops.HAS_TRITON or not attention_ops.is_950():
         pytest.skip("requires Ascend 950 Triton")
-    from vllm_ascend.models.hy_v4_flash.attention_ops import pack_attention_projections
+    from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import pack_attention_projections
 
     generator = torch.Generator().manual_seed(27)
     rows = 515
@@ -483,59 +485,6 @@ def test_native_sparse_attention_uses_wide_groups_and_keeps_32_head_tail(monkeyp
     torch.testing.assert_close(result[..., 0].float(), sink.expand(rows, heads))
 
 
-def test_eager_prefill_batch_uses_current_runner_buffers(monkeypatch):
-    import numpy as np
-    from vllm.config import CUDAGraphMode
-
-    from vllm_ascend.models.hy_v4_flash import prefill
-    from vllm_ascend.models.hy_v4_flash.model_state import FlashModelState
-
-    state = FlashModelState.__new__(FlashModelState)
-    state.kvpp_is_dummy_run = False
-    state.num_new_sampled_tokens_per_step = 1
-    state.model = SimpleNamespace(token_lookback_depth=2)
-    positions = torch.arange(5)
-    state.rope_state = SimpleNamespace(get_positions=lambda count: positions[:count])
-    state.prefill_vocab_parameters = lambda: (7, 11)
-    runner = SimpleNamespace(
-        model_state=state,
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
-        block_tables=SimpleNamespace(num_kv_cache_groups=2, cp_size=1),
-        pcp_manager=None,
-        dcp_size=1,
-        input_buffers=object(),
-        req_states=object(),
-    )
-    desc = SimpleNamespace(cg_mode=CUDAGraphMode.NONE)
-    req = SimpleNamespace(
-        num_computed_prefill_tokens_np=np.array([3, 6]),
-        prefill_len_np=np.array([8, 12]),
-        num_scheduled_tokens=np.array([2, 3]),
-        num_tokens=5,
-    )
-    fusion = prefill.FlashPrefill(2, torch.device("cpu"), torch.ones(5, dtype=torch.bool))
-    assert not fusion.no_padding.any()
-    assert fusion.logit_offsets.tolist() == [0, 1, 2] and fusion.local_positions.tolist() == [0, 0]
-    mapping, starts = torch.tensor([1, 0]), torch.tensor([0, 2, 5])
-
-    def prepare(buffers, requests, indices, offsets, **kwargs):
-        assert buffers is runner.input_buffers and requests is runner.req_states
-        assert indices is mapping and offsets is starts
-        assert kwargs == dict(
-            lookback_depth=2, tables=runner.block_tables, num_tokens=5, rope=state.rope_state, vocab=(7, 11)
-        )
-        return starts[1:] - 1, None, None, None
-
-    monkeypatch.setattr(prefill, "prepare_hy4_prefill_inputs", prepare)
-    args = (runner, req, desc, mapping, starts)
-    result = fusion.prepare_batch(*args, draft_tokens={}, has_padding=False)
-    assert result.logits_indices.tolist() == [1, 4] and torch.equal(result.rope_positions, positions)
-    assert fusion.prepare_batch(*args, draft_tokens={}, has_padding=True) is None
-    assert fusion.prepare_batch(*args, draft_tokens={0: [2]}, has_padding=False) is None
-    req.num_computed_prefill_tokens_np[1] = 12
-    assert fusion.prepare_batch(*args, draft_tokens={}, has_padding=False) is None
-
-
 @pytest.mark.parametrize(
     ("history", "rows", "width", "page_count_delta", "backend", "compact_prefix", "skip_pack"),
     [
@@ -558,7 +507,6 @@ def test_eager_sparse_prefill_dispatch(
     catlass = attention_backend.sparse_catlass
     monkeypatch.setattr(catlass, "MIN_QUERY_ROWS", 16)
     monkeypatch.setattr(catlass, "is_950", lambda: True)
-    monkeypatch.setattr(catlass, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_prefill_catlass=True))
 
     seq_len = history + rows
     pages = (seq_len + 63) // 64
@@ -623,14 +571,84 @@ def test_eager_sparse_prefill_dispatch(
     torch.testing.assert_close(out, torch.ones_like(out))
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_catlass_dependency_is_checked_only_when_enabled(monkeypatch, enabled):
+@pytest.mark.parametrize("supported_device", [False, True])
+def test_catlass_dependency_is_required_on_supported_device(monkeypatch, supported_device):
     catlass = attention_backend.sparse_catlass
-    monkeypatch.setattr(catlass, "is_950", lambda: True)
-    monkeypatch.setattr(catlass, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_prefill_catlass=enabled))
+    monkeypatch.setattr(catlass, "is_950", lambda: supported_device)
     monkeypatch.setitem(sys.modules, f"{catlass.__package__}.sparse_catlass_kernel", None)
-    if enabled:
+    if supported_device:
         with pytest.raises(RuntimeError, match="requires ascend-catlass"):
             catlass.validate_backend()
     else:
         catlass.validate_backend()
+
+
+@pytest.mark.parametrize(("allow_wide_queries", "expected"), [(False, [4096, 4096]), (True, [8192])])
+def test_window_launch_width_is_only_extended_for_eligible_prefill(monkeypatch, allow_wide_queries, expected):
+    query = torch.empty(8192, 1, 1)
+    launch_sizes = []
+
+    def record_launch(q, cache, block_table, block_size, seq_len, sink, scale, window):
+        launch_sizes.append(q.shape[0])
+        return q
+
+    monkeypatch.setattr(attention_ops, "supports_banded_window", lambda *args: True)
+    monkeypatch.setattr(attention_ops, "_attend_c8_window_chunk", record_launch)
+    result = attention_ops.attend_c8_window(
+        query, None, None, 64, 8704, None, 1.0, window=512, allow_wide_queries=allow_wide_queries
+    )
+    assert launch_sizes == expected
+    assert result.shape == query.shape
+
+
+def test_prefill_indexer_uses_precomputed_projections():
+    queries = torch.empty(32, 1, 1, dtype=torch.bfloat16)
+    indexer = SimpleNamespace(ratio=4, budget=512, encode_queries=Mock(return_value=(queries, None)))
+    layer = SimpleNamespace(indexer=indexer, fuse_c8_qk=True)
+    meta = SimpleNamespace(query_start_loc=[0, 32], seq_lens=[4096])
+    projections = (torch.empty(32), torch.empty(32))
+    output, _, uses_bf16 = attention_backend._encode_eager_index_queries(
+        layer,
+        meta,
+        torch.empty(0, dtype=torch.uint8),
+        queries,
+        queries,
+        torch.arange(32),
+        queries,
+        all_prefill=True,
+        projected=projections,
+    )
+    assert output is queries
+    assert uses_bf16
+    assert indexer.encode_queries.call_args.kwargs["projected"] is projections
+
+
+def test_mega_mhc_post_gate_keeps_hy4_ihc_epsilon(monkeypatch):
+    from vllm_ascend.models.hy_v4_flash import model
+
+    tokens, channels, width = 2, 4, 3
+    hidden = torch.zeros(tokens, width)
+    residual = torch.zeros(tokens, channels, width)
+    raw_post_gate = torch.full((tokens, channels, 1), 0.5)
+    eps = 1e-6
+    ops = ModuleType("cann_ops_transformer.ops")
+
+    def mega_mhc(*args, **kwargs):
+        assert kwargs["hc_pre_eps"] == eps
+        return residual, raw_post_gate.clone(), None, None, hidden, None, None
+
+    monkeypatch.setattr(ops, "mega_mhc", mega_mhc, raising=False)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
+    stream = SimpleNamespace(npu_stream=0)
+    monkeypatch.setattr(model.torch, "npu", SimpleNamespace(current_stream=lambda device: stream), raising=False)
+    monkeypatch.setattr(model, "_mega_mhc_identity", lambda *args: None)
+    pre = SimpleNamespace(layernorm_epsilon=1e-5, hc_eps=eps, magnitude=2.0)
+    norm = SimpleNamespace(variance_epsilon=1e-5)
+
+    result, gates, result_residual = model.AscendHYV4FlashDecoderLayer._mega_mhc_boundary(
+        hidden, residual, raw_post_gate.squeeze(-1), (), pre, norm
+    )
+
+    assert result is hidden
+    assert result_residual is residual
+    torch.testing.assert_close(gates, raw_post_gate.squeeze(-1) + eps, rtol=0, atol=0)

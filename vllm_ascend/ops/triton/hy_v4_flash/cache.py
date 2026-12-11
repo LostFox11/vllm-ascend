@@ -2,16 +2,23 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HY4 Flash cache."""
 
+from typing import NamedTuple
+
 import torch
 from torch.nn.functional import pad
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows, pack_c8_components
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import INDEX_DIM, copy_pool_keys
 
-from .attention_metadata import PackedC8KV
-from .indexpool_ops import INDEX_DIM, copy_pool_keys
+
+class PackedC8KV(NamedTuple):
+    """Stable-packed BF16 [query, candidate, 576] KV with its invalid mask."""
+
+    values: torch.Tensor
+    mask: torch.Tensor
 
 
 def compact_kv_rows(selected, nope, rope):
@@ -33,10 +40,21 @@ def compact_kv_rows(selected, nope, rope):
 
 _LATENT = 512
 _ROPE = 64
+_ROPE_BYTES = 128
+_SCALE_BYTES = 16
 _ROWS_PER_PROGRAM = 8
 _MAX_COMPACT_CANDIDATES = 8192
 _QK_HEAD_TILE = 16
 _QK_CANDIDATE_TILE = 32
+
+
+def dequantize_c8_rows(packed: torch.Tensor) -> torch.Tensor:
+    """Restore selected packed MLA rows to FP32 for eager attention."""
+    nope, rope, scales = packed.split((_LATENT, _ROPE_BYTES, _SCALE_BYTES), dim=-1)
+    scales = scales.view(torch.float32)
+    nope = nope.view(torch.float8_e4m3fn).float().unflatten(-1, (scales.shape[-1], -1))
+    latent = (nope * scales.unsqueeze(-1)).flatten(-2)
+    return torch.cat((latent, rope.view(torch.bfloat16).float()), dim=-1)
 
 
 @triton.jit
@@ -560,7 +578,7 @@ def empty_packed_c8_rows(queries, candidates, device):
 
 
 def gather_compact_c8_packed_rows(cache, block_table, block_size, positions, *, output=None):
-    """Read stable-packed BF16 KV for the CANN FIA input adapter."""
+    """Read stable-packed BF16 KV with its invalid mask for attention."""
 
     queries, candidates = positions.shape
     if output is None:
@@ -1090,7 +1108,6 @@ def gather_compact_c8_batch(cache, block_table, block_size, positions, queries_p
     Retain the single-request reader for unsupported layouts or oversized rows.
     Existing FP32 dequantization and the final BF16 store stay unchanged.
     """
-    from .fia_lengths import PackedC8KV
 
     queries, candidates = positions.shape
     values, mask = output

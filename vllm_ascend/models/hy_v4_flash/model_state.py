@@ -3,174 +3,43 @@
 """HY4 Flash model state."""
 
 import ctypes
-from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
-from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.logger import logger as graph_logger
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
-from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.triton_utils import triton
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 
-from vllm_ascend.ascend_forward_context import enable_read_only_prefill_mc2_mask
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.models.hy_v4_flash.config import uses_decode_fusions, uses_eager_prefill_fusions, uses_prefill_ops
+from vllm_ascend.models.hy_v4_flash.rope import Hy4PrefillRopeState
+from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass import validate_backend as validate_catlass_backend
+from vllm_ascend.ops.cpu.hy4_engram_lookup import _lookup_library
 from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
+from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import (
+    pack_engram_row_hashes,
+    scatter_engram_rows,
+    try_gather_decode_engram_rows,
+)
+from vllm_ascend.ops.triton.hy_v4_flash.prepare import _fused_engram_hash_kernel as _fused_engram_hash_kernel
+from vllm_ascend.ops.triton.hy_v4_flash.prepare import (
+    _target_embedding_prepare_kernel as _target_embedding_prepare_kernel,
+)
 from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding
 from vllm_ascend.utils import lmhead_tp_enable
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 from .attention_metadata import flash_metadata_batch
-from .attention_ops import uses_decode_fusions
-from .config import uses_eager_prefill_fusions, uses_prefill_ops
-from .engram_kernels import (
-    pack_engram_row_hashes,
-    scatter_engram_rows,
-    try_gather_decode_engram_rows,
-)
-from .rope import Hy4PrefillRopeState, has_prefill_rope_row, prefill_rope_position
-from .sparse_catlass import validate_backend as validate_catlass_backend
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 
 MAX_FUSED_QUERY_LEN = 6
-
-
-@triton.jit
-def _fused_engram_hash_kernel(
-    ids,
-    starts,
-    mapping,
-    computed,
-    all_ids,
-    token_map,
-    multipliers,
-    primes,
-    offsets,
-    output,
-    rope_positions,
-    rope_prefill,
-    rope_delta,
-    rope_linear,
-    prefill_lens,
-    packed_output,
-    ALL_STRIDE: tl.constexpr,
-    OUT_LAYER_STRIDE: tl.constexpr,
-    OUT_TOKEN_STRIDE: tl.constexpr,
-    OUT_HEAD_STRIDE: tl.constexpr,
-    NREQ: tl.constexpr,
-    NTOK: tl.constexpr,
-    VOCAB: tl.constexpr,
-    DEPTH: tl.constexpr,
-    NHEAD: tl.constexpr,
-    TOTAL_HEADS: tl.constexpr,
-    MAX_QUERY: tl.constexpr,
-    PAD_ID: tl.constexpr,
-    PAD_TOKEN: tl.constexpr,
-    VISUAL_IDS: tl.constexpr,
-    BLOCK: tl.constexpr,
-    PAD_BLOCK: tl.constexpr,
-    WITH_ROPE: tl.constexpr,
-    ROPE_BLOCK: tl.constexpr,
-    ROPE_DIMS: tl.constexpr,
-    ROPE_STRIDE: tl.constexpr,
-    PREFILL_STRIDE: tl.constexpr,
-    WITH_PACKED_OUTPUT: tl.constexpr,
-):
-    layer = tl.program_id(0)
-    req = tl.program_id(1)
-    if req == NREQ:
-        # Disjoint stores from request programs; covers even an all-empty batch.
-        end = tl.load(starts + NREQ)
-        pad_lane = tl.arange(0, PAD_BLOCK)
-        token = pad_lane // TOTAL_HEADS
-        pad_head = pad_lane % TOTAL_HEADS
-        tl.store(
-            output + layer * OUT_LAYER_STRIDE + token * OUT_TOKEN_STRIDE + pad_head * OUT_HEAD_STRIDE,
-            -1,
-            (token >= end) & (token < NTOK),
-        )
-        if WITH_PACKED_OUTPUT:
-            tl.store(
-                packed_output + (layer * NTOK + token) * TOTAL_HEADS + pad_head, -1, (token >= end) & (token < NTOK)
-            )
-    else:
-        first = tl.load(starts + req)
-        stop = tl.load(starts + req + 1)
-        state = tl.load(mapping + req)
-        num_computed = tl.load(computed + state)
-        lane = tl.arange(0, BLOCK)
-        local = lane // TOTAL_HEADS
-        head = lane % TOTAL_HEADS
-        position = first + local
-        live = (local < MAX_QUERY) & (position < stop) & (position < NTOK)
-        if WITH_ROPE:
-            if layer == 0:
-                # Use contiguous token lanes, independent of the hash heads.
-                rope_lane = tl.arange(0, ROPE_BLOCK)
-                rope_index = first + rope_lane
-                rope_live = (rope_lane < MAX_QUERY) & (rope_index < stop) & (rope_index < NTOK)
-                prefill_len = tl.load(prefill_lens + state)
-                delta = tl.load(rope_delta + state)
-                orig_pos = num_computed + rope_lane
-                use_rope_table = has_prefill_rope_row(rope_linear, state, num_computed < prefill_len)
-                for dim in tl.static_range(ROPE_DIMS):
-                    pos = prefill_rope_position(
-                        rope_prefill + (state.to(tl.int64) * ROPE_DIMS + dim) * PREFILL_STRIDE,
-                        orig_pos,
-                        delta,
-                        rope_live,
-                        use_rope_table,
-                    )
-                    tl.store(rope_positions + dim * ROPE_STRIDE + rope_index, pos, rope_live)
-        current = tl.load(ids + tl.maximum(position, 0), live, other=-1).to(tl.int64)
-        invalid = (current < 0) | (current >= VOCAB) | (current == PAD_TOKEN)
-        for visual in tl.static_range(len(VISUAL_IDS)):
-            invalid = invalid | (current == VISUAL_IDS[visual])
-        rolling = tl.full((BLOCK,), 0, tl.int64)
-        blocked = tl.full((BLOCK,), False, tl.int1)
-        for shift in tl.static_range(DEPTH + 1):
-            preceding = local - shift
-            in_current = preceding >= 0
-            input_pos = tl.maximum(position - shift, 0)
-            history_pos = num_computed + preceding
-            safe_history_pos = tl.maximum(history_pos, 0)
-            current_source = tl.load(ids + input_pos, live & in_current, other=-1)
-            history_source = tl.load(
-                all_ids + state * ALL_STRIDE + safe_history_pos,
-                live & ~in_current & (history_pos >= 0),
-                other=-1,
-            )
-            source = tl.where(in_current, current_source, history_source).to(tl.int64)
-            blocked = blocked | (source < 0) | (source >= VOCAB)
-            safe_source = tl.minimum(tl.maximum(source, 0), VOCAB - 1)
-            mapped = tl.load(token_map + safe_source, live, other=0).to(tl.int64)
-            mapped = tl.where(blocked, PAD_ID, mapped).to(tl.int64)
-            factor = tl.load(multipliers + layer * (DEPTH + 1) + shift)
-            rolling = rolling ^ (mapped * factor)
-            if shift > 0:
-                order_head = (shift - 1) * NHEAD + head % NHEAD
-                prime = tl.load(primes + layer * TOTAL_HEADS + order_head)
-                offset = tl.load(offsets + layer * TOTAL_HEADS + order_head)
-                # Triton integer remainder is truncating. PyTorch '%' with a
-                # positive prime is floor remainder, also for signed overflow.
-                rem = rolling % prime
-                rem = tl.where(rem < 0, rem + prime, rem)
-                value = tl.where(invalid, -1, rem + offset).to(tl.int32)
-                write = live & (head // NHEAD == shift - 1)
-                tl.store(
-                    output + layer * OUT_LAYER_STRIDE + position * OUT_TOKEN_STRIDE + head * OUT_HEAD_STRIDE,
-                    value,
-                    write,
-                )
-                if WITH_PACKED_OUTPUT:
-                    tl.store(packed_output + (layer * NTOK + position) * TOTAL_HEADS + head, value, write)
 
 
 def fused_engram_hashes(
@@ -282,27 +151,6 @@ def fused_engram_hashes(
     return output
 
 
-@triton.jit
-def _target_embedding_prepare_kernel(
-    ids,
-    weight,
-    output,
-    ID_STRIDE: tl.constexpr,
-    WEIGHT_ROW: tl.constexpr,
-    WEIGHT_COL: tl.constexpr,
-    OUTPUT_ROW: tl.constexpr,
-    OUTPUT_COL: tl.constexpr,
-    HIDDEN: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0)
-    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    token = tl.load(ids + row * ID_STRIDE).to(tl.int64)
-    token = tl.maximum(token, 0)
-    values = tl.load(weight + token * WEIGHT_ROW + col * WEIGHT_COL, col < HIDDEN, other=0)
-    tl.store(output + row * OUTPUT_ROW + col * OUTPUT_COL, values, col < HIDDEN)
-
-
 def _supports_fused_query_lengths(input_batch):
     starts = input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
     return all(0 <= int(end) - int(start) <= MAX_FUSED_QUERY_LEN for start, end in zip(starts, starts[1:]))
@@ -385,6 +233,8 @@ def try_prepare_target_embeddings(state, scheduled_encoder_inputs, input_batch, 
 
 
 class FlashAclGraphManager(ModelAclGraphManager):
+    graphs: dict[Any, Any]
+
     def capture(self, model, model_state, *args, **kwargs):
         super().capture(model, model_state, *args, **kwargs)
         self._short_graphs = {}
@@ -398,7 +248,6 @@ class FlashAclGraphManager(ModelAclGraphManager):
         if not layers:
             return
         self._short_limits = {layer.layer_name: (layer.indexer.budget + 1) * layer.indexer.ratio for layer in layers}
-        self._short_limit = max(self._short_limits.values())
         long_graphs = self.graphs
         self.graphs = {}
         try:
@@ -436,21 +285,10 @@ class FlashAclGraphManager(ModelAclGraphManager):
             num_ubatches=num_ubatches,
         )
 
-    def has_device_length_only_graph(self, desc):
-        # Inspect the actual long capture, including operator fallback choices.
-        # Any host-update task is conservatively unsupported, even if its
-        # provider might not consume lengths. Unknown graph types also sync.
-        graph = self.graphs.get(desc)
-        return isinstance(graph, UpdatableGraph) and not graph.tasks and not graph.provider_sizes
-
     def run_fullgraph(self, desc):
         short_graph = getattr(self, "_short_graphs", {}).get(desc)
         state = self.model_runner.model_state
-        if (
-            short_graph is not None
-            and not state._skip_decode_cpu_length_wait
-            and self._can_replay_short_graph(state.attn_metadata)
-        ):
+        if short_graph is not None and self._can_replay_short_graph(state.attn_metadata):
             original = self.graphs[desc]
             self.graphs[desc] = short_graph
             try:
@@ -465,6 +303,12 @@ class FlashAclGraphManager(ModelAclGraphManager):
             desc.num_tokens,
         )
         return output
+
+    def _updatable_graph_replay(self, desc, attn_metadata):
+        graph = self.graphs[desc]
+        if isinstance(graph, UpdatableGraph) and not graph.tasks and not graph.provider_sizes:
+            return ModelCudaGraphManager.run_fullgraph(self, desc)
+        return super()._updatable_graph_replay(desc, attn_metadata)
 
     def _can_replay_short_graph(self, metadata):
         if not isinstance(metadata, dict):
@@ -489,26 +333,6 @@ logger = init_logger_ascend(__name__)
 
 NUM_LAYERS = 4
 METADATA_FIELDS = 4
-
-
-@lru_cache(maxsize=1)
-def _lookup_library():
-    """Retain one library handle for this worker process; CDLL calls release the GIL."""
-    try:
-        library = ctypes.CDLL(str(Path(__file__).with_name("engram_row_lookup_cpu.so")))
-        fn = library.hy4_engram_rows
-        fn.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_int64),
-            ctypes.c_void_p,
-            *([ctypes.c_int64] * 5),
-        ]
-        fn.restype = ctypes.c_int
-        return library, fn
-    except (OSError, AttributeError) as exc:
-        graph_logger.warning_once("HYV4 row preparation native library unavailable; retaining original path: %s", exc)
-        return None
 
 
 class _RowWorkspace:
@@ -539,39 +363,8 @@ def _lookup_engram_rows(fn, args):
         raise RuntimeError(f"Engram native row lookup contract failed: {result}")
 
 
-def _lookup_engram_rows_after_download(download, fn, args):
-    # Wait for this batch's D2H on the worker, while the caller builds CPU
-    # metadata. The ticket retains pinned buffers until this task is joined.
-    # All copies, kernels, and consumed-event recording stay on the caller.
-    download.synchronize()
-    _lookup_engram_rows(fn, args)
-
-
-class _PendingEngramRows:
-    def __init__(self, future, workspace, rows, row_count, shape):
-        self.future = future
-        self.workspace = workspace
-        self.rows = rows
-        self.row_count = row_count
-        self.shape = shape
-
-    def wait(self):
-        self.future.result()
-
-    def finish(self):
-        self.wait()
-        workspace = self.workspace
-        host_rows = workspace.row_host[: self.row_count]
-        device_rows = workspace.row_device[: self.row_count].view(NUM_LAYERS, *self.shape)
-        device_rows.copy_(host_rows.view(NUM_LAYERS, *self.shape), non_blocking=True)
-        if not scatter_engram_rows(device_rows, self.rows):
-            raise RuntimeError("Validated Engram row scatter unexpectedly declined")
-        workspace.consumed.record(torch.npu.current_stream(device_rows.device))
-        workspace.pending = True
-
-
-def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None, *, executor=None):
-    """Return False on fallback, True when complete, or a task to finish on the caller stream."""
+def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None):
+    """Prepare native CPU lookup rows through the model input hook."""
     embeddings = state._engram_embeddings
     if (
         len(rows) != NUM_LAYERS
@@ -668,9 +461,6 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None, *, executor
         shape[1],
         shape[2],
     )
-    if executor is not None:
-        future = executor.submit(_lookup_engram_rows_after_download, workspace.download, fn, args)
-        return _PendingEngramRows(future, workspace, rows, row_count, shape)
     workspace.download.synchronize()  # Synchronous fallback retains its original dependency.
     _lookup_engram_rows(fn, args)
     device_rows = workspace.row_device[:row_count].view(NUM_LAYERS, *shape)
@@ -686,6 +476,9 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None, *, executor
 
 
 class FlashModelState(AscendModelState):
+    rope_state: Any
+    _prefill_vocab_embedding: Any
+    _graph_hashes: Any
     aclgraph_manager_cls = FlashAclGraphManager
 
     def __init__(self, vllm_config, model, encoder_cache, device):
@@ -694,7 +487,6 @@ class FlashModelState(AscendModelState):
             validate_catlass_backend()
         self._decode_optimizations = uses_decode_fusions(vllm_config) and device.type == "npu"
         self._graph_decode = False
-        self._skip_decode_cpu_length_wait = False
         self._reuse_eager_embeddings = (
             uses_prefill_ops(vllm_config)
             and vllm_config.model_config.enforce_eager
@@ -713,7 +505,7 @@ class FlashModelState(AscendModelState):
         language_model = getattr(model, "language_model", model)
         self._flash_model = language_model.model
         self._prefill_vocab_embedding = None
-        if self._use_prefill_fusions and self._flash_model.start_layer == 0:
+        if self._use_prefill_fusions and self._flash_model.start_layer == 0 and not self.supports_mm_inputs:
             embedding = self._flash_model.embed_tokens
             if (
                 self.prompt_embeds_state is None
@@ -764,28 +556,27 @@ class FlashModelState(AscendModelState):
                 for embedding in self._engram_embeddings
             )
 
-    def create_prefill_batch_preparer(self, max_num_reqs, device, padding):
-        if type(self) is FlashModelState and uses_eager_prefill_fusions(self.vllm_config):
-            from .prefill import FlashPrefill
-
-            enable_read_only_prefill_mc2_mask()
-            return FlashPrefill(max_num_reqs, device, padding)
-        return None
-
     def _prepare_prefill_inputs(self, input_batch: "AscendInputBatch", req_states):
-        prefill = input_batch.prepared_prefill
-        rope_positions = prefill.rope_positions if prefill is not None else None
-        if rope_positions is None:
-            inputs = super().prepare_inputs(input_batch, req_states)
-        else:
-            inputs = {"positions": rope_positions}
-            inputs.update(self.prepare_engram_inputs(input_batch, req_states))
-        indices = prefill.vocab_indices if prefill is not None else None
-        if indices is not None and not self.supports_mm_inputs:
-            embedding = self._prefill_vocab_embedding
-            inputs["inputs_embeds"] = embedding.sharded_lookup.embed_local_indices(embedding, indices)
-            prefill.text_vocab_embeddings = True
-        if prefill is not None and prefill.text_vocab_embeddings:
+        inputs = super().prepare_inputs(input_batch, req_states)
+        embedding = self._prefill_vocab_embedding
+        if (
+            embedding is not None
+            and not self.supports_mm_inputs
+            and not input_batch.is_dummy
+            and not self.kvpp_is_dummy_run
+            and self.num_new_sampled_tokens_per_step == 1
+            and input_batch.num_reqs == input_batch.num_reqs_after_padding
+            and input_batch.num_tokens == input_batch.num_tokens_after_padding
+            and self.vllm_config.parallel_config.decode_context_parallel_size == 1
+            and (input_batch.num_computed_prefill_tokens_np < input_batch.prefill_len_np).all()
+            and (
+                input_batch.num_computed_prefill_tokens_np + input_batch.num_scheduled_tokens
+                <= input_batch.prefill_len_np
+            ).all()
+        ):
+            # Reuse the embedding's standard rank-local lookup. This runs in
+            # ModelState.prepare_inputs after the common token preparation.
+            inputs["inputs_embeds"] = embedding(input_batch.input_ids)
             inputs["first_ihc_vocab"] = True
         worker = self.prompt_logprobs_worker
         if (
@@ -809,30 +600,11 @@ class FlashModelState(AscendModelState):
             hidden_states = self._flash_model.finish_hidden_states(hidden_states)
         return super().compute_sample_logits(hidden_states)
 
-    def can_skip_decode_cpu_length_wait(self, batch, desc, manager):
-        # Prompt lengths and completed-prefill state are exact scheduler data;
-        # they do not depend on acceptance counts from the last target step.
-        # Limit the first candidate to long prompts on the audited DFly path.
-        if (
-            not self._decode_optimizations
-            or self.kvpp_is_dummy_run
-            or not getattr(self._flash_model, "uses_dfly", False)
-            or desc.cg_mode != CUDAGraphMode.FULL
-            or batch.has_prefill
-            or not batch.req_ids
-            or not isinstance(manager, FlashAclGraphManager)
-        ):
-            return False
-        short_limit = getattr(manager, "_short_limit", None)
-        return (
-            short_limit is not None
-            and all(length > short_limit for length in batch.prefill_len_np)
-            and all(done >= length for done, length in zip(batch.num_computed_prefill_tokens_np, batch.prefill_len_np))
-            and manager.has_device_length_only_graph(desc)
-        )
+    def can_skip_spec_cpu_length_sync(self) -> bool:
+        """Use the common runner's global device-length policy for DFly."""
+        return self._decode_optimizations and self._flash_model.uses_dfly
 
-    def _prepare_attn_metadata(self, input_batch, cudagraph_mode, *args, **kwargs):
-        self._skip_decode_cpu_length_wait = getattr(input_batch, "hy4_skip_cpu_length_wait", False)
+    def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
         self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
         if (
             self._decode_optimizations
@@ -843,58 +615,6 @@ class FlashModelState(AscendModelState):
             with flash_metadata_batch():
                 return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
         return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
-
-    def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
-        req_states = getattr(input_batch, "hy4_engram_req_states", None)
-        if req_states is None:
-            return self._prepare_attn_metadata(input_batch, cudagraph_mode, *args, **kwargs)
-        return self.prepare_attn_with_engram(input_batch, req_states, cudagraph_mode, *args, **kwargs)
-
-    def prepare_attn_with_engram(self, input_batch, req_states, cudagraph_mode, *args, **kwargs):
-        """Overlap native CPU lookup with metadata, then join on the caller stream."""
-        self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
-        parallel = self.vllm_config.parallel_config
-        eligible = (
-            self._can_fuse_rope_hash(input_batch)
-            and not getattr(input_batch, "has_prefill", True)
-            and not kwargs.get("for_capture", False)
-            and not self._reuse_eager_embeddings
-            and getattr(self._flash_model, "uses_dfly", False)
-            and parallel.pipeline_parallel_size == 1
-            and parallel.prefill_context_parallel_size == 1
-            and parallel.decode_context_parallel_size == 1
-            and self.prompt_embeds_state is None
-            and self.mm_pruner is None
-            and getattr(input_batch, "hy4_lookback_token_ids", None) is None
-        )
-        if not eligible:
-            return self._prepare_attn_metadata(input_batch, cudagraph_mode, *args, **kwargs)
-        if getattr(self, "_engram_pending_rows", None) is not None:
-            raise RuntimeError("Previous Engram lookup was not joined")
-        self._engram_defer_lookup = True
-        try:
-            prepared = self.prepare_engram_inputs(input_batch, req_states, rope_state=self.rope_state)
-            metadata = self._prepare_attn_metadata(input_batch, cudagraph_mode, *args, **kwargs)
-            pending = getattr(self, "_engram_pending_rows", None)
-            if pending is not None:
-                pending.finish()
-                self._engram_pending_rows = None
-                graph_logger.info_once("HY4 Engram native CPU lookup overlaps attention metadata; joined before replay")
-            # A per-batch result avoids rehashing or reusing another batch's inputs.
-            input_batch.hy4_prepared_engram_inputs = prepared
-            return metadata
-        finally:
-            self._engram_defer_lookup = False
-            pending = getattr(self, "_engram_pending_rows", None)
-            try:
-                if pending is not None:
-                    pending.wait()
-            finally:
-                self._engram_pending_rows = None
-
-    def prefill_vocab_parameters(self):
-        embedding = self._prefill_vocab_embedding
-        return None if embedding is None else embedding.sharded_lookup.shard_parameters(embedding)
 
     def prepare_inputs_embeds(
         self, scheduled_encoder_inputs, input_batch: "AscendInputBatch", req_states
@@ -919,19 +639,11 @@ class FlashModelState(AscendModelState):
         input_ids = input_batch.input_ids[:num_tokens]
         self.execute_mm_encoder(scheduled_encoder_inputs)
         mm_embeds, is_mm_embed = self.gather_mm_embeddings(input_batch)
-        prefill = input_batch.prepared_prefill
-        indices = prefill.vocab_indices if prefill is not None else None
-        needs_mm_token_mask = is_mm_embed is not None and getattr(self.model, "_has_oov_mm_tokens", False)
-        if indices is not None and not mm_embeds and not needs_mm_token_mask:
-            embedding = self._prefill_vocab_embedding
-            embeddings = embedding.sharded_lookup.embed_local_indices(embedding, indices)
-            prefill.text_vocab_embeddings = True
-        else:
-            embeddings = self.model.embed_input_ids(
-                input_ids,
-                multimodal_embeddings=mm_embeds,
-                is_multimodal=is_mm_embed,
-            )
+        embeddings = self.model.embed_input_ids(
+            input_ids,
+            multimodal_embeddings=mm_embeds,
+            is_multimodal=is_mm_embed,
+        )
         buffer = self.encoder_runner.inputs_embeds
 
         # Eager Prefill consumes the newly produced embeddings immediately.
@@ -956,7 +668,6 @@ class FlashModelState(AscendModelState):
             and self.model.token_lookback_depth > 0
             and input_batch.num_tokens_after_padding > 0
             and self.rope_state is not None
-            and (input_batch.prepared_prefill is None or input_batch.prepared_prefill.lookback_token_ids is None)
             # Original RopeState launches once for every mapping entry, while
             # hash uses num_reqs. Fall back if those scopes differ (padding).
             and input_batch.idx_mapping.ndim == 1
@@ -965,11 +676,6 @@ class FlashModelState(AscendModelState):
         )
 
     def prepare_inputs(self, input_batch, req_states):
-        prepared = getattr(input_batch, "hy4_prepared_engram_inputs", None)
-        if prepared is not None:
-            del input_batch.hy4_prepared_engram_inputs
-            prepared["positions"] = self.rope_state.get_positions(input_batch.num_tokens_after_padding)
-            return prepared
         if self._reuse_eager_embeddings:
             return self._prepare_prefill_inputs(input_batch, req_states)
         if not self._can_fuse_rope_hash(input_batch):
@@ -984,10 +690,6 @@ class FlashModelState(AscendModelState):
         depth = self.model.token_lookback_depth
         if depth == 0:
             return {}
-        prefill = input_batch.prepared_prefill
-        history = prefill.lookback_token_ids if prefill is not None else None
-        if history is not None:
-            return {"lookback_token_ids": history}
         # Decide once for the whole batch. Only the CPU path needs a compact
         # second copy of the hashes for its device-to-host transfer.
         use_uva = (
@@ -1110,19 +812,8 @@ class FlashModelState(AscendModelState):
                 embedding.prefetch_rows(layer_hashes, out=output)
             logger.info_once("HYV4 Decode uses mapped NPU BF16 Engram lookup")
             return
-        if self._decode_optimizations:
-            executor = None
-            if getattr(self, "_engram_defer_lookup", False):
-                executor = getattr(self, "_engram_lookup_executor", None)
-                if executor is None:
-                    executor = self._engram_lookup_executor = ThreadPoolExecutor(
-                        max_workers=1, thread_name_prefix="hy4-engram-lookup"
-                    )
-            result = try_prepare_engram_rows(self, hashes, rows, packed_hashes, executor=executor)
-            if result:
-                if executor is not None and result is not True:
-                    self._engram_pending_rows = result
-                return
+        if self._decode_optimizations and try_prepare_engram_rows(self, hashes, rows, packed_hashes):
+            return
         if rows and all(
             output.shape == rows[0].shape
             and embedding.embedding.weight.device.type == "cpu"

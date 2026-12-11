@@ -3,7 +3,7 @@
 """Paged MLA execution and attention backend registration for HY4 Flash on Ascend."""
 
 from functools import partial
-from typing import ClassVar
+from typing import Any, ClassVar, cast
 
 import torch
 from vllm.config.cache import CacheDType
@@ -16,12 +16,10 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
-
-from . import attention_ops as triton_ops
-from . import compressed_indexer, sparse_catlass
-from .attention_metadata import FlashAttentionMetadata, flash_request_fields
-from .attention_ops import (
+from vllm_ascend.models.hy_v4_flash import compressed_indexer
+from vllm_ascend.ops.catlass.hy_v4_flash import sparse_catlass
+from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     BATCH_VERIFY_MAX_QUERIES,
     BATCH_VERIFY_SPARSE_SHAPE,
     BATCH_VERIFY_SWA_SHAPE,
@@ -31,26 +29,29 @@ from .attention_ops import (
     _head_bmm,
     is_prefill_batch,
     logical_positions,
+    mla_context,
     native_indexpool_select,
-    native_mla_context,
     prepare_indexpool_selection,
     reuse_prefill_metadata,
     window_candidates,
 )
-from .cache import (
+from vllm_ascend.ops.triton.hy_v4_flash.cache import (
     copy_paged_cache_lanes,
     empty_packed_c8_rows,
     gather_compact_c8_packed_rows,
     supports_c8_qk_heads,
     supports_paged_cache_copy,
 )
-from .indexpool_ops import (
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import (
     INDEX_DIM,
     select_pool_candidates,
     sparse_candidates,
     supports_c8_page_layout,
     write_pool_scores,
 )
+from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
+
+from .attention_metadata import FlashAttentionMetadata, flash_request_fields
 
 logger = init_logger_ascend(__name__)
 
@@ -108,6 +109,40 @@ class FlashAttentionBackend(CacheOnlyAttentionBackend):
     @staticmethod
     def get_impl_cls():
         return FlashAttentionImpl
+
+    @staticmethod
+    def allocate_kv_cache(config, device, allocate, *, vllm_config):
+        """Use vLLM's allocator without changing the packed C8 page contract."""
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+        from vllm.v1.worker.utils import allocate_kv_cache
+
+        from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+            get_layerwise_reuse_layout,
+        )
+
+        from .config import uses_hy4_packed_cache_layout, validate_packed_cache_layout
+
+        specs = {
+            name: spec for group in config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
+        }
+        if not uses_hy4_packed_cache_layout(
+            vllm_config, list(specs.values()), layerwise_reuse=get_layerwise_reuse_layout(config) is not None
+        ):
+            return None
+
+        validate_packed_cache_layout(config, specs)
+        caches = allocate_kv_cache(config, device, KVCacheLayout.LBHNC, allocate=allocate)
+        compilation = getattr(vllm_config, "compilation_config", None)
+        layers = getattr(compilation, "static_forward_context", {})
+        for name, cache in caches.items():
+            if (allocate_draft_cache := getattr(layers.get(name), "allocate_dfly_c8_cache", None)) is not None:
+                allocate_draft_cache(cache, allocate)
+        return caches
+
+    @staticmethod
+    def reshape_kv_cache(raw_cache, spec, num_blocks):
+        return raw_cache.view(spec.dtype).view(num_blocks, spec.num_kv_heads, spec.block_size, spec.head_size)
 
 
 class FlashAttentionImpl(CacheOnlyAttentionImpl):
@@ -168,7 +203,7 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
             and snapshot is None
             and block_size == 64
         ):
-            from .window_flash256 import attend_expanded_window
+            from vllm_ascend.ops.triton.hy_v4_flash.window_flash256 import attend_expanded_window
 
             value = attend_expanded_window(
                 q_nope[:num_tokens],
@@ -223,7 +258,7 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
         if keys is not None and layer.incremental_index_pool:
             layer._update_index_pool(cache, block_size, meta, keys, positions)
         if layer.decode_index_pages is not None:
-            from .indexpool_ops import refresh_pages
+            from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import refresh_pages
 
             scales = layer.decode_index_scales
             for request, length in enumerate(meta.seq_lens):
@@ -244,7 +279,7 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                     )
         if index_stream is not None:
             main_stream.wait_stream(index_stream)
-            for projection in projected_index:
+            for projection in cast(tuple[torch.Tensor, ...], projected_index):
                 projection.record_stream(main_stream)
         return _attend_eager(
             layer,
@@ -283,7 +318,7 @@ def _select_sparse_prefill_fallback(
         score_pool = fallback_pool[:groups]
     select_candidates = sparse_candidates
     if use_cann_sparse:
-        from .indexpool_ops import select_partial_prefill_pool
+        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import select_partial_prefill_pool
 
         select_candidates = select_partial_prefill_pool
     if use_cann_sparse or can_store_bf16:
@@ -421,7 +456,7 @@ class _SparsePrefillAttention:
         )
 
     def collect_full_recall(self, available_rows, chunk):
-        from .indexpool_ops import build_full_recall_rows
+        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import build_full_recall_rows
 
         full_recall_end = (self.budget + 1) * self.ratio
         rows = max(0, min(available_rows, full_recall_end - self.first_position))
@@ -507,7 +542,7 @@ def _attend_eager(
     reuse_output=False,
     index_projections=None,
 ):
-    parts = [] if reuse_output else None
+    parts: list[torch.Tensor] | None = [] if reuse_output else None
 
     def write_output(start, stop, value):
         value = value.reshape_as(out[start:stop])
@@ -658,10 +693,10 @@ def _attend_eager(
             # Every query has a complete window, one row wider in history
             # than the preceding query. Use overlapping views of the gather.
             selected = shared_positions.unfold(0, layer.window, 1)
-            kv_selected = shared_kv.unfold(0, layer.window, 1).transpose(1, 2)
+            kv_selected = cast(torch.Tensor, shared_kv).unfold(0, layer.window, 1).transpose(1, 2)
             if snapshot is not None:
                 snapshot[start:stop, : layer.window].copy_(selected)
-            value = layer._attend_decoded(query[start:stop], selected, kv_selected, wv, token_start=start)
+            value = layer._attend_decoded(query[start:stop], selected, kv_selected, wv)
             write_output(start, stop, value)
             continue
         batch_sparse = (
@@ -742,7 +777,7 @@ def _attend_eager(
                     q_index, w_index = index_query[lo:hi], index_weight[lo:hi]
                     c8_rows = min(compressed_indexer.C8_BATCH_ROWS, (loop_stop - lo) // chunk * chunk)
                     if lo < li_c8_end:
-                        selected = li_c8_selected[lo - li_c8_start : hi - li_c8_start]
+                        selected = cast(torch.Tensor, li_c8_selected)[lo - li_c8_start : hi - li_c8_start]
                     elif (
                         use_c8_indexer
                         and hi - lo == QUERY_CHUNK
@@ -767,7 +802,7 @@ def _attend_eager(
                         )
                         logger.info_once("HYV4 Prefill uses the CANN C8 Lightning Indexer.")
                         if use_cann_sparse:
-                            sparse_prefill.rows.append(selected)
+                            cast(_SparsePrefillAttention, sparse_prefill).rows.append(selected)
                             processed_until = end
                             continue
                         # Ordinary attention consumes the same candidates a query tile at a time.
@@ -806,7 +841,7 @@ def _attend_eager(
                                 tail=tail,
                                 tp_shard=layer.shard_prefill_li and all_prefill,
                             )
-                            sparse_prefill.rows.append(selected)
+                            cast(_SparsePrefillAttention, sparse_prefill).rows.append(selected)
                             processed_until = end
                             continue
                         selected = compressed_indexer.select(
@@ -838,7 +873,7 @@ def _attend_eager(
                     visible = torch.arange(visible_len, device=hidden.device)
                     selected = visible.expand(hi - lo, -1).masked_fill(visible > logical[:, None], -1)
                 if use_cann_sparse:
-                    sparse_prefill.rows.append(selected)
+                    cast(_SparsePrefillAttention, sparse_prefill).rows.append(selected)
                     continue
                 if fuse_sparse_prefill:
                     scores, kv_selected = layer.ops.gather_c8_qk(query[lo:hi], cache, block_table, block_size, selected)
@@ -855,9 +890,8 @@ def _attend_eager(
                 kv_selected,
                 wv,
                 scores=scores,
-                query_fp32=prefill_query[lo - start : hi - start] if reuse_window else None,
+                query_fp32=cast(torch.Tensor, prefill_query)[lo - start : hi - start] if reuse_window else None,
                 fuse_prefill_logits=early_fusion and reuse_window,
-                token_start=lo,
             )
             write_output(lo, hi, value)
         if loop_stop < stop:
@@ -885,9 +919,7 @@ def _attend_eager(
                 kv_selected = shared_kv.index_select(0, valid_indices.flatten()).view(*selected.shape, -1)
             if snapshot is not None:
                 snapshot[start:stop, : selected.shape[-1]].copy_(selected)
-            value = layer._attend_decoded(
-                query[start:stop], selected, kv_selected, wv, split_pv=True, token_start=start
-            )
+            value = layer._attend_decoded(query[start:stop], selected, kv_selected, wv, split_pv=True)
             write_output(start, stop, value)
 
     if parts:
@@ -910,11 +942,11 @@ def _attend_eager(
 
 
 def _compact_c8_context(layer, query, cache, table, block_size, selected, prepared_metadata=None, seq_lens=None):
-    from .attention_ops import attend_compact_c8
+    from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8
 
     batch, queries, width = selected.shape
     if seq_lens is not None:
-        from .sparse_catlass_decode import attend
+        from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass_decode import attend
 
         context = attend(query, cache, table, block_size, selected, seq_lens, layer.learnable_sink_param, layer.scale)
         if context is not None:
@@ -925,7 +957,7 @@ def _compact_c8_context(layer, query, cache, table, block_size, selected, prepar
         slots = slice(requests.start * queries, requests.stop * queries)
         ids = selected[requests].reshape(size, queries * width)
         if getattr(layer, "decode_data_fusions", False):
-            from .cache import gather_packed_c8_rows
+            from vllm_ascend.ops.triton.hy_v4_flash.cache import gather_packed_c8_rows
 
             packed = gather_packed_c8_rows(cache, table[requests], block_size, ids)
         else:
@@ -972,7 +1004,7 @@ def _attend_decode_request(
         and index_query.is_contiguous()
         and index_weight.is_contiguous()
     ):
-        from .indexpool_ops import select_pages
+        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import select_pages
 
         selected = select_pages(
             index_query[start:stop],
@@ -1001,14 +1033,12 @@ def _attend_decode_request(
         rows = gather_compact_c8_packed_rows(cache, table, block_size, selected)
     else:
         rows = layer._gather_attention_rows(cache, table, block_size, selected, mask_padding=True)
-    context = native_mla_context(
+    context = mla_context(
         query[start:stop],
         selected,
         rows,
         layer.learnable_sink_param,
         layer.scale,
-        length_provider=layer._fia_length_provider(selected, start),
-        metadata=meta,
     )
     out[start:stop].copy_(_head_bmm(context, wv).reshape_as(out[start:stop]))
 
@@ -1022,7 +1052,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         # Cache only read-only tensors within this forward and stream.
         context = get_forward_context()
         stream = torch.npu.current_stream(query.device).npu_stream
-        key = (id(meta), num_tokens, query.device, stream)
+        key: tuple[Any, ...] = (id(meta), num_tokens, query.device, stream)
         geometry = context.additional_kwargs.setdefault("hy4_decode_geometry", {}).setdefault(key, {})
     layout = geometry.get("logical")
     if layout is None:
@@ -1067,7 +1097,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and query.device.type == "npu"
     ):
         if getattr(layer, "decode_data_fusions", False):
-            from .attention_ops import window_c8_selection
+            from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import window_c8_selection
 
             selected, metadata = window_c8_selection(logical, window)
         else:
@@ -1110,7 +1140,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         direct_rows = _can_gather_decode_rows(layer, cache, query.dtype)
         if direct_rows:
             rows = empty_packed_c8_rows(num_tokens, window, query.device)
-            from .cache import gather_compact_c8_batch
+            from vllm_ascend.ops.triton.hy_v4_flash.cache import gather_compact_c8_batch
 
             rows = gather_compact_c8_batch(
                 cache, meta.block_table[:batch_size], block_size, selected, num_queries, output=rows
@@ -1132,7 +1162,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                 start = request * num_queries
                 target = rows[start : start + num_queries].view(-1, rows.shape[-1])
                 torch.index_select(history, 0, window_rows, out=target)
-        layer._attend_decoded(query, selected, rows, wv, out[:num_tokens], graph_queries=num_queries)
+        layer._attend_decoded(query, selected, rows, wv, out[:num_tokens])
         out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
         return
 
@@ -1186,7 +1216,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     batched_selected = None
     # Keep paged selection within request counts with validated model accuracy.
     if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and batch_size in (2, 4, 8):
-        from .indexpool_ops import prepare_paged_indexpool_selection, select_pages
+        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import prepare_paged_indexpool_selection, select_pages
 
         logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")
         if batch_size == 8:
@@ -1309,7 +1339,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         batched_selected = torch.stack(per_request)
     if batch_sparse:
         logger.info_once("HYV4 Flash gathers sparse Decode C8 cache rows for the whole rank with CANN.")
-        selected = batched_selected
+        selected = cast(torch.Tensor, batched_selected)
         if snapshot is not None:
             snapshot[:num_tokens, : selected.shape[-1]].copy_(selected.flatten(0, 1))
         context = _compact_c8_context(
@@ -1360,7 +1390,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         if snapshot is not None:
             snapshot[start:stop, : selected.shape[-1]].copy_(selected)
         if not layer.use_pd_decode:
-            from .sparse_catlass_decode import attend
+            from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass_decode import attend
 
             context = attend(
                 query[start:stop],
@@ -1387,10 +1417,10 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             and num_queries == BATCH_VERIFY_MAX_QUERIES
             and selected.shape[-1] == 2048
         ):
-            from .attention_ops import attend_compact_c8
+            from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8
 
             if getattr(layer, "decode_data_fusions", False):
-                from .cache import gather_packed_c8_rows
+                from vllm_ascend.ops.triton.hy_v4_flash.cache import gather_packed_c8_rows
 
                 packed = gather_packed_c8_rows(cache, table, block_size, selected)
             else:
@@ -1427,8 +1457,6 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             rows,
             wv,
             out[start:stop],
-            token_start=start,
-            graph_queries=num_queries,
         )
     if shared_positions is not None:
         # Inactive queries may overlap live KV rows in the unfolded view.
@@ -1475,7 +1503,7 @@ def _write_decode_pool(layer, cache, table, keys, first, end, block_size):
     sidecar = {"c8_pages": (layer.decode_index_pages, scales)} if scales is not None else {}
     layer.ops.copy_pool_keys(cache, table, keys, first, block_size, ratio, write=True, end_group=end, **sidecar)
     if layer.decode_index_pages is not None and scales is None:
-        from .indexpool_ops import write_pages
+        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import write_pages
 
         write_pages(keys, layer.decode_index_pages, table, first, end, block_size)
 

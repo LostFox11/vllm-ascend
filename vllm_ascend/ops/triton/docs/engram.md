@@ -18,7 +18,7 @@ Triton implementations live in `ops/triton`. HY4-specific kernels live with the 
 
 ## HY4 Flash on Ascend 950DT
 
-The model-specific kernels live in [engram_kernels.py](../../../models/hy_v4_flash/engram_kernels.py).
+The model-specific kernels live in [engram_kernels.py](../hy_v4_flash/engram_kernels.py).
 HY4 keeps table ownership and checkpoint loading in its model layer. The
 worker schedules native host lookup and owns the pinned buffers until
 the device has consumed them. The model uses the V4.1 host registration
@@ -39,9 +39,10 @@ implementation for private and DP-shared UVA tables.
 
 ### Four-layer BF16 Decode lookup
 
-On a dedicated HY4 Flash Decode worker with FULL graphs on Ascend 950,
-`enable_decode_engram_uva=true` requests read-only NPU mappings for private
-or DP-shared CPU BF16 tables. The CPU still loads the checkpoint. With all
+On a dedicated HY4 Flash Decode worker with FULL graphs and Triton on Ascend 950,
+Engram `cpu_offload=true` automatically selects read-only NPU mappings for private
+or DP-shared CPU BF16 tables, without an additional Decode switch.
+The CPU still loads the checkpoint. With all
 tables mapped, the hash kernel writes only the graph hashes. The lookup
 consumes them on the same stream before replay. A missing mapping retains
 the CPU lookup and its compact hash staging buffer. Shared registration

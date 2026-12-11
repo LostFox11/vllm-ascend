@@ -1,16 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Experimental direct-paged C8 attention for HY4 sparse Decode."""
+"""Direct-paged C8 attention for supported HY4 sparse Decode inputs."""
 
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 
 
 def attend(query, cache, table, block_size, selected, seq_lens, sink, scale):
-    if not get_ascend_config().enable_sparse_decode_catlass or selected.ndim != 3:
+    if selected.ndim != 3:
         return None
     batch, queries, width = selected.shape
     if not (
@@ -42,7 +41,7 @@ def attend(query, cache, table, block_size, selected, seq_lens, sink, scale):
         and all(t.device == query.device for t in (cache, table, selected, seq_lens, sink))
     ):
         return None
-    from .sparse_catlass_kernel import paged_sparse_attention
+    from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass_kernel import paged_sparse_attention
 
     if block_size == 128:
         table = torch.stack((table * 2, table * 2 + 1), dim=-1).flatten(1)

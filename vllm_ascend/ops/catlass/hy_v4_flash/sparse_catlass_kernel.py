@@ -11,13 +11,14 @@
 
 import builtins
 from dataclasses import dataclass
+from typing import Any
 
 import catlass.tla as tla
 import torch
 import torch_npu
 from catlass.tla.runtime import from_dlpack
 
-from .sparse_catlass_compile import compile_kernel
+from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass_compile import compile_kernel
 
 
 def _vector_layout(count, stride):
@@ -533,9 +534,9 @@ def _single_query_insert_nz(dst, src, rows, dst_rows, src_rows, cols):
 
 _DECODE_CHUNK_ROWS = 16
 NPU_ARCH = "--npu-arch 3510"
-_EXECUTOR_CACHE = {}
+_EXECUTOR_CACHE: dict[tuple[Any, ...], Any] = {}
 _EXECUTOR_CACHE_LIMIT = 16
-_DEV_PROP = {}
+_DEV_PROP: dict[str, int] = {}
 
 
 def _cube_cores(device):
@@ -1325,6 +1326,7 @@ def _mode2_query_range(
     trim_visible=None,
     full_history: tla.Constexpr[bool] = False,
 ):
+    # Keep query traversal, record prefetch and the online QK/softmax/PV pipeline together.
     m = Q_ROWS
     rows = m // 2
     cache_mode = tla.Int32(4 if bypass_kv_cache else 0)

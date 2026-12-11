@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HY4 Flash attention ops."""
 
+from __future__ import annotations
+
 from functools import lru_cache
+from typing import TYPE_CHECKING, TypeGuard
 
 import torch
 import torch_npu
@@ -11,12 +14,14 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.ops.triton.hy_v4_flash import cache, indexpool_ops
+from vllm_ascend.ops.triton.hy_v4_flash.cache import PackedC8KV, dequantize_c8_rows
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
-from . import cache, indexpool_ops
-from .attention_metadata import PackedC8KV
-from .config import uses_decode_fusions as uses_decode_fusions
+if TYPE_CHECKING:
+    from vllm_ascend.models.hy_v4_flash.attention_metadata import FlashAttentionMetadata
+
 
 gather_c8_qk = cache.gather_c8_qk
 gather_c8_rows = cache.gather_c8_rows
@@ -295,12 +300,12 @@ def expand_decode_candidates(groups, visible):
     return output
 
 
-def is_prefill_batch(batch):
+def is_prefill_batch(batch: FlashAttentionMetadata | None) -> TypeGuard[FlashAttentionMetadata]:
     """Pure prefill requires a known flag for every request in this batch."""
     return batch is not None and bool(batch.prefill_reqs) and all(batch.prefill_reqs)
 
 
-def is_decode_batch(batch):
+def is_decode_batch(batch: FlashAttentionMetadata | None) -> TypeGuard[FlashAttentionMetadata]:
     return batch is not None and bool(batch.prefill_reqs) and not any(batch.prefill_reqs)
 
 
@@ -319,92 +324,8 @@ def native_rms_norm(value, norm):
     return torch_npu.npu_rms_norm(value, gamma, eps)[0].to(dtype)
 
 
-def _fia_kv_inputs(query, selected, kv):
-    """Adapt legacy and stable-packed C8 layouts to the original FIA ABI."""
-    from .cache import compact_kv_rows
-
-    if isinstance(kv, PackedC8KV):
-        keys = kv.values.to(query.dtype)
-        return (
-            keys[..., :512].unsqueeze(2).contiguous(),
-            keys[..., 512:].unsqueeze(2).contiguous(),
-        )
-    if isinstance(kv, tuple):
-        nope, rope, _ = kv
-        nope, rope = nope.to(query.dtype), rope.to(query.dtype)
-    else:
-        keys = kv.to(query.dtype).unsqueeze(2)
-        nope = keys[..., :512].contiguous()
-        rope = keys[..., 512:].contiguous()
-    return compact_kv_rows(selected, nope, rope)
-
-
-def native_mla_context(
-    query, selected, kv, sink, scale, *, length_provider=None, metadata=None, scores=None, query_fp32=None
-):
-    """Run CANN FIA; retain fused sink correction and updatable graph tasks."""
-    if query.device.type != "npu":
-        return _reference_mla_context(
-            query,
-            selected,
-            kv,
-            sink,
-            scale,
-            length_provider=length_provider,
-            metadata=metadata,
-            scores=scores,
-            query_fp32=query_fp32,
-        )
-    nope, rope = _fia_kv_inputs(query, selected, kv)
-    kwargs = dict(
-        query=query[..., :512].unsqueeze(1).contiguous(),
-        key=nope,
-        value=nope,
-        query_rope=query[..., 512:].unsqueeze(1).contiguous(),
-        key_rope=rope,
-        num_query_heads=query.shape[1],
-        num_key_value_heads=1,
-        input_layout="BSND",
-        sparse_mode=0,
-        actual_seq_qlen=[1] * query.shape[0],
-        softmax_scale=scale,
-        return_softmax_lse=True,
-    )
-    kwargs.update(length_provider.resolve(metadata))
-    if query.device.type == "npu" and torch.npu.is_current_stream_capturing():
-        from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
-
-        workspace_kwargs = {**kwargs, "actual_seq_kvlen": [selected.shape[1]] * query.shape[0]}
-        # Sequential FIA calls on one stream can reuse scratch storage. The
-        # provider is call-specific metadata, not a workspace shape identity.
-        workspace_key = (
-            "hy4.mla.fia.workspace",
-            tuple(kwargs["query"].shape),
-            tuple(nope.shape),
-            tuple(rope.shape),
-            query.dtype,
-            torch.npu.current_stream().npu_stream,
-        )
-        workspace = get_capture_resource(
-            workspace_key,
-            lambda: torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(**workspace_kwargs),
-        )
-        output = torch.empty((query.shape[0], 1, query.shape[1], 512), dtype=query.dtype, device=query.device)
-        lse = torch.empty((query.shape[0], query.shape[1], 1, 1), dtype=torch.float32, device=query.device)
-        register_task(
-            torch_npu.npu_fused_infer_attention_score_v2.out,
-            {**kwargs, "workspace": workspace, "out": [output, lse]},
-            length_provider,
-        )
-    else:
-        output, lse = torch_npu.npu_fused_infer_attention_score_v2(**kwargs)
-    return fused_sink_context(output.squeeze(1), lse, sink, selected)
-
-
-def _reference_mla_context(
-    query, selected, kv, sink, scale, *, length_provider, metadata, scores=None, query_fp32=None
-):
-    """CPU reference only; the NPU runtime uses CANN FIA."""
+def mla_context(query, selected, kv, sink, scale, *, scores=None, query_fp32=None):
+    """Tensor-only FP32 fallback preserving packed-row masks and the sink."""
 
     invalid_mask = None
     if isinstance(kv, PackedC8KV):
@@ -417,9 +338,9 @@ def _reference_mla_context(
         values = torch.cat((nope[:, :, 0].float(), rope[:, :, 0].float()), dim=-1)
         invalid_mask = mask
     else:
-        values = kv.float()
+        values = kv
+    values = values.float()
     attention_query = query if query_fp32 is None else query_fp32
-    # CPU execution is for reference tests; no CANN/Triton launch is possible.
     if scores is None:
         scores = torch.bmm(attention_query.float(), values.transpose(1, 2))
     invalid = selected < 0 if invalid_mask is None else invalid_mask.reshape_as(selected)
@@ -433,7 +354,7 @@ def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
     """Map HY4's even/odd input to CANN half layout and retain its output order."""
     layout = None
     if fuse_layout:
-        from .rope import pack_rope_inputs
+        from vllm_ascend.ops.triton.hy_v4_flash.rope import pack_rope_inputs
 
         layout = pack_rope_inputs(even, odd, cos, sin)
     if layout is None:
@@ -453,7 +374,7 @@ def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
         rotary_mode="half",
     ).reshape_as(packed)
     if fuse_layout and torch.npu.is_current_stream_capturing():
-        from .rope import pack_indexpool_rope_output
+        from vllm_ascend.ops.triton.hy_v4_flash.rope import pack_indexpool_rope_output
 
         return pack_indexpool_rope_output(nope, rotated)
     return torch.cat((nope, rotated.to(dtype)), -1)
@@ -580,60 +501,6 @@ def sparse_lengths(num_pages, queries, length, device):
         ("c8_sparse_lengths", num_pages, queries, length),
         lambda: _make_sparse_lengths(num_pages, queries, length, device),
     )
-
-
-HEADS_PER_PROGRAM = 8
-
-
-@triton.jit
-def _sink_context_kernel(
-    context,
-    lse,
-    sink,
-    selected,
-    output,
-    heads: tl.constexpr,
-    width: tl.constexpr,
-    candidates: tl.constexpr,
-    candidate_block: tl.constexpr,
-    head_block: tl.constexpr,
-    value_block: tl.constexpr,
-):
-    row = tl.program_id(0)
-    head = tl.program_id(1) * head_block + tl.arange(0, head_block)
-    col = tl.arange(0, value_block)
-    valid_head = head < heads
-    index = tl.arange(0, candidate_block)
-    position = tl.load(selected + row * candidates + index, index < candidates, -1)
-    valid_row = tl.sum((position >= 0).to(tl.int32), 0) > 0
-    normalization = tl.load(lse + row * heads + head, valid_head, 0).to(tl.float32)
-    bias = tl.load(sink + head, valid_head, 0).to(tl.float32)
-    ratio = tl.sigmoid(normalization - bias)
-    offset = (row * heads + head[:, None]) * width + col[None, :]
-    live = valid_head[:, None] & (col[None, :] < width)
-    value = tl.load(context + offset, live, 0).to(tl.float32)
-    corrected = tl.where(valid_row, value * ratio[:, None], 0.0)
-    tl.store(output + offset, corrected, live)
-
-
-def fused_sink_context(context, lse, sink, selected):
-    rows, heads, width = context.shape
-    output = torch.empty(context.shape, device=context.device, dtype=context.dtype)
-    _sink_context_kernel[(rows, triton.cdiv(heads, HEADS_PER_PROGRAM))](
-        context.contiguous(),
-        lse.reshape(rows, heads).contiguous(),
-        sink.contiguous(),
-        selected.contiguous(),
-        output,
-        heads,
-        width,
-        selected.shape[-1],
-        triton.next_power_of_2(selected.shape[-1]),
-        HEADS_PER_PROGRAM,
-        triton.next_power_of_2(width),
-        enable_fp_fusion=False,
-    )
-    return output
 
 
 @triton.jit
@@ -840,7 +707,7 @@ C8_DENSE_MAX_QUERIES = 8192
 
 def _pack_c8_pages(cache, block_table, block_size, num_pages):
     if HAS_TRITON and 0 < num_pages <= block_table.numel():
-        from .cache import copy_paged_cache_lanes, supports_paged_cache_copy
+        from vllm_ascend.ops.triton.hy_v4_flash.cache import copy_paged_cache_lanes, supports_paged_cache_copy
 
         if supports_paged_cache_copy(cache, block_table, block_size):
             packed = copy_paged_cache_lanes(cache, block_table, num_pages * block_size, 0, C8_ROW_BYTES)
@@ -991,7 +858,7 @@ def _prepare_banded_c8(cache, block_table, block_size, seq_len):
         and block_table.dtype in (torch.int32, torch.int64)
         and 0 < num_pages <= block_table.numel()
     ):
-        from .cache import read_c8_banded
+        from vllm_ascend.ops.triton.hy_v4_flash.cache import read_c8_banded
 
         return read_c8_banded(cache, block_table, block_size, seq_len)
 

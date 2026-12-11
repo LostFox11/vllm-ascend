@@ -8,13 +8,14 @@ from vllm.config import CUDAGraphMode
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION, SPARSE_ATTENTION, HYV4FlashConfig, HYV4FlashVLConfig
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows, pack_c8_components
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.models.hy_v4_flash import attention_backend
 from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention, FlashMetadataBuilder
-from vllm_ascend.models.hy_v4_flash.attention_ops import mla_attention_probs, window_candidates
 from vllm_ascend.models.hy_v4_flash.engram import decode_e4m3fn, hash_ngrams
-from vllm_ascend.models.hy_v4_flash.indexpool_ops import indexpool_fp8, sparse_candidates
 from vllm_ascend.models.hy_v4_flash.model_state import FlashAclGraphManager
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import mla_attention_probs, window_candidates
+from vllm_ascend.ops.triton.hy_v4_flash.cache import dequantize_c8_rows
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import indexpool_fp8, sparse_candidates
 from vllm_ascend.worker.v2.spec_decode.dfly.speculator import build_reuse_indices
 
 
@@ -161,12 +162,6 @@ def test_window_boundary_and_zero_value_sink():
 
 
 def test_full_swa_shared_read_preserves_windows_and_ignores_padding_pages(monkeypatch):
-    from vllm_ascend.models.hy_v4_flash import sparse_catlass_decode
-
-    # Compare both C8 read paths with the optional CATLASS backend disabled.
-    monkeypatch.setattr(
-        sparse_catlass_decode, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_decode_catlass=False)
-    )
     queries, heads, window, page_size = 6, 8, 512, 64
     width = 576
     seq_lens = torch.tensor([64, 514, 4096])

@@ -5,6 +5,7 @@
 import os
 from collections.abc import Callable
 from functools import lru_cache
+from typing import Any, cast
 
 import torch
 import torch_npu
@@ -32,26 +33,19 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, dequantize_c8_rows, pack_c8_components
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
-from vllm_ascend.quantization.methods.base import PreparedLinearInput
-from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
-from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
-from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
-from vllm_ascend.utils import attention_calculation_stream, maybe_trans_nz, npu_stream_switch
-
-from . import attention_ops as triton_ops
-from .attention_backend import FlashAttentionBackend, FlashAttentionImpl
-from .attention_backend import FlashMetadataBuilder as FlashMetadataBuilder
-from .attention_metadata import (
-    FIALengthProvider,
-    get_flash_attention_metadata,
+from vllm_ascend.models.hy_v4_flash.config import (
+    PACKED_CACHE_FORMAT,
+    has_cann_prefill_operators,
+    is_decode_consumer,
+    uses_decode_fusions,
+    uses_eager_prefill_fusions,
+    uses_prefill_ops,
 )
-from .attention_metadata import (
-    FlashAttentionMetadata as FlashAttentionMetadata,
-)
-from .attention_ops import (
+from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     ACL_FORMAT_ND,
     BF16_QUERY_PROJECTION_LAYER,
     MAX_FUSED_C8_READ_ROWS,
@@ -61,20 +55,31 @@ from .attention_ops import (
     is_decode_batch,
     is_prefill_batch,
     mla_attention_probs,
-    native_mla_context,
+    mla_context,
     native_rms_norm,
-    uses_decode_fusions,
 )
-from .cache import cache_slots, gather_paged_field, supports_paged_cache_copy, write_packed_cache_rows
+from vllm_ascend.ops.triton.hy_v4_flash.cache import (
+    PackedC8KV,
+    cache_slots,
+    dequantize_c8_rows,
+    gather_paged_field,
+    supports_paged_cache_copy,
+    write_packed_cache_rows,
+)
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import INDEX_DIM
+from vllm_ascend.quantization.methods.base import PreparedLinearInput
+from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
+from vllm_ascend.utils import attention_calculation_stream, maybe_trans_nz, npu_stream_switch
+
+from .attention_backend import FlashAttentionBackend, FlashAttentionImpl
+from .attention_backend import FlashMetadataBuilder as FlashMetadataBuilder
+from .attention_metadata import (
+    FlashAttentionMetadata as FlashAttentionMetadata,
+)
+from .attention_metadata import get_flash_attention_metadata
 from .compressed_indexer import FlashIndexPool as FlashIndexPool
-from .config import (
-    PACKED_CACHE_FORMAT,
-    has_cann_prefill_operators,
-    is_decode_consumer,
-    uses_eager_prefill_fusions,
-    uses_prefill_ops,
-)
-from .indexpool_ops import INDEX_DIM
 
 logger = init_logger_ascend(__name__)
 
@@ -93,6 +98,8 @@ def _prefill_output_gate_stream(device):
 
 class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
     supports_dcp = False
+    ops: Any
+    _decode_key_projection: torch.Tensor | None
 
     def __init__(self, vllm_config, config, layer_idx, prefix, *, reuse_target=False):
         super().__init__()
@@ -106,7 +113,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         self.decode_data_fusions = self.native_decode_attention and HAS_TRITON
         self.decode_index_pages = None
         self.decode_index_scales = None
-        self.ops = triton_ops.PrefillAttentionOps if self.use_cann_prefill else triton_ops
+        self.ops = cast(Any, triton_ops.PrefillAttentionOps if self.use_cann_prefill else triton_ops)
         self.layer_name = f"{prefix}.attn"
         self.is_window_layer = config.layer_types[layer_idx] == SLIDING_ATTENTION
         self.window = config.sliding_window
@@ -276,7 +283,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         )
         self._mrope_channel_bits = None
         if self.use_eager_prefill_rotary and HAS_TRITON and getattr(self.rotary_emb, "mrope_interleaved", False):
-            from .rope import mrope_channel_bits
+            from vllm_ascend.ops.triton.hy_v4_flash.rope import mrope_channel_bits
 
             self._mrope_channel_bits = mrope_channel_bits(self.rotary_emb.mrope_section)
         self.indexer = (
@@ -461,7 +468,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                         and rotary_cache.shape[-1] == 64
                         and positions.dtype == torch.int64
                     ):
-                        from .rope import gather_mrope_factors
+                        from vllm_ascend.ops.triton.hy_v4_flash.rope import gather_mrope_factors
 
                         cos, sin = gather_mrope_factors(rotary_cache, positions, self._mrope_channel_bits)
                     else:
@@ -509,7 +516,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         q = q.reshape(-1, self.local_heads, self.nope_dim + self.rope_dim)
         if (
             full_prefill
-            and meta.query_start_loc[-1] == q.shape[0] > 0
+            and cast(FlashAttentionMetadata, meta).query_start_loc[-1] == q.shape[0] > 0
             and self.use_eager_prefill_rotary
             and HAS_TRITON
             and q.device.type == "npu"
@@ -524,7 +531,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
             q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
         kv_c = self.kv_a_layernorm(kv_c)
-        from .rope import pack_decode_rotary_inputs
+        from vllm_ascend.ops.triton.hy_v4_flash.rope import pack_decode_rotary_inputs
 
         rotary_inputs = (
             pack_decode_rotary_inputs(q_pe, k_pe)
@@ -652,7 +659,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 and keys.shape == (num_tokens, INDEX_DIM)
                 and 512 <= num_tokens <= 4096
             ):
-                from .indexpool_ops import token_key_norm_inverse
+                from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import token_key_norm_inverse
 
                 index_norm = (norm.weight, token_key_norm_inverse(keys, norm.eps))
             else:
@@ -743,7 +750,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             and self.use_fp8_cache
             and 0 <= first_token < end_token <= table.numel() * block_size
         ):
-            from .cache import read_index_history
+            from vllm_ascend.ops.triton.hy_v4_flash.cache import read_index_history
 
             if supports_paged_cache_copy(cache, table, block_size):
                 return read_index_history(
@@ -759,7 +766,8 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         return self._read_index_rows(cache, table, block_size, logical, position_ndim)
 
     def _update_index_pool(self, cache, block_size, meta, keys, positions):
-        ratio = self.indexer.ratio
+        indexer = cast(FlashIndexPool, self.indexer)
+        ratio = indexer.ratio
         segments = []
         eager_prefill = self.use_cann_prefill and is_prefill_batch(meta)
         for request, seq_len in enumerate(meta.seq_lens):
@@ -785,17 +793,17 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             # factor table on a cache miss can add latency to a no-history batch.
             eager_prefill
             and any(past for _, _, past, _, _ in segments)
-            and self.indexer.use_eager_fp8_encoding
+            and indexer.use_eager_fp8_encoding
             and self.use_fp8_cache
             and ratio == 4
-            and self.indexer.rope_dim == 64
+            and indexer.rope_dim == 64
             and keys.shape[1] == INDEX_DIM == 128
             and keys.dtype is torch.bfloat16
             and keys.is_contiguous()
             and keys.device == cache.device == positions.device
             and positions.dtype == torch.int64
             and positions.ndim in (1, 2)
-            and (positions.ndim == 1 or (positions.shape[0] == 3 and self.indexer.sections))
+            and (positions.ndim == 1 or (positions.shape[0] == 3 and indexer.sections))
             and sum(count // ratio for _, _, _, _, count in segments) <= 4096
             and self.kv_storage_width % 8 == 0
             and cache.storage_offset() % 8 == 0
@@ -810,7 +818,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             assemble = False
 
         if assemble:
-            from .cache import assemble_index_pool_groups
+            from vllm_ascend.ops.triton.hy_v4_flash.cache import assemble_index_pool_groups
 
             raw, group_map, history_positions = assemble_index_pool_groups(
                 cache,
@@ -821,7 +829,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 positions.ndim,
                 segments,
             )
-            pooled = self.indexer.encode_keys(
+            pooled = indexer.encode_keys(
                 raw,
                 history_positions,
                 eager_prefill=True,
@@ -853,7 +861,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             if eager_prefill:
                 raw = raw_keys[0] if len(raw_keys) == 1 else torch.cat(raw_keys)
                 key_pos = key_positions[0] if len(key_positions) == 1 else torch.cat(key_positions, dim=-1)
-                pooled = self.indexer.encode_keys(
+                pooled = indexer.encode_keys(
                     raw,
                     key_pos,
                     eager_prefill=True,
@@ -861,7 +869,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                     position_start=first_new if shared else 0,
                 )
             else:
-                pooled = self.indexer.encode_keys(torch.cat(raw_keys), torch.cat(key_positions, dim=-1))
+                pooled = indexer.encode_keys(torch.cat(raw_keys), torch.cat(key_positions, dim=-1))
 
         offset = 0
         for request, first_token, _, _, rows in segments:
@@ -962,7 +970,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         return (packed, scale, q_scheme.dynamic_mx_quant_scale_alg, (query.output_size, kv.output_size)), None
 
     def _project_prefill_shared_input(self, hidden_states):
-        q_scheme, kv_scheme = self._prefill_shared_input_schemes
+        q_scheme, kv_scheme = cast(tuple[Any, Any], self._prefill_shared_input_schemes)
         query, kv = self.q_a_proj, self.kv_a_proj_with_mqa
         prepared = q_scheme.prepare_input_for_overlap(query, hidden_states)
         assert prepared is not None
@@ -1025,18 +1033,6 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             kv_selected = dequantize_c8_rows(kv_selected)
         self._attend_decoded(query, selected, kv_selected, wv, out)
 
-    def _fia_length_provider(self, selected, token_start, graph_queries=None):
-        return FIALengthProvider(
-            self.layer_name,
-            token_start,
-            selected.shape[0],
-            selected.shape[1],
-            min(self.window, self.max_model_len) if self.indexer is None else None,
-            self.indexer.ratio if self.indexer is not None else 4,
-            self.indexer.budget if self.indexer is not None else 511,
-            graph_queries,
-        )
-
     def _attend_decoded(
         self,
         query,
@@ -1049,13 +1045,9 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         scores=None,
         query_fp32=None,
         fuse_prefill_logits=False,
-        token_start=0,
-        graph_queries=None,
     ):
-        if getattr(self, "native_decode_attention", False) and is_decode_batch(
-            get_flash_attention_metadata(self.layer_name)
-        ):
-            context = native_mla_context(
+        if isinstance(kv_selected, (PackedC8KV, tuple)):
+            context = mla_context(
                 query,
                 selected,
                 kv_selected,
@@ -1063,8 +1055,6 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 self.scale,
                 scores=scores,
                 query_fp32=query_fp32,
-                length_provider=self._fia_length_provider(selected, token_start, graph_queries),
-                metadata=get_flash_attention_metadata(self.layer_name),
             )
             value = _head_bmm(context, wv)
             if out is None:
@@ -1073,7 +1063,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             return
         attention_query = query if query_fp32 is None else query_fp32
         if fuse_prefill_logits:
-            from .attention_ops import build_mla_logits
+            from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import build_mla_logits
 
             scores = torch.bmm(attention_query.float(), kv_selected.float().transpose(1, 2))
             if torch_npu.get_npu_format(scores) != ACL_FORMAT_ND:

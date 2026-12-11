@@ -2,14 +2,13 @@
 """CPU interpreter checks; TRITON_INTERPRET=1, no NPU or model workload."""
 
 import os
-from types import SimpleNamespace
 
 import pytest
 import torch
 
-from vllm_ascend.models.hy_v4_flash import attention_ops as attention_ops
-from vllm_ascend.models.hy_v4_flash import cache as cache_ops
-from vllm_ascend.models.hy_v4_flash.attention_metadata import PackedC8KV
+from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as attention_ops
+from vllm_ascend.ops.triton.hy_v4_flash import cache as cache_ops
+from vllm_ascend.ops.triton.hy_v4_flash.cache import PackedC8KV
 from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
 
 pytestmark = pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="requires CPU Triton interpreter")
@@ -96,14 +95,14 @@ def test_native_context_respects_packed_reader_mask(prepacked):
         rows = PackedC8KV(torch.cat((nope, rope), -1).squeeze(2), mask)
     else:
         rows = (nope, rope, selected.lt(0)[:, None, None])
-    actual = attention_ops.native_mla_context(
+    actual = attention_ops.mla_context(
         query,
         selected,
         rows,
         sink,
         0.04,
     )
-    expected = attention_ops.native_mla_context(
+    expected = attention_ops.mla_context(
         query,
         selected,
         kv,
@@ -113,63 +112,10 @@ def test_native_context_respects_packed_reader_mask(prepacked):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("with_tables", [False, True])
-def test_prefill_row_entry_preserves_prompt_state(with_tables):
-    from vllm_ascend.models.hy_v4_flash.prefill import prepare_hy4_prefill_inputs
-
-    buffers = SimpleNamespace(
-        input_ids=torch.full((8,), -1, dtype=torch.int32),
-        positions=torch.full((8,), -1, dtype=torch.int64),
-        seq_lens=torch.full((4,), -1, dtype=torch.int32),
-    )
-    ids = torch.arange(32, dtype=torch.int32).view(4, 8)
-    states = SimpleNamespace(
-        all_token_ids=SimpleNamespace(gpu=ids),
-        num_computed_tokens=SimpleNamespace(gpu=torch.tensor([2, 0, 3, 0], dtype=torch.int32)),
-        prefill_len=SimpleNamespace(gpu=torch.tensor([4, 8, 7, 8], dtype=torch.int32)),
-        next_prefill_tokens=torch.full((2, 4), -1, dtype=torch.int32),
-    )
-    mapping = torch.tensor([2, 0], dtype=torch.int32)
-    starts = torch.tensor([0, 3, 5], dtype=torch.int32)
-    tables = None
-    if with_tables:
-        source = torch.arange(16, dtype=torch.int32).view(4, 4) + 1
-        gathered = torch.full_like(source, -1)
-        tables = SimpleNamespace(
-            num_kv_cache_groups=1,
-            _num_dirty_rows=3,
-            input_block_tables=[gathered],
-            block_table_ptrs=torch.tensor([source.data_ptr()]),
-            input_block_table_ptrs=torch.tensor([gathered.data_ptr()]),
-            block_table_strides=torch.tensor([4]),
-            num_blocks=SimpleNamespace(gpu=torch.full((1, 4), 4, dtype=torch.int32)),
-            sliding_window_reach=torch.tensor([0]),
-            block_sizes_tensor=torch.tensor([2], dtype=torch.int32),
-            slot_mappings=torch.full((1, 8), -9, dtype=torch.int64),
-            slot_mapping_enabled=torch.tensor([True]),
-            _block_table_window_size=4,
-            has_sliding_window_groups=False,
-        )
-    indices, history, attn, _ = prepare_hy4_prefill_inputs(
-        buffers, states, mapping, starts, lookback_depth=2, tables=tables, num_tokens=5
-    )
-    assert buffers.input_ids.tolist() == [19, 20, 21, 2, 3, -1, -1, -1]
-    assert buffers.positions.tolist() == [3, 4, 5, 2, 3, -1, -1, -1]
-    assert buffers.seq_lens.tolist() == [6, 4, 0, 0]
-    assert states.next_prefill_tokens[:, mapping.long()].tolist() == [[22, 0], [0, 0]]
-    assert indices.tolist() == [2, 4] and history.tolist() == [[18, 17], [1, 0]]
-    if with_tables:
-        blocks, slots = attn
-        assert torch.equal(blocks[0], source[mapping.long()]) and not gathered[2].any()
-        assert slots.tolist() == [[21, 22, 23, 4, 5]]
-    else:
-        assert attn is None
-
-
 @pytest.mark.parametrize("queries", [1, 6])
 def test_compact_draft_c8_rows_preserves_request_order(queries):
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-    from vllm_ascend.models.hy_v4_flash.dfly import compact_draft_c8_rows
+    from vllm_ascend.ops.triton.hy_v4_flash.dfly import compact_draft_c8_rows
 
     batch, candidates = 3, 7
     generator = torch.Generator().manual_seed(1024)
@@ -199,7 +145,7 @@ def test_compact_draft_c8_rows_preserves_request_order(queries):
 @pytest.mark.parametrize("queries", [1, 6])
 def test_compact_draft_c8_rows_shares_causal_history(queries):
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-    from vllm_ascend.models.hy_v4_flash.dfly import compact_draft_c8_rows
+    from vllm_ascend.ops.triton.hy_v4_flash.dfly import compact_draft_c8_rows
 
     batch, history = 3, 9
     candidates = history + queries

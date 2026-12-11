@@ -12,7 +12,6 @@ from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 
-from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import merge_paged_c8_partitions
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
 from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
@@ -35,6 +34,7 @@ def make_speculator(capacity=3):
     )
     spec.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=256),
+        additional_config={},
         parallel_config=parallel,
         compilation_config=SimpleNamespace(decode_cudagraph_capture_request_sizes=[1, 3]),
     )
@@ -78,7 +78,7 @@ def make_speculator(capacity=3):
     return spec
 
 
-def test_local_tp1_draft_can_capture_without_changing_target(monkeypatch):
+def test_local_tp1_draft_captures_by_default_without_changing_target(monkeypatch):
     spec = make_speculator()
     monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "__init__", lambda *a, **kw: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: "private-pool")
@@ -89,57 +89,6 @@ def test_local_tp1_draft_can_capture_without_changing_target(monkeypatch):
     assert spec.vllm_config.parallel_config.is_moe_model is True
     assert spec._draft_vllm_config.parallel_config is not spec.vllm_config.parallel_config
     assert spec.target_hidden_states.shape == (3, 4)
-
-
-@requires_triton_interpreter
-@pytest.mark.parametrize("has_empty_stats", [False, True])
-def test_c8_merge_keeps_empty_rows_zero_with_disabled_sink(has_empty_stats):
-    queries, heads, value_dim = 2, 2, 16
-    values = torch.ones(2 * queries, heads, value_dim)
-    maximum = torch.zeros(2 * queries, heads)
-    sums = torch.ones_like(maximum)
-    partition_live = torch.tensor([False, True, False, False])
-    if has_empty_stats:
-        partition_live[0] = True
-        maximum[0, 0] = -torch.inf
-        sums[0, 1] = 0
-        values[0] = torch.nan
-    sinks = torch.tensor([-float("inf"), 0.0])
-    output = merge_paged_c8_partitions(values, maximum, sums, partition_live, sinks)
-
-    expected = torch.tensor([[0.0, 0.0], [1.0, 0.5]]).unsqueeze(-1).expand_as(output)
-    torch.testing.assert_close(output, expected, rtol=0, atol=0)
-
-
-def test_paged_c8_budget_retry_clears_previous_scratch_plan(monkeypatch):
-    spec = make_speculator()
-    source = Mock(dfly_c8_scratch_pages=0, layer_name="target.0", kv_storage_width=640)
-    spec.kv_layers = (source,)
-    layout = SimpleNamespace(is_layer_compact=True, is_block_compact=True)
-    spec.vllm_config.cache_config = SimpleNamespace(
-        cache_dtype="fp8", num_gpu_blocks_override=None, get_resolved_kv_cache_layout=lambda: layout
-    )
-    spec.vllm_config.kv_transfer_config = None
-    spec.vllm_config.attention_config = SimpleNamespace(hisparse_config=None)
-    spec.vllm_config.model_config.original_max_model_len = spec.max_model_len
-    monkeypatch.setattr(dfly_speculator, "is_950", lambda: True)
-    monkeypatch.setattr(dfly_speculator, "HAS_TRITON", True)
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm", object(), raising=False)
-    groups = [SimpleNamespace(max_allocated_blocks_per_request=lambda config: 8)]
-    bytes_per_block = 64_000
-    monkeypatch.setattr(dfly_speculator, "get_kv_cache_pool_bytes_per_block", lambda config, groups: bytes_per_block)
-    monkeypatch.setattr(dfly_speculator, "uses_hy4_packed_cache_layout", lambda config, specs: True)
-    kv_spec = SimpleNamespace(block_size=64)
-    monkeypatch.setattr(dfly_speculator, "get_group_layer_layouts", lambda group: {source.layer_name: kv_spec})
-
-    page_bytes = source.kv_storage_width * kv_spec.block_size
-    available = 10_000_000
-    expected = (available - spec.query_capacity * page_bytes) // (bytes_per_block + page_bytes) * bytes_per_block
-    assert spec.reserve_kv_cache_memory(available, groups) == expected
-    assert source.dfly_c8_scratch_pages == spec.query_capacity
-    baseline_budget = 9 * bytes_per_block
-    assert spec.reserve_kv_cache_memory(baseline_budget, groups) == baseline_budget
-    assert source.dfly_c8_scratch_pages == 0
 
 
 def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch):
@@ -204,7 +153,7 @@ def test_dp_axis_collectives_stay_eager(case):
 
 
 @pytest.mark.parametrize("case", ["eager", "no_graphs", "no_sizes"])
-def test_graph_requires_full_mode_and_capture_sizes(case):
+def test_graph_respects_runtime_modes(case):
     spec = make_speculator()
     mode = CUDAGraphMode.FULL_DECODE_ONLY
     if case == "eager":
@@ -221,6 +170,7 @@ def test_single_dp_replica_retains_existing_tp_graph_support(monkeypatch):
     spec = make_speculator()
     spec.dp_size = spec.vllm_config.parallel_config.data_parallel_size = 1
     spec.vllm_config.parallel_config.tensor_parallel_size = 4
+    spec.vllm_config.additional_config.clear()
     monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "__init__", lambda *a, **kw: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: "private-pool")
     spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)

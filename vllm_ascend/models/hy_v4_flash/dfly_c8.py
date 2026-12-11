@@ -5,9 +5,8 @@
 import torch
 
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
+from vllm_ascend.ops.triton.hy_v4_flash.cache import write_c8_rows
 from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import merge_paged_c8_partitions, prepare_paged_c8_metadata
-
-from .cache import write_c8_rows
 
 # QSFA ABI modes for absorbed MLA with packed NoPE, RoPE and tile scales.
 _QSFA_QUANT_PER_TILE = 2

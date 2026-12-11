@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from functools import lru_cache
 from math import gcd
 from typing import TYPE_CHECKING
@@ -14,9 +13,9 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import is_950
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, KVCacheSpec
+    from collections.abc import Sequence
 
-    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, KVCacheSpec
 
 
 @lru_cache
@@ -85,28 +84,6 @@ def uses_hy4_packed_cache_layout(
     )
 
 
-def hy4_kv_handoff(groups: Sequence[KVCacheGroupSpec | KVCacheGroup]):
-    """Declare HY4's packed page handoff without coupling transports to the model."""
-    from vllm_ascend.core.kv_cache_compat import get_group_layout
-    from vllm_ascend.core.kv_cache_interface import KVHandoffDescriptor, KVHandoffGroup
-
-    layout = []
-    for group in groups:
-        spec = get_group_layout(group)
-        if not is_hy4_packed_cache(spec):
-            return None
-        layout.append(
-            KVHandoffGroup(
-                layers=tuple(group.layer_names),
-                block_size=spec.block_size,
-                page_bytes=spec.page_size_bytes,
-                dtype=str(spec.dtype),
-                window=getattr(spec, "sliding_window", None),
-            )
-        )
-    return KVHandoffDescriptor(tuple(layout)) if layout else None
-
-
 def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
     from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec
 
@@ -134,7 +111,7 @@ def validate_packed_cache_layout(config: KVCacheConfig, specs: dict[str, KVCache
     sizes = {descriptor.size for descriptor in config.kv_cache_tensors}
     if len(sizes) != 1:
         raise ValueError("HY4 packed KV cache requires one shared backing allocation.")
-    seen = set()
+    seen: set[str] = set()
     for tensor in config.kv_cache_tensors:
         names = set(tensor.layers)
         if not names or len(names) != len(tensor.layers) or names & seen or not names <= specs.keys():

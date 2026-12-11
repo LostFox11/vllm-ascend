@@ -50,7 +50,6 @@ def _make_runner(*args, **kwargs):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
-    runner._prefill_batch_preparer = None
     runner.ascend_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
@@ -1516,7 +1515,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         offload_config=OffloadConfig(),
     )
     ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="all"), dump_config_path=None)
-    input_buffers = "buf"
+    input_buffers: Any = "buf"
     if hy4_prefill:
         vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_producer")
         vllm_config.model_config = SimpleNamespace(
@@ -1592,16 +1591,6 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     assert runner.eplb == "eplb"
     assert runner.req_states == "req"
     assert runner.input_buffers == input_buffers
-    assert runner._prefill_batch_preparer is None
-    if hy4_prefill:
-        from vllm_ascend.models.hy_v4_flash.model_state import FlashModelState
-
-        runner.model_state = FlashModelState.__new__(FlashModelState)
-        runner.model_state.vllm_config = vllm_config
-    else:
-        runner.model_state = object()
-    runner._init_prefill_batch_preparer()
-    assert (runner._prefill_batch_preparer is not None) is hy4_prefill
     assert runner.speculator is None
     assert runner.pd_dspark_aux_layer_ids == ()
     assert runner._dspark_prefill_progress == {}
@@ -2159,10 +2148,7 @@ def test_prepare_inputs_common_path(engram):
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
-    if engram:
-        assert out.hy4_engram_req_states is runner.req_states
-    else:
-        assert not hasattr(out, "hy4_engram_req_states")
+    assert not hasattr(out, "hy4_engram_req_states")
     if not vllm_version_is("0.34.0"):
         assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
     runner.eplb.set_batch_phase.assert_called_once_with(True)
@@ -3391,7 +3377,7 @@ def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected,
 )
 def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, device, expected_sync):
     num_reqs = len(host) - 1
-    host_queries = np.full(num_reqs + 3, -1, dtype=np.int32)
+    host_queries: np.ndarray = np.full(num_reqs + 3, -1, dtype=np.int32)
     host_queries[: num_reqs + 1] = host
     device_queries = MagicMock()
     transfer = device_queries.__getitem__.return_value.cpu
