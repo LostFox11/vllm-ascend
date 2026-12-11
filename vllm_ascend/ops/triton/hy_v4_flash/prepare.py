@@ -134,24 +134,3 @@ def _fused_engram_hash_kernel(
                 )
                 if WITH_PACKED_OUTPUT:
                     tl.store(packed_output + (layer * NTOK + position) * TOTAL_HEADS + head, value, write)
-
-
-@triton.jit
-def _target_embedding_prepare_kernel(
-    ids,
-    weight,
-    output,
-    ID_STRIDE: tl.constexpr,
-    WEIGHT_ROW: tl.constexpr,
-    WEIGHT_COL: tl.constexpr,
-    OUTPUT_ROW: tl.constexpr,
-    OUTPUT_COL: tl.constexpr,
-    HIDDEN: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0)
-    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    token = tl.load(ids + row * ID_STRIDE).to(tl.int64)
-    token = tl.maximum(token, 0)
-    values = tl.load(weight + token * WEIGHT_ROW + col * WEIGHT_COL, col < HIDDEN, other=0)
-    tl.store(output + row * OUTPUT_ROW + col * OUTPUT_COL, values, col < HIDDEN)

@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.logger import logger as graph_logger
-from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.triton_utils import triton
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 
@@ -25,10 +24,6 @@ from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import (
     try_gather_decode_engram_rows,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.prepare import _fused_engram_hash_kernel as _fused_engram_hash_kernel
-from vllm_ascend.ops.triton.hy_v4_flash.prepare import (
-    _target_embedding_prepare_kernel as _target_embedding_prepare_kernel,
-)
-from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding
 from vllm_ascend.utils import lmhead_tp_enable
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
@@ -154,82 +149,6 @@ def fused_engram_hashes(
 def _supports_fused_query_lengths(input_batch):
     starts = input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
     return all(0 <= int(end) - int(start) <= MAX_FUSED_QUERY_LEN for start, end in zip(starts, starts[1:]))
-
-
-def _embedding_eligible(embedding, ids, output):
-    """Metadata-only gate; no device data reads, reductions or uploads."""
-    if type(embedding) is not AscendVocabParallelEmbedding:
-        return False
-    if type(embedding.quant_method) is not UnquantizedEmbeddingMethod:
-        return False
-    if embedding.tp_size != 1 or embedding.token_exchange_group is not None:
-        return False
-    reduce_group = getattr(embedding, "output_reduce_group", None)
-    if reduce_group is not None and reduce_group.world_size != 1:
-        return False
-    weight = embedding.weight
-    return (
-        ids.ndim == 1
-        and output.ndim == weight.ndim == 2
-        and ids.dtype in (torch.int32, torch.int64)
-        and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
-        and output.dtype in (torch.float16, torch.bfloat16, torch.float32)
-        and weight.device.type == "npu"
-        and ids.device == weight.device == output.device
-        and output.shape[0] >= ids.numel()
-        and output.shape[1] == weight.shape[1]
-        and weight.shape[0] >= embedding.num_embeddings
-        and ids.stride(0) > 0
-        and min(weight.stride()) > 0
-        and min(output.stride()) > 0
-    )
-
-
-def try_prepare_target_embeddings(state, scheduled_encoder_inputs, input_batch, req_states):
-    """Return preallocated buffer view, or None without touching device state.
-
-    Covers pure decode with no media work, no prompt embeddings, no pruning,
-    no PCP/TP exchange, no quantized/LoRA/custom embedding implementation.
-    Padding rows remain untouched, matching the original prepare_inputs_embeds.
-    """
-    if (
-        scheduled_encoder_inputs
-        or getattr(input_batch, "has_prefill", True)
-        or input_batch.is_dummy
-        or state.prompt_embeds_state is not None
-        or getattr(state, "pcp_context", None) is not None
-    ):
-        return None
-    core = getattr(state.model, "language_model", state.model).model
-    if not getattr(core, "uses_dfly", False):
-        return None
-    embedding = core.embed_tokens
-    if state.supports_mm_inputs:
-        runner = state.encoder_runner
-        if runner.is_realtime or state.mm_pruner is not None:
-            return None
-        output = runner.inputs_embeds
-    else:
-        output = state.inputs_embeds
-    ids = input_batch.input_ids[: input_batch.num_tokens]
-    if not _embedding_eligible(embedding, ids, output):
-        return None
-    # Match AscendModelState.prepare_inputs_embeds's host metadata update.
-    setter = getattr(state.model, "set_embedding_num_tokens_padded", None)
-    if setter is not None:
-        setter(input_batch.num_tokens_after_padding)
-    if ids.numel():
-        _target_embedding_prepare_kernel[(ids.numel(), triton.cdiv(output.shape[1], 256))](
-            ids,
-            embedding.weight,
-            output,
-            ids.stride(0),
-            *embedding.weight.stride(),
-            *output.stride(),
-            output.shape[1],
-            256,
-        )
-    return output[: input_batch.num_tokens_after_padding]
 
 
 class FlashAclGraphManager(ModelAclGraphManager):
@@ -600,10 +519,6 @@ class FlashModelState(AscendModelState):
             hidden_states = self._flash_model.finish_hidden_states(hidden_states)
         return super().compute_sample_logits(hidden_states)
 
-    def can_skip_spec_cpu_length_sync(self) -> bool:
-        """Use the common runner's global device-length policy for DFly."""
-        return self._decode_optimizations and self._flash_model.uses_dfly
-
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
         self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
         if (
@@ -619,10 +534,6 @@ class FlashModelState(AscendModelState):
     def prepare_inputs_embeds(
         self, scheduled_encoder_inputs, input_batch: "AscendInputBatch", req_states
     ) -> torch.Tensor:
-        if self._decode_optimizations:
-            result = try_prepare_target_embeddings(self, scheduled_encoder_inputs, input_batch, req_states)
-            if result is not None:
-                return result
         num_tokens = input_batch.num_tokens
         if (
             not self._reuse_eager_embeddings

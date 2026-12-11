@@ -10,7 +10,7 @@ remain in `vllm_ascend/models/hy_v4_flash/`.
 | `indexpool_ops.py` | IndexPool scoring, quantization, candidate expansion and page selection. |
 | `engram_kernels.py` | Engram hashing, mapped-table lookup and gate/residual operators. |
 | `ihc.py`, `rope.py` | HyperConnection and rotary-position operators. |
-| `dfly.py`, `moe.py`, `vocab.py` | Draft-model tensor operations, local-expert masking and vocabulary indices. |
+| `moe.py`, `vocab.py` | Local-expert masking and vocabulary indices. |
 | `prefill.py`, `prepare.py` | Prefill and target-input preparation kernels. |
 
 The relocation preserves kernel bodies, launch parameters, precision boundaries,
