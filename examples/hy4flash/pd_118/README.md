@@ -6,7 +6,7 @@ Install upstream vLLM at `65ada0c4` and this Ascend branch in the Python environ
 # P: devices 0-3, TP4/DP1 eager.
 bash examples/hy4flash/pd_118/start_prefill.sh
 
-# Four separate terminals: D devices 4-7, TP1/PCP1/DP4.
+# Four separate terminals: D devices 4-7, TP1/PCP1/DP4, DFly5.
 bash examples/hy4flash/pd_118/start_decode.sh 0 8200 4 0 127.0.0.1 13445 1 1
 bash examples/hy4flash/pd_118/start_decode.sh 1 8201 4 1 127.0.0.1 13445 1 1
 bash examples/hy4flash/pd_118/start_decode.sh 2 8202 4 2 127.0.0.1 13445 1 1
@@ -18,4 +18,4 @@ Each API should return HTTP 200 at `/health`. The proxy is a separate service:
 it must route P port 8100 and D ports 8200-8203 before clients use port 19383.
 Starting P/D alone does not start that proxy. Check its `/healthcheck` endpoint.
 
-Supported batches select the C8 Decode kernels automatically. DFly is a separate change on top of this model base.
+The D example enables DFly draft graphs. Supported batches select the C8 Decode kernels automatically.

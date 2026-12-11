@@ -43,6 +43,9 @@ class HYV4FlashVLForConditionalGeneration(UpstreamFlashVL):
                 self.config.image_token_id,
                 self.config.video_token_id,
             )
+        for name, value in vars(self.config).items():
+            if name.startswith("dfly_"):
+                setattr(self.language_model.config, name, value)
 
     @staticmethod
     def get_model_state_cls():

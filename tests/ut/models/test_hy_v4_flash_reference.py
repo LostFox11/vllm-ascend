@@ -16,6 +16,7 @@ from vllm_ascend.models.hy_v4_flash.model_state import FlashAclGraphManager
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import mla_attention_probs, window_candidates
 from vllm_ascend.ops.triton.hy_v4_flash.cache import dequantize_c8_rows
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import indexpool_fp8, sparse_candidates
+from vllm_ascend.worker.v2.spec_decode.dfly.speculator import build_reuse_indices
 
 
 def test_flat_vl_config_resolves_architecture_and_per_layer_geometry():
@@ -95,6 +96,19 @@ def test_flash_decode_graph_dispatch_pads_uniform_decode_batches_only():
     assert manager.dispatch(1, 3, None, 0).num_reqs == 1
     del manager.graphs[verify]
     assert manager.dispatch(1, 6, 6, 0).cg_mode == CUDAGraphMode.NONE
+
+
+def test_dfly_reuses_anchor_topk_and_masks_discarded_target_and_future_draft_tokens():
+    target_rows = torch.tensor([[1, 4, 6, 7, 8, -1], [0, 1, 2, 3, -1, -1]])
+    selected = build_reuse_indices(
+        target_rows, torch.tensor([7, 4]), width=3, window=2, active=torch.tensor([True, False])
+    )
+    assert selected[0].tolist() == [
+        [1, 4, -1, -1, -1, -1, 5, 6, 7, -1, -1],
+        [1, 4, -1, -1, -1, -1, 5, 6, 7, 8, -1],
+        [1, 4, -1, -1, -1, -1, 5, 6, 7, 8, 9],
+    ]
+    assert selected[1].eq(-1).all()
 
 
 def test_precise_decode_metadata_excludes_short_prefills():

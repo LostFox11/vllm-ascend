@@ -110,8 +110,8 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     if get_ascend_config().enable_fused_mc2:
         raise ValueError("HYV4 Flash Ascend requires fused MC2 disabled")
     spec = vllm_config.speculative_config
-    if spec is not None:
-        raise ValueError("This HY4 base excludes speculative decoding; apply the separate DFly change")
+    if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != "dfly":
+        raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")
     # Packed cache pages include IndexPool and position state. Mooncake V2 pull
     # copies these replicated MLA pages whole, including across unequal TP sizes.
     transfer = vllm_config.kv_transfer_config
@@ -387,7 +387,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         }
         self._init_stage_engram(vllm_config, prefix)
         self._bind_layer_metadata()
-        self.uses_dfly = False
+        self.uses_dfly = vllm_config.speculative_config is not None
         self._engram_prefetch_stream = None
         if self.engram_hash is not None:
             self.engram_hash.use_fused_prefill = is_950() and uses_prefill_ops(vllm_config)
@@ -585,6 +585,10 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                 outputs[index] = (rows, ready)
         hashes.record_stream(compute_stream)
         return hashes, PrefetchedEngramRows(outputs)
+
+    def embed_input_ids(self, input_ids):
+        # Async speculative batches can contain -1 at discarded query slots.
+        return super().embed_input_ids(input_ids.clamp_min(0) if self.uses_dfly else input_ids)
 
 
 class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):

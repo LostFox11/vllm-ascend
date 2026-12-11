@@ -20,5 +20,6 @@ exec python3 "$script_dir/pd_118/bin/vllm" serve "${model:?Pass a checkpoint dir
   --kv-cache-dtype fp8 --gpu-memory-utilization 0.85 \
   --seed 1024 --enable-prefix-caching --async-scheduling \
   --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,3,4,5,6,7,8,16,32,64,128],"max_decode_cudagraph_capture_tokens":512}' \
+  --speculative-config '{"method":"dfly","num_speculative_tokens":5}' \
   --additional-config '{"enable_mlapo":false,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":false}}' \
   "$@"
