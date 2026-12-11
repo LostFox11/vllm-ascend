@@ -107,13 +107,11 @@ that a prefill and a decode ran in the same iteration.
 
 ## Optimization controls
 
-| Additional-config key | Default | Supported path |
-| --- | --- | --- |
-| `hy4flash_dfly_dp_graph` | `false` | TP1/DP draft graph with DFly and `FULL_DECODE_ONLY`, including fine-grained LM head TP. |
-
 Paged IndexPool selection and compact C8 sparse/sliding-window attention are
-selected automatically for supported PD Decode batches. Draft graph capture
-requires graph mode.
+selected automatically for supported PD Decode batches. With
+`FULL_DECODE_ONLY`, DFly captures the draft graph automatically for supported
+TP1/DP layouts, including aligned fine-grained LM head TP. Unsupported
+layouts use eager drafting.
 
 The CANN Decode paths target TP1/DP4, PCP1 and DFly 5 with six verification
 slots. Sparse attention uses 32 local heads and 2,048 candidates.

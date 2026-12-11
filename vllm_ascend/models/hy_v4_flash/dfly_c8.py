@@ -3,130 +3,11 @@
 """Paged C8 attention for HY4 DFly draft queries."""
 
 import torch
-from vllm.triton_utils import tl, triton
 
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
+from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import merge_paged_c8_partitions, prepare_paged_c8_metadata
 
 from .cache import write_c8_rows
-
-
-@triton.jit
-def _merge_attention_partitions(
-    context,
-    maximum,
-    sums,
-    partition_live,
-    sinks,
-    output,
-    queries: tl.constexpr,
-    heads: tl.constexpr,
-    value_dim: tl.constexpr,
-    tile: tl.constexpr,
-):
-    row = tl.program_id(0) * tile + tl.arange(0, tile)
-    col = tl.arange(0, value_dim)
-    rows = queries * heads
-    valid = row < rows
-    # QSFA returns all history queries followed by all local queries.
-    h_live = tl.load(partition_live + row // heads, valid, 0)
-    l_live = tl.load(partition_live + queries + row // heads, valid, 0)
-    h_max = tl.load(maximum + row, h_live, -float("inf"))
-    l_max = tl.load(maximum + rows + row, l_live, -float("inf"))
-    h_sum = tl.load(sums + row, h_live, 0.0)
-    l_sum = tl.load(sums + rows + row, l_live, 0.0)
-    # A finite sink keeps the normalization defined when both partitions are empty.
-    sink = tl.load(sinks + row % heads, h_live | l_live, 0.0)
-    peak = tl.maximum(tl.maximum(h_max, l_max), sink)
-    h_weight = h_sum * tl.exp(h_max - peak)
-    l_weight = l_sum * tl.exp(l_max - peak)
-    total = h_weight + l_weight + tl.exp(sink - peak)
-    index = row[:, None] * value_dim + col[None, :]
-    history_values = tl.load(context + index, h_live[:, None], 0.0).to(tl.float32)
-    local_values = tl.load(context + rows * value_dim + index, l_live[:, None], 0.0).to(tl.float32)
-    value = (history_values * h_weight[:, None] + local_values * l_weight[:, None]) / total[:, None]
-    tl.store(output + index, value, valid[:, None])
-
-
-@triton.jit
-def _prepare_partitioned_c8_metadata(
-    selected,
-    positions,
-    block_table,
-    indices,
-    tables,
-    lengths,
-    partition_live,
-    slots,
-    scratch_first_page: tl.constexpr,
-    block_size: tl.constexpr,
-    position_stride: tl.constexpr,
-    table_stride: tl.constexpr,
-    table_column_stride: tl.constexpr,
-    table_width: tl.constexpr,
-    batch: tl.constexpr,
-    queries: tl.constexpr,
-    candidates: tl.constexpr,
-    index_width: tl.constexpr,
-    index_tile: tl.constexpr,
-    table_tile: tl.constexpr,
-):
-    # Recalled history is shared across a request, followed by its causal draft slots.
-    request = tl.program_id(0)
-    cols = tl.arange(0, index_tile)
-    first = request * queries
-    count = batch * queries
-    anchor = tl.load(positions + request * position_stride).to(tl.int32)
-    position = tl.load(selected + first * candidates + cols, cols < candidates - queries, -1).to(tl.int32)
-    valid = (position >= 0) & (position < anchor)
-    rank = tl.cumsum(valid.to(tl.int32), axis=0)
-    size = tl.sum(valid.to(tl.int32), axis=0)
-    order = tl.where(valid, rank - 1, size + cols - rank)
-    if table_tile:
-        table_cols = tl.arange(0, table_tile)
-        history_page = tl.load(
-            block_table + request * table_stride + table_cols * table_column_stride,
-            table_cols < table_width,
-            0,
-        )
-    scratch_page = scratch_first_page + request
-    for offset in tl.static_range(queries):
-        row = first + offset
-        local_row = count + row
-        local = selected + row * candidates + candidates - queries
-        local_position = tl.load(local + cols, cols < queries, -1)
-        tl.store(indices + row * index_width + order, tl.where(valid, position, -1), cols < index_width)
-        tl.store(indices + local_row * index_width + cols, tl.where(local_position >= 0, cols, -1), cols < index_width)
-        if table_tile:
-            tl.store(tables + row * table_width + table_cols, history_page, table_cols < table_width)
-            tl.store(tables + local_row * table_width + table_cols, scratch_page, table_cols < table_width)
-        tl.store(lengths + row, tl.maximum(tl.maximum(anchor, size), 1))
-        tl.store(lengths + local_row, queries)
-        tl.store(partition_live + row, size > 0)
-        tl.store(partition_live + local_row, tl.load(local) >= 0)
-        tl.store(slots + row, scratch_page.to(tl.int64) * block_size + offset)
-
-
-@triton.jit
-def _copy_partitioned_c8_block_tables(
-    block_table,
-    tables,
-    scratch_first_page: tl.constexpr,
-    table_stride: tl.constexpr,
-    table_column_stride: tl.constexpr,
-    table_width: tl.constexpr,
-    batch: tl.constexpr,
-    queries: tl.constexpr,
-    tile: tl.constexpr,
-):
-    request = tl.program_id(0)
-    cols = tl.program_id(1) * tile + tl.arange(0, tile)
-    live = cols < table_width
-    history_page = tl.load(block_table + request * table_stride + cols * table_column_stride, live, 0)
-    scratch_page = scratch_first_page + request
-    for offset in tl.static_range(queries):
-        row = request * queries + offset
-        tl.store(tables + row * table_width + cols, history_page, live)
-        tl.store(tables + (batch * queries + row) * table_width + cols, scratch_page, live)
 
 
 def draft_paged_c8_attention(
@@ -143,54 +24,18 @@ def draft_paged_c8_attention(
     sink,
     scale,
 ):
-    """Attend to target pages and local draft rows with one batched QSFA call."""
-    batch, queries, candidates = selected.shape
-    count, heads, _ = query.shape
-    index_width = triton.cdiv(max(candidates - queries, queries), SFA_QSFA_TILE_SIZE) * SFA_QSFA_TILE_SIZE
-    table_width = block_table.shape[1]
-    indices = torch.empty((2 * count, 1, 1, index_width), dtype=torch.int32, device=query.device)
-    tables = torch.empty((2 * count, table_width), dtype=torch.int32, device=query.device)
-    lengths = torch.empty(2 * count, dtype=torch.int32, device=query.device)
-    partition_live = torch.empty(2 * count, dtype=torch.bool, device=query.device)
-    slots = torch.empty(count, dtype=torch.int64, device=query.device)
-    table_tile = triton.next_power_of_2(table_width)
-    if table_tile > SFA_QSFA_TILE_SIZE:
-        _copy_partitioned_c8_block_tables[(batch, triton.cdiv(table_width, SFA_QSFA_TILE_SIZE))](
-            block_table,
-            tables,
-            scratch_first_page,
-            block_table.stride(0),
-            block_table.stride(1),
-            table_width,
-            batch,
-            queries,
-            SFA_QSFA_TILE_SIZE,
-        )
-        table_tile = 0
-    _prepare_partitioned_c8_metadata[(batch,)](
-        selected.contiguous(),
-        positions,
-        block_table,
-        indices,
-        tables,
-        lengths,
-        partition_live,
-        slots,
-        scratch_first_page,
-        block_size,
-        positions.stride(0),
-        block_table.stride(0),
-        block_table.stride(1),
-        table_width,
-        batch,
-        queries,
-        candidates,
-        index_width,
-        triton.next_power_of_2(index_width),
-        table_tile,
-    )
+    """Attend to target pages and local draft rows with one batched QSFA call.
 
+    The BF16 query is [batch * queries, heads, head_dim]. The uint8 cache
+    contains contiguous packed C8 rows. Write only its scratch pages starting
+    at scratch_first_page, leaving the historical pages and inputs intact.
+    Return [batch * queries, heads, value_dim] in the query dtype.
+    """
+    indices, tables, lengths, partition_live, slots = prepare_paged_c8_metadata(
+        selected, positions, block_table, block_size, scratch_first_page, index_alignment=SFA_QSFA_TILE_SIZE
+    )
     write_c8_rows(cache, slots, payload, rope, scales)
+    batch = selected.shape[0]
     packed = cache[: (scratch_first_page + batch) * block_size]
     packed = packed.view(-1, block_size, 1, cache.shape[-1]).view(payload.dtype)
     # Both partitions read the same paged C8 allocation. Batched rows share
@@ -212,20 +57,4 @@ def draft_paged_c8_attention(
         block_table=tables,
         actual_seq_lengths_kv=lengths,
     )
-
-    value_dim = context.shape[-1]
-    out = query.new_empty((count, heads, value_dim))
-    tile = 8
-    _merge_attention_partitions[(triton.cdiv(count * heads, tile),)](
-        context,
-        maximum,
-        sums,
-        partition_live,
-        sink,
-        out,
-        count,
-        heads,
-        value_dim,
-        tile,
-    )
-    return out
+    return merge_paged_c8_partitions(context, maximum, sums, partition_live, sink)

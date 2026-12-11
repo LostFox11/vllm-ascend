@@ -12,7 +12,7 @@ from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 
-from vllm_ascend.models.hy_v4_flash.dfly_c8 import _merge_attention_partitions
+from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import merge_paged_c8_partitions
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
 from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
@@ -35,7 +35,6 @@ def make_speculator(capacity=3):
     )
     spec.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=256),
-        additional_config={"hy4flash_dfly_dp_graph": True},
         parallel_config=parallel,
         compilation_config=SimpleNamespace(decode_cudagraph_capture_request_sizes=[1, 3]),
     )
@@ -100,11 +99,7 @@ def test_c8_merge_keeps_empty_rows_zero_with_disabled_sink():
     sums = torch.ones_like(maximum)
     partition_live = torch.tensor([False, True, False, False])
     sinks = torch.tensor([-float("inf"), 0.0])
-    output = torch.empty(queries, heads, value_dim)
-
-    _merge_attention_partitions[(1,)](
-        values, maximum, sums, partition_live, sinks, output, queries, heads, value_dim, 8
-    )
+    output = merge_paged_c8_partitions(values, maximum, sums, partition_live, sinks)
 
     expected = torch.tensor([[0.0, 0.0], [1.0, 0.5]]).unsqueeze(-1).expand_as(output)
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
@@ -191,13 +186,11 @@ def test_dp_axis_collectives_stay_eager(case):
     assert spec.cudagraph_manager is None
 
 
-@pytest.mark.parametrize("case", ["disabled", "eager", "no_graphs", "no_sizes"])
-def test_graph_opt_in_and_runtime_modes(case):
+@pytest.mark.parametrize("case", ["eager", "no_graphs", "no_sizes"])
+def test_graph_requires_full_mode_and_capture_sizes(case):
     spec = make_speculator()
     mode = CUDAGraphMode.FULL_DECODE_ONLY
-    if case == "disabled":
-        spec.vllm_config.additional_config.clear()
-    elif case == "eager":
+    if case == "eager":
         spec.speculative_config.enforce_eager = True
     elif case == "no_graphs":
         mode = CUDAGraphMode.NONE
@@ -207,18 +200,10 @@ def test_graph_opt_in_and_runtime_modes(case):
     assert spec.cudagraph_manager is None
 
 
-def test_graph_option_rejects_string_boolean():
-    spec = make_speculator()
-    spec.vllm_config.additional_config["hy4flash_dfly_dp_graph"] = "false"
-    with pytest.raises(ValueError, match="must be a boolean"):
-        spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
-
-
 def test_single_dp_replica_retains_existing_tp_graph_support(monkeypatch):
     spec = make_speculator()
     spec.dp_size = spec.vllm_config.parallel_config.data_parallel_size = 1
     spec.vllm_config.parallel_config.tensor_parallel_size = 4
-    spec.vllm_config.additional_config.clear()
     monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "__init__", lambda *a, **kw: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: "private-pool")
     spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
