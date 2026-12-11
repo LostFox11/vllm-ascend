@@ -1,0 +1,11 @@
+pr: 57
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash on Ascend 950 can read BF16 sliding-window pages directly with
+      FlashMLA and reuse metadata across decode layers. Set hy4_d_swa_bf16=true
+      on the MooncakeConnectorV2 consumer and reserve memory for the BF16 pool.
+      Quantized MLA Prolog requires the patched CANN kernel.
+    model: hy4-flash
+    hardware:
+      - 950DT
