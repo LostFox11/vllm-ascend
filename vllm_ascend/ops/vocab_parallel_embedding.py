@@ -209,6 +209,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         prefix: str = "",
         *,
         disable_tp: bool = False,
+        quant_method: QuantizeMethodBase | None = None,
     ):
         nn.Module.__init__(self)
         self.disable_tp = disable_tp
@@ -254,8 +255,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             self.tp_size,
         )
         self.embedding_dim = embedding_dim
-        quant_method = None
-        if quant_config is not None:
+        if quant_method is None and quant_config is not None:
             quant_method = quant_config.get_quant_method(self, prefix=prefix)
         if quant_method is None:
             quant_method = UnquantizedEmbeddingMethod()
@@ -287,6 +287,11 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             self.shard_indices.added_vocab_end_index - self.shard_indices.added_vocab_start_index
         )
 
+        self.input_size = self.input_size_per_partition = self.embedding_dim
+        self.output_size = self.num_embeddings_padded
+        self.output_size_per_partition = self.num_embeddings_per_partition
+        self.output_partition_sizes = [self.num_embeddings_per_partition]
+        self.prefix = prefix
         self.quant_method.create_weights(
             self,
             self.embedding_dim,
@@ -468,6 +473,7 @@ class AscendParallelLMHead(ParallelLMHead):
         prefix: str = "",
         *,
         disable_tp: bool = False,
+        quant_method: QuantizeMethodBase | None = None,
     ):
         AscendVocabParallelEmbedding.__init__(
             self,
@@ -479,6 +485,7 @@ class AscendParallelLMHead(ParallelLMHead):
             quant_config,
             prefix,
             disable_tp=disable_tp,
+            quant_method=quant_method,
         )
         self.quant_config = quant_config
         if bias:
@@ -590,6 +597,11 @@ class AscendLogitsProcessor(LogitsProcessor):
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
+        projection_hook = getattr(lm_head, "projection_hook", None)
+        if projection_hook is not None and lm_head.tp_size == 1 and embedding_bias is None:
+            logits = projection_hook(lm_head, hidden_states, self.head_dtype)
+            if logits is not None:
+                return logits
         if (
             getattr(self, "use_npu_fp32_head", False)
             and self.head_dtype == torch.float32

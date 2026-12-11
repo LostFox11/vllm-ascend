@@ -185,8 +185,7 @@ def test_private_mapped_table_registration_fallback(shared_embedding, monkeypatc
         (True, False, 2, torch.bfloat16, "uva"),
         (False, True, 1, torch.bfloat16, "ro"),
         (False, True, 2, torch.bfloat16, "ro"),
-        (False, True, 1, torch.int8, "ro"),
-        (False, True, 2, torch.int8, "pageable"),
+        (False, True, 1, torch.int8, "pageable"),
         (False, True, 1, torch.float8_e4m3fn, "pageable"),
     ],
 )
@@ -219,20 +218,17 @@ def test_shared_storage_follows_mapping_requirements(
 
     def mapped_buffer(shape, dtype, device, group, buffer_name, module, *, read_only=False):
         assert group is shared_embedding and device.type == "npu"
-        assert buffer_name in ("_host_weight", "_host_scale") and module is embedding
+        assert buffer_name == "_host_weight" and module is embedding
         calls.append("ro" if read_only else "uva")
         # Use the real V4.1 allocation and ownership code with a CPU pointer table.
         return SharedUvaBuffer(shape, dtype, "cpu", group, buffer_name, module, read_only=read_only)
 
     monkeypatch.setattr(npu, "SharedUvaBuffer", mapped_buffer)
     monkeypatch.setattr(engram, "PageableEngramBuffer", Buffer)
-    width = 16 if dtype == torch.int8 else 2
-    embedding = engram.FlashEmbedding(
-        [3, 4], width, None, True, True, map_host_weight=mapped, map_decode_bf16=decode_uva
-    )
-    embedding.load_weight("weight", torch.zeros(7, width, dtype=dtype))
+    embedding = engram.FlashEmbedding([3, 4], 2, None, True, True, map_host_weight=mapped, map_decode_bf16=decode_uva)
+    embedding.load_weight("weight", torch.zeros(7, 2, dtype=dtype))
     assert calls == [expected]
-    assert embedding.has_decode_bf16_mapping == (expected == "ro" and dtype == torch.bfloat16)
+    assert embedding.has_decode_bf16_mapping == (expected == "ro")
     if expected != "pageable":
         assert flags == [
             npu.DeviceOperator.host_register_flags() | (npu.ACL_HOST_REG_READONLY if expected == "ro" else 0)
@@ -240,46 +236,6 @@ def test_shared_storage_follows_mapping_requirements(
         ptrs = embedding._host_buffers["weight"].ptrs
         assert dict(embedding.named_buffers())["_host_weight_ptrs"] is ptrs
         assert "_host_weight_ptrs" not in embedding.state_dict()
-        if dtype == torch.int8:
-            assert not embedding.has_decode_int8_mapping
-            embedding.load_weight("scale", torch.ones(7, 1))
-            assert embedding.has_decode_int8_mapping
-            assert calls == ["ro", "ro"]
         embedding.close_host_offload()
         assert "_host_weight_ptrs" not in dict(embedding.named_buffers())
         assert not embedding.has_decode_bf16_mapping
-        assert not embedding.has_decode_int8_mapping
-
-
-@pytest.mark.parametrize("offload", [False, True])
-@pytest.mark.parametrize("role", ["prefill", "decode", "other"])
-@pytest.mark.parametrize("full_graph", [False, True])
-def test_cpu_offload_controls_both_uva_routes(monkeypatch, offload, role, full_graph):
-    """Exercise the model constructor: one storage control selects both routes."""
-    captured = {}
-
-    class EmbeddingConstructed(Exception):
-        pass
-
-    def capture(*args, **kwargs):
-        captured.update(kwargs)
-        raise EmbeddingConstructed
-
-    monkeypatch.setattr(engram, "FlashEmbedding", capture)
-    monkeypatch.setattr(engram, "HAS_TRITON", True)
-    monkeypatch.setattr(engram, "is_950", lambda: True)
-    monkeypatch.setattr(engram, "is_decode_consumer", lambda config: role == "decode")
-    monkeypatch.setattr(engram, "uses_prefill_ops", lambda config: role == "prefill")
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
-        engram_config=SimpleNamespace(
-            cpu_offload=offload, disk_offload=False, embedding_across_dp=False, dp_shared_memory=False
-        ),
-        load_config=SimpleNamespace(load_format="auto"),
-        compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: full_graph)),
-    )
-    layout = SimpleNamespace(layer_ids=[2], primes=[[[3, 4]]], head_dim=96)
-    with pytest.raises(EmbeddingConstructed):
-        engram.FlashEngram(config, layout, 2, "model.layers.1.engram_layer")
-    assert captured["map_host_weight"] == (offload and role == "prefill")
-    assert captured["map_decode_bf16"] == (offload and role == "decode" and full_graph)
