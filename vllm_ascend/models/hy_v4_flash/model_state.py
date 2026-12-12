@@ -169,6 +169,11 @@ class FlashAclGraphManager(ModelAclGraphManager):
         )
         return output
 
+    def _graph_relay(self, attn_backend, desc, num_tokens, attn_metadata):
+        # HY4 captures lengths and page indices as device inputs. Its graph
+        # update hook is empty, so replay needs no update-stream dependency.
+        return ModelCudaGraphManager.run_fullgraph(self, desc)
+
     def _updatable_graph_replay(self, desc, attn_metadata):
         graph = self.graphs[desc]
         if isinstance(graph, UpdatableGraph) and not graph.tasks and not graph.provider_sizes:
