@@ -289,3 +289,67 @@ def test_model_fp32_head_retains_hook_bias_and_shard_semantics(monkeypatch, tp, 
             expected = expected + embedding_bias
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         assert mm.call_args.kwargs["out_dtype"] == torch.float32
+
+
+@pytest.mark.parametrize("existing_hook", [None, Mock(return_value=None)])
+def test_native_target_exposes_fp32_projection_to_the_shared_draft_head(monkeypatch, existing_hook):
+    from vllm_ascend.models.hy_v4_flash.vocab import project_fp32_head
+    from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor
+
+    head = SimpleNamespace(projection_hook=existing_hook)
+    original = object.__new__(AscendLogitsProcessor)
+    torch.nn.Module.__init__(original)
+    original.head_dtype = torch.float32
+
+    def init_target(self, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.model = SimpleNamespace(token_lookback_depth=3)
+        self.lm_head = head
+        self.logits_processor = original
+
+    monkeypatch.setattr(model, "validate_runtime", lambda config: None)
+    monkeypatch.setattr(model, "is_950", lambda: True)
+    monkeypatch.setattr(model, "is_decode_consumer", lambda config: True)
+    monkeypatch.setattr(model.HYV4ForCausalLM, "__init__", init_target)
+    monkeypatch.setattr(model.AscendHYV4FlashForCausalLM, "init_weight_loading", lambda self, config: None)
+    target = model.AscendHYV4FlashForCausalLM(vllm_config=SimpleNamespace())
+    assert target.lm_head is head
+    assert head.projection_hook is (project_fp32_head if existing_hook is None else existing_hook)
+
+
+@pytest.mark.parametrize("shape", [(3, 7), (2, 3, 7)])
+def test_public_draft_processor_uses_the_shared_fp32_projection(monkeypatch, shape):
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+
+    from vllm_ascend.models.hy_v4_flash.vocab import project_fp32_head
+    from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor
+
+    class NpuTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("npu:0")
+
+    hidden = torch.arange(torch.tensor(shape).prod(), dtype=torch.bfloat16).reshape(shape).as_subclass(NpuTensor)
+    weight = torch.ones(5, 7, dtype=torch.bfloat16).as_subclass(NpuTensor)
+    head = SimpleNamespace(
+        weight=weight,
+        quant_method=object.__new__(UnquantizedEmbeddingMethod),
+        tp_size=1,
+        projection_hook=project_fp32_head,
+    )
+    processor = object.__new__(AscendLogitsProcessor)
+    torch.nn.Module.__init__(processor)
+    processor.head_dtype = torch.float32
+    mm = Mock(
+        side_effect=lambda x, w, *, out_dtype: x.as_subclass(torch.Tensor).float() @ w.as_subclass(torch.Tensor).float()
+    )
+    monkeypatch.setattr(torch, "mm", mm)
+    actual = processor._apply_head(head, hidden, None)
+    expected = hidden.as_subclass(torch.Tensor).float().sum(-1, keepdim=True).expand(*shape[:-1], 5)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert actual.dtype == torch.float32
+    mm.assert_called_once()
+    assert mm.call_args.args[0].dtype == mm.call_args.args[1].dtype == torch.bfloat16
+    assert mm.call_args.kwargs["out_dtype"] == torch.float32
+    assert project_fp32_head(head, hidden, torch.bfloat16) is None
+    assert project_fp32_head(head, hidden.as_subclass(torch.Tensor), torch.float32) is None

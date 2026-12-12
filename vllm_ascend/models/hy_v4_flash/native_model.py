@@ -38,7 +38,7 @@ from .ihc import FlashHCHeadLayer, FlashHCLayer
 from .model import AscendHYV4FlashForCausalLM as TargetForCausalLM
 from .moe import AscendFlashMoE
 from .native_attention import AscendHYV4FlashAttention, FlashAttentionBackend
-from .vocab import FlashLogitsProcessor, PrefillVocabLookup
+from .vocab import FlashLogitsProcessor, PrefillVocabLookup, project_fp32_head
 
 logger = init_logger_ascend(__name__)
 
@@ -608,6 +608,10 @@ class AscendHYV4FlashForCausalLM(TargetForCausalLM):
         self.init_weight_loading(vllm_config)
         if is_950() and is_decode_consumer(vllm_config):
             self.logits_processor = FlashLogitsProcessor(self.logits_processor)
+            # DFly shares this head, but owns a public logits processor. Its
+            # projection hook must use the same BF16-input/FP32-output path.
+            if getattr(self.lm_head, "projection_hook", None) is None:
+                self.lm_head.projection_hook = project_fp32_head
 
     def forward(
         self,
