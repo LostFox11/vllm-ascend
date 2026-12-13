@@ -59,12 +59,10 @@ def test_native_gather_preserves_pages_fp8_scales_rope_and_padding(block_size, c
 def test_paged_fields_preserve_bytes_strides_and_changed_graph_tables(kind, count):
     block_size, batch = 64, 2
     stride = 2 if kind == "raw" else 1
-    source = torch.arange(16 * block_size * 1000 * stride).remainder(256).to(torch.uint8)
-    cache = source.reshape(16 * block_size, 1000 * stride)[:, ::stride].to("npu")
-    # Construct the strided device view after transfer; to() may make it contiguous.
-    if stride == 2:
-        device_storage = source.reshape(16 * block_size, 2000).to("npu")
-        cache = device_storage[:, ::2]
+    generator = torch.Generator().manual_seed(1024)
+    source = torch.randint(256, (16 * block_size, 1000 * stride), dtype=torch.uint8, generator=generator)
+    device_storage = source.to("npu")
+    cache = device_storage[:, ::stride]
     tables = torch.arange(16, dtype=torch.int64).reshape(batch, 8)[:, ::2]
     device_tables = torch.empty(batch, 8, dtype=torch.int64, device="npu")[:, ::2]
     device_tables.copy_(tables)
@@ -96,9 +94,14 @@ def test_paged_fields_preserve_bytes_strides_and_changed_graph_tables(kind, coun
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         output = gather()
+    previous = None
     for _ in range(2):
         tables = tables.flip(1)
         device_tables.copy_(tables)
         graph.replay()
         torch.npu.synchronize()
-        assert torch.equal(output.cpu(), expected())
+        actual = output.cpu()
+        assert torch.equal(actual, expected())
+        if count and previous is not None:
+            assert not torch.equal(actual, previous)
+        previous = actual
