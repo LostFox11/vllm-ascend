@@ -9,7 +9,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import pack_c8_components
 from vllm_ascend.ops.triton.hy_v4_flash import c8_layout as c8_layout_ops
-from vllm_ascend.ops.triton.hy_v4_flash import gather_compact_c8 as gather_compact_c8_ops
+from vllm_ascend.ops.triton.hy_v4_flash import c8_sparse_attention as gather_compact_c8_ops
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
 

@@ -46,7 +46,7 @@ from vllm_ascend.models.hy_v4_flash.model import (
 )
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
-from vllm_ascend.ops.triton.hy_v4_flash import gather_compact_c8 as gather_compact_c8_ops
+from vllm_ascend.ops.triton.hy_v4_flash import c8_sparse_attention as gather_compact_c8_ops
 from vllm_ascend.ops.triton.hy_v4_flash import write_c8_rows as write_c8_rows_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import mla_context
 from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV

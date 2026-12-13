@@ -15,10 +15,9 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.ops.triton.hy_v4_flash import c8_sparse_attention as c8_ops
 from vllm_ascend.ops.triton.hy_v4_flash import copy_pool_keys as copy_pool_keys_ops
 from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as encode_indexpool_fp8_ops
-from vllm_ascend.ops.triton.hy_v4_flash import gather_c8_qk as gather_c8_qk_ops
-from vllm_ascend.ops.triton.hy_v4_flash import gather_c8_rows as gather_c8_rows_ops
 from vllm_ascend.ops.triton.hy_v4_flash import write_c8_rows as write_c8_rows_ops
 from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV, dequantize_c8_rows
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
@@ -30,18 +29,25 @@ from vllm_ascend.ops.triton.hy_v4_flash import gate_dynamic_mx_quant as mx_quant
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import _SELECTION_BUDGET, _SELECTION_RATIO
 from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import expand_decode_candidates
 from vllm_ascend.ops.triton.hy_v4_flash.build_mla_logits import build_mla_logits
-from vllm_ascend.ops.triton.hy_v4_flash.compact_c8_metadata import compact_c8_metadata
+from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import (
+    attend_compact_c8 as attend_compact_c8,
+)
+from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import (
+    c8_sparse_attention as c8_sparse_attention,
+)
+from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import (
+    window_c8_selection as window_c8_selection,
+)
 from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import (
     pack_attention_projections as pack_attention_projections,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import _indexpool_selection_geometry
-from vllm_ascend.ops.triton.hy_v4_flash.window_c8_selection import window_c8_selection as window_c8_selection
 
 gate_dynamic_mx_quant = mx_quant_ops.gate_dynamic_mx_quant
 
-gather_c8_qk = gather_c8_qk_ops.gather_c8_qk
+gather_c8_qk = c8_ops.gather_c8_qk
 
-gather_c8_rows = gather_c8_rows_ops.gather_c8_rows
+gather_c8_rows = c8_ops.gather_c8_rows
 
 write_c8_rows = write_c8_rows_ops.write_c8_rows
 
@@ -52,58 +58,6 @@ encode_indexpool_fp8 = encode_indexpool_fp8_ops.encode_indexpool_fp8
 C8_PREFILL_MAX_HEADS = 16
 
 TRANSPOSE_BMM_MAX_TOKENS = 65536
-
-
-def c8_sparse_attention(query, kv, indices, sink, scale, **layout):
-    """Run CANN sparse MLA with one packed C8 tensor as both key and value."""
-    from cann_ops_transformer import kv_quant_sparse_flash_attention
-
-    context, _, _ = kv_quant_sparse_flash_attention(
-        query,
-        kv,
-        kv,
-        indices,
-        scale,
-        2,
-        2,
-        sparse_mode=0,
-        attention_mode=2,
-        quant_scale_repo_mode=1,
-        tile_size=128,
-        rope_head_dim=64,
-        sinks=sink,
-        **layout,
-    )
-    return context
-
-
-def attend_compact_c8(query, packed, selected, sink, scale, *, fuse_metadata=False, prepared_metadata=None):
-    """Treat each verification slot as one independent sparse-attention batch."""
-    queries, heads, _ = query.shape
-    width = selected.shape[-1]
-    if prepared_metadata is not None:
-        lengths, used_lengths, indices = prepared_metadata
-    elif fuse_metadata:
-        lengths, used_lengths, indices = compact_c8_metadata(selected)
-    else:
-        lengths = (selected >= 0).sum(dim=-1, dtype=torch.int32)
-        used_lengths = lengths.clamp_min(1)
-        indices = torch.arange(width, device=query.device, dtype=torch.int32)
-        indices = indices.view(1, 1, 1, width).expand(queries, 1, 1, width).contiguous()
-    # Valid candidates precede padding in both the sorted sparse history and
-    # current partial group. Explicit lengths exclude padded tail positions.
-    kv = packed.view(queries, width, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
-    context = c8_sparse_attention(
-        query.view(queries, 1, heads, 576),
-        kv,
-        indices,
-        sink.contiguous(),
-        scale,
-        actual_seq_lengths_kv=used_lengths,
-        layout_query="BSND",
-        layout_kv="BSND",
-    )
-    return context[:, 0].masked_fill(lengths[:, None, None] == 0, 0)
 
 
 def _head_bmm(tokens: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -617,7 +571,7 @@ def _prepare_banded_c8(cache, block_table, block_size, seq_len):
         and block_table.dtype in (torch.int32, torch.int64)
         and 0 < num_pages <= block_table.numel()
     ):
-        from vllm_ascend.ops.triton.hy_v4_flash.gather_c8_rows import read_c8_banded
+        from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import read_c8_banded
 
         return read_c8_banded(cache, block_table, block_size, seq_len)
 
@@ -758,8 +712,8 @@ class PrefillAttentionOps:
 
     copy_pool_keys = staticmethod(copy_pool_keys_ops.copy_prefill_pool_keys)
     encode_indexpool_fp8 = staticmethod(encode_indexpool_fp8_ops.encode_prefill_pool_fp8)
-    gather_c8_qk = staticmethod(gather_c8_rows_ops.gather_prefill_c8_qk)
-    gather_c8_rows = staticmethod(gather_c8_rows_ops.gather_c8_rows_torch)
+    gather_c8_qk = staticmethod(c8_ops.gather_prefill_c8_qk)
+    gather_c8_rows = staticmethod(c8_ops.gather_c8_rows_torch)
     read_prefill_pool = staticmethod(copy_pool_keys_ops.read_prefill_pool)
     write_c8_rows = staticmethod(write_c8_rows_ops.write_prefill_c8_rows)
 

@@ -42,8 +42,11 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     window_candidates,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import sparse_candidates
-from vllm_ascend.ops.triton.hy_v4_flash.gather_c8_qk import supports_c8_qk_heads
-from vllm_ascend.ops.triton.hy_v4_flash.gather_compact_c8 import empty_packed_c8_rows, gather_compact_c8_packed_rows
+from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import (
+    empty_packed_c8_rows,
+    gather_compact_c8_packed_rows,
+    supports_c8_qk_heads,
+)
 from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import copy_paged_cache_lanes, supports_paged_cache_copy
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import INDEX_DIM
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_candidates, write_pool_scores
@@ -1120,7 +1123,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and query.device.type == "npu"
     ):
         if getattr(layer, "decode_data_fusions", False):
-            from vllm_ascend.ops.triton.hy_v4_flash.window_c8_selection import window_c8_selection
+            from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import window_c8_selection
 
             selected, metadata = window_c8_selection(logical, window)
         else:
@@ -1163,7 +1166,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         direct_rows = _can_gather_decode_rows(layer, cache, query.dtype)
         if direct_rows:
             rows = empty_packed_c8_rows(num_tokens, window, query.device)
-            from vllm_ascend.ops.triton.hy_v4_flash.gather_compact_c8 import gather_compact_c8_batch
+            from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import gather_compact_c8_batch
 
             rows = gather_compact_c8_batch(
                 cache, meta.block_table[:batch_size], block_size, selected, num_queries, output=rows

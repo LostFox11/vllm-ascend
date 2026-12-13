@@ -83,10 +83,39 @@ Paged field copies share `gather_paged_field.py`: contiguous page ranges,
 selected word-aligned fields and raw C8 rows use one kernel with their existing
 tiles and output formats. The contiguous range keeps one table load per page;
 indexed copies retain their table/cache/input strides. Raw C8 padding still
-clamps to position zero. The dequantizing reader in `gather_c8_rows.py` instead
+clamps to position zero. The dequantizing reader in `c8_sparse_attention.py` instead
 zeros negative positions; it also emits separate BF16 K/V for contiguous banded
 attention. Its K/V rounding and store order match the original banded reader.
 These entries add no data-preparation launch or intermediate slot-ID tensor.
+
+### C8 sparse attention composition
+
+`c8_sparse_attention.py` owns the packed-C8 attention preparation and read
+stages. It replaces the separate `gather_c8_rows`, `gather_c8_qk`,
+`gather_compact_c8`, `compact_c8_metadata` and `window_c8_selection` modules.
+The existing public wrappers remain the production entry points, imported
+from the consolidated module; no compatibility files or extra dispatch layer
+remain. `c8_layout.py` still holds the layout contract shared with cache writes.
+IndexPool selection and cache-writing operators remain separate.
+
+One `_prepare_c8_candidates` kernel specializes for logical sliding windows,
+metadata-only sparse rows, or stable candidate compaction. Optional outputs
+are eliminated at compilation: compaction still emits only positions/masks,
+while metadata paths emit INT32 valid lengths, lengths clamped to one and
+contiguous CANN indices. Window and compaction inputs keep their original
+order, strides, padding and all-inactive-row behavior. Rows above 2048
+candidates share bounded scans; compaction retains its 8192-candidate
+eligibility limit. Metadata-only K8192 rows also avoid UB overflow.
+The existing launch tiling/options are retained for each mode. There is no
+extra preparation launch, workspace, synchronization or model switch.
+
+The dequantizing reader, fused FP32 QK stage and CANN attention call retain
+their arithmetic and compile/launch options. Window metadata and sparse
+metadata share the new preparation implementation; neither computes QK.
+The standalone A5 tests compare candidate IDs, masks and lengths exactly,
+including changed-input graph replay. Attention retains the independent FP32
+softmax/sink reference. Same-card old/new timings are reported separately
+from full-model accuracy and ITL.
 
 ## Compilation and tests
 
@@ -114,7 +143,7 @@ directory recursively. Device marks use `get_ascend_device_type()` and
 ### Representative accuracy cases
 
 The suite uses explicit parameter rows instead of multiplying independent
-parameter lists. It has **79 HY4 cases** across the ten existing test files. The selection retains
+parameter lists. It has **85 HY4 cases** across the ten existing test files. The selection retains
 each implementation category and the regression boundaries below; it is not
 a line/branch coverage percentage.
 
@@ -126,7 +155,7 @@ a line/branch coverage percentage.
 | `test_hy4_write_c8_rows.py` | 3 | Singleton/non-unit strides; one/three coordinate axes; invalid slots; byte-exact writes |
 | `test_hy4_engram_hash.py` | 4 | Mixed empty/partial requests; B8/B16/B32; RoPE on/off; eager and graph replay; padding and persistent buffer identity |
 | `test_hy4_select_indexpool.py` | 6 | BF16/FP8 B1/B16/B32; independent TopK reference; partial-group tails; per-request policy |
-| `test_hy4_c8_sparse_attention.py` | 3 | B1/B16/B32, learned sink, fully masked rows, FP32 softmax reference |
+| `test_hy4_c8_sparse_attention.py` | 9 | B1/B16/B32, learned sink, fully masked rows, FP32 softmax reference; window/sparse lengths and indices, strided INT64 inputs, K8192 and changed-visibility graph replay |
 | `test_hy4_engram_lookup_norm.py` | 8 | Grouped RMSNorm, empty and strided hashes, precomputed inverse and Prefill T4096 |
 | `test_hy4_engram_norm_dot_gate.py` | 11 | Upstream Decode update and CANN Prefill composition; learned scales and inactive rows; large-block fused epilogue at T4097/8192/16384 is bit-exact to the prior GPU composition |
 | `test_hy4_engram_residual.py` | 3 | BF16 residual rounding, normalization and inactive-row masking |

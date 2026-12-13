@@ -9,7 +9,7 @@ import torch_npu
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import pack_c8_components
-from vllm_ascend.ops.triton.hy_v4_flash.gather_c8_rows import gather_c8_rows, read_c8_banded
+from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import gather_c8_rows, read_c8_banded
 from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import (
     copy_paged_cache_lanes,
     gather_packed_c8_rows,

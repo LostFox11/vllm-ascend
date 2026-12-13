@@ -7,7 +7,7 @@ import torch_npu
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import ACL_FORMAT_ND
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import _band_mask
-from vllm_ascend.ops.triton.hy_v4_flash.gather_c8_rows import read_c8_banded
+from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import read_c8_banded
 
 
 def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, projection_weights=None):
