@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Draft attention must replace target-cache queries without mutating history."""
+"""Exercise the shared-page path and the read-only fallback."""
 
 import pytest
 import torch
@@ -22,26 +22,24 @@ def test_paged_c8_tiles_requests_without_gathering_history(monkeypatch):
     torch.nn.Module.__init__(layer)
     positions = torch.arange(batch * width).view(batch, width)
     selected = torch.zeros(batch, width, 128 + width, dtype=torch.int32)
-    layer.context = (block_size, torch.zeros(batch, 4, dtype=torch.int32), selected, positions)
+    slots = positions + block_size
+    layer.context = (block_size, torch.zeros(batch, 4, dtype=torch.int32), selected, positions, slots)
     target = torch.nn.Module()
     target.kv_cache = torch.zeros(4, 1, block_size, 688, dtype=torch.uint8)
     target.cache_width = 688
-    target.dfly_c8_cache = torch.zeros((4 + 8) * block_size, 656, dtype=torch.uint8)
-    target.dfly_c8_scratch_pages = 8
-    target.write_dfly_c8_cache = lambda *args: None
     layer.bind_target(target)
     query = torch.arange(batch * width).float().view(-1, 1, 1)
     monkeypatch.setattr(layer, "_absorb_query", lambda *_: (query, torch.ones(1, 1, 1)))
-    monkeypatch.setattr(layer, "_quantize_c8", lambda x: (x, x))
+    monkeypatch.setattr(layer, "_pack_kv", lambda x, _: x)
     layer.learnable_sink_param = torch.zeros(1)
     layer.scale = 1.0
     seen = []
 
-    def attend(q, cache, table, block, first_page, *args, **kwargs):
-        assert cache is target.dfly_c8_cache
-        assert block == block_size and first_page == 4
-        assert kwargs["write_cache"] is target.write_dfly_c8_cache
-        assert table.shape[0] <= 8
+    def attend(q, cache, table, block, packed, query_slots, *args):
+        assert cache.data_ptr() == target.kv_cache.data_ptr()
+        assert block == block_size and table.shape[0] <= 8
+        torch.testing.assert_close(packed, q)
+        torch.testing.assert_close(query_slots.flatten(), q.flatten().long() + block_size)
         seen.append(q.shape[0] // width)
         return q
 
@@ -72,7 +70,7 @@ def test_draft_attention_substitutes_causal_query_rows():
 
     layer = DFlyAttention.__new__(DFlyAttention)
     torch.nn.Module.__init__(layer)
-    layer.context = (page_size, pages, selected, positions)
+    layer.context = (page_size, pages, selected, positions, None)
     target = torch.nn.Module()
     target.kv_cache = cache
     target.cache_width = target.kv_storage_width = latent + rope

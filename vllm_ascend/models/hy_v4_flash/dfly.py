@@ -48,7 +48,7 @@ ACL_FORMAT_ND = 2
 
 
 class DFlyTargetAttention(Protocol):
-    """Read-only target cache/index contract; owned by the target model PR."""
+    """Target cache and Top-K snapshot shared by the draft."""
 
     layer_name: str
     kv_cache: torch.Tensor
@@ -56,15 +56,6 @@ class DFlyTargetAttention(Protocol):
     kv_storage_width: int
     indexer: object | None
     topk_snapshot: torch.Tensor | None
-
-
-class PagedC8TargetAttention(DFlyTargetAttention, Protocol):
-    """Optional compact mirror maintained by the native target cache writer."""
-
-    dfly_c8_scratch_pages: int
-    dfly_c8_cache: torch.Tensor | None
-
-    def write_dfly_c8_cache(self, slots, payload, rope, scales) -> None: ...
 
 
 def target_attention_layers(target_model, config):
@@ -283,37 +274,29 @@ class DFlyAttention(nn.Module):
     def _forward_paged(self, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, *, reuse_prefill_output=False):
         if self.context is None:
             return out
-        block_size, block_table, indices, query_positions = self.context
+        block_size, block_table, indices, query_positions, query_slots = self.context
         source = self.target_attention()
         assert source is not None
         cache = source.kv_cache
         cache = cache.view(-1, source.cache_width)
         batch, width = query_positions.shape
         query, wv = self._absorb_query(q_nope, q_pe)
-        draft_cache = getattr(source, "dfly_c8_cache", None)
-        if draft_cache is not None and 1 < width <= block_size and width < indices.shape[-1]:
-            paged_source = cast(PagedC8TargetAttention, source)
-            if min(batch, ATTENTION_BATCH_CHUNK) > paged_source.dfly_c8_scratch_pages:
-                raise ValueError("HY4 DFly draft batch exceeds the reserved C8 scratch pages")
-            payload, scales = self._quantize_c8(kv_c)
-            scratch_first_page = cache.shape[0] // block_size
+        if query_slots is not None and 1 < width < indices.shape[-1]:
+            query_kv = self._pack_kv(kv_c, k_pe)
             for first in range(0, batch, ATTENTION_BATCH_CHUNK):
                 last = min(first + ATTENTION_BATCH_CHUNK, batch)
                 tokens = slice(first * width, last * width)
                 context = draft_paged_c8_attention(
                     query[tokens],
-                    draft_cache,
+                    cache,
                     block_table[first:last],
                     block_size,
-                    scratch_first_page,
-                    payload[tokens],
-                    k_pe[tokens],
-                    scales[tokens],
+                    query_kv[tokens],
+                    query_slots[first:last],
                     query_positions[first:last],
                     indices[first:last],
                     self.learnable_sink_param,
                     self.scale,
-                    write_cache=paged_source.write_dfly_c8_cache,
                 )
                 out[tokens].copy_(head_bmm(context, wv).reshape_as(out[tokens]))
             return out

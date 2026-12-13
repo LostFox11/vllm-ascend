@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """HY4 DFly draft paged c8 attention."""
 
-from collections.abc import Callable
-
 import torch
+from vllm.triton_utils import tl, triton
 
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
 from .merge_paged_c8_partitions import merge_paged_c8_partitions
 from .prepare_paged_c8_metadata import prepare_paged_c8_metadata
@@ -20,40 +20,42 @@ _MLA_ABSORB = 2
 _COMBINED_SCALE = 1
 
 
+@triton.jit
+def _write_draft_c8_rows(cache, rows, slots, ROW_WORDS: tl.constexpr, C8_WORDS: tl.constexpr, TILE: tl.constexpr):
+    token = tl.program_id(0)
+    slot = tl.load(slots + token)
+    words = tl.arange(0, TILE)
+    live = (slot >= 0) & (words < C8_WORDS)
+    value = tl.load(rows + token * C8_WORDS + words, live, 0)
+    tl.store(cache + slot * ROW_WORDS + words, value, live)
+
+
 def draft_paged_c8_attention(
     query: torch.Tensor,
     cache: torch.Tensor,
     block_table: torch.Tensor,
     block_size: int,
-    scratch_first_page: int,
-    payload: torch.Tensor,
-    rope: torch.Tensor,
-    scales: torch.Tensor,
+    query_kv: torch.Tensor,
+    query_slots: torch.Tensor,
     positions: torch.Tensor,
     selected: torch.Tensor,
     sink: torch.Tensor,
     scale: float,
-    *,
-    write_cache: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None],
 ) -> torch.Tensor:
-    """Read target pages and temporary draft rows with one partitioned QSFA.
-
-    The target supplies its existing C8 writer; only the reserved scratch pages
-    are writable through write_cache(slots, payload, rope, scales). Historical
-    pages and every other input stay read-only. Query is [B*Q, H, 576], the
-    cache has byte rows [capacity, 656], and the return is [B*Q, H, 512].
-    """
-    # Geometry/dtypes come from the DFly constructor, quantizer and compact
-    # mirror allocator. Retain the dynamic scratch bound before any writes.
-    batch = selected.shape[0]
-    end_row = (scratch_first_page + batch) * block_size
-    if scratch_first_page < 0 or end_row > cache.shape[0]:
-        raise ValueError("HY4 DFly C8 scratch pages exceed the cache allocation")
-    indices, tables, lengths, partition_live, slots = prepare_paged_c8_metadata(
-        selected, positions, block_table, block_size, scratch_first_page, index_alignment=SFA_QSFA_TILE_SIZE
+    """Write the draft C8 fields and attend over both partitions of the target pages."""
+    indices, tables, lengths, partition_live = prepare_paged_c8_metadata(
+        selected, positions, block_table, block_size, query_slots, index_alignment=SFA_QSFA_TILE_SIZE
     )
-    write_cache(slots, payload, rope, scales)
-    packed = cache[:end_row].view(-1, block_size, 1, cache.shape[-1]).view(payload.dtype)
+    c8_words = C8_ROW_BYTES // torch.int32.itemsize
+    _write_draft_c8_rows[(query_slots.numel(),)](
+        cache.view(torch.int32),
+        query_kv.view(torch.int32),
+        query_slots,
+        ROW_WORDS=cache.shape[1] // torch.int32.itemsize,
+        C8_WORDS=c8_words,
+        TILE=triton.next_power_of_2(c8_words),
+    )
+    packed = cache.view(-1, block_size, 1, cache.shape[-1]).view(torch.float8_e4m3fn)
     context, maximum, sums = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
         query=torch.cat((query, query))[:, None],
         key=packed,

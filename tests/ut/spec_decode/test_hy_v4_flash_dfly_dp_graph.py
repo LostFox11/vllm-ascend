@@ -56,7 +56,6 @@ def cpu_query_inputs(monkeypatch):
         k["query_start_loc"][: batch + 1] = torch.arange(batch + 1) * width
 
     monkeypatch.setattr(upstream_dfly, "prepare_dfly_inputs", prepare)
-    monkeypatch.setattr(target_reuse, "prepare_scratch_storage", lambda *args: None)
 
 
 def make_speculator(capacity=3):

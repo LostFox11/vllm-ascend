@@ -5,7 +5,7 @@
 - **Function**: Merge history/local QSFA contexts using max/sum statistics and apply the sink once.
 - **Formula**: Let p=max(max_h,max_l,sink), w_i=sum_i*exp(max_i-p). output=(context_h*w_h+context_l*w_l)/(w_h+w_l+exp(sink-p)). Empty/invalid partitions contribute zero.
 - **Algorithm flow**: Eight query/head rows per program, stable FP32 exponent weighting and explicit empty/nonfinite-statistic masking.
-- **Supported modes**: 950PR&950DT Products for the packed-C8 DFly path; native QSFA and the target mirror/writer are required. This move adds no hardware qualification.
+- **Supported modes**: Local packed C8 DFly on Ascend A5 with paged QSFA.
 
 ## Parameters
 
