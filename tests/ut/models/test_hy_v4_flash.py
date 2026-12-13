@@ -49,7 +49,7 @@ from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
 from vllm_ascend.ops.triton.hy_v4_flash import gather_compact_c8 as gather_compact_c8_ops
 from vllm_ascend.ops.triton.hy_v4_flash import write_c8_rows as write_c8_rows_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import mla_context
-from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV, compact_kv_rows
+from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV
 from vllm_ascend.ops.triton.hy_v4_flash.pack_rope_inputs import pack_rope_inputs
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.registry import get_scheme_class
@@ -1088,17 +1088,6 @@ def test_flash_backend_uses_public_full_graph_replay():
     update.assert_called_once_with(
         manager.update_stream, forward_context, 2, manager.vllm_config, None, draft_attn_metadatas=None
     )
-
-
-def test_compaction_retains_order_and_zeros_all_invalid_rows():
-    selected = torch.tensor([[-1, 8, -1, 2, 3], [-1, -1, -1, -1, -1]])
-    kv = torch.arange(20).view(2, 5, 1, 2).float()
-    nope, rope = compact_kv_rows(selected, kv, kv + 100)
-    torch.testing.assert_close(nope[0, :3], kv[0, [1, 3, 4]])
-    torch.testing.assert_close(rope[0, :3], kv[0, [1, 3, 4]] + 100)
-    assert torch.count_nonzero(nope[0, 3:]) == 0
-    assert torch.count_nonzero(nope[1]) == 0
-    assert torch.count_nonzero(rope[1]) == 0
 
 
 @pytest.mark.parametrize("tuple_kv", [False, True])

@@ -6,8 +6,6 @@ from __future__ import annotations
 
 from vllm.triton_utils import tl, triton
 
-pass
-
 
 @triton.jit
 def _split_rope_projection(

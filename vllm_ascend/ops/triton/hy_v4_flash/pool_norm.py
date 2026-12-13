@@ -4,16 +4,14 @@
 
 import torch
 import torch.nn.functional as F
+from vllm.models.hy_v4_flash.amd.indexpool_ops import gated_pool
 from vllm.triton_utils import tl, triton
-
-from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import INDEX_DIM
 
 
 def pooled_keys(raw, value_weight, gate_weight, ape, norm_weight, eps):
     values = F.linear(raw.float(), value_weight)
     gates = F.linear(raw.float(), gate_weight)
-    pooled = (values * (gates + ape).softmax(dim=1)).sum(dim=1)
-    return F.rms_norm(pooled, (INDEX_DIM,), norm_weight, eps).to(raw.dtype)
+    return gated_pool(values, gates, ape, norm_weight, eps).to(raw.dtype)
 
 
 @triton.jit

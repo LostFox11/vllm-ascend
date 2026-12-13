@@ -257,25 +257,48 @@ def _engram_host_uva_gather_dequant_kernel(
     PAD_HEADS: tl.constexpr,
     QUANTIZED: tl.constexpr,
     MXFP8: tl.constexpr,
+    ROW_FP8: tl.constexpr = False,
+    CLAMP_IDS: tl.constexpr = False,
+    BLOCK_WIDTH: tl.constexpr = 0,
+    MASK_SHARD: tl.constexpr = True,
+    CHECK_ROWS: tl.constexpr = True,
 ):
     row = tl.program_id(0)
-    if row < rows:
+    if not CHECK_ROWS or row < rows:
         token = row // LOCAL_HEADS
         head_local = row % LOCAL_HEADS
         index = tl.load(ids + token * ids_stride_t + HEAD_START + head_local).to(tl.int64)
         owned = (index >= vocab_start) & (index < vocab_end)
-        local_row = tl.where(owned, index - vocab_start, 0) + ROW_OFFSET
+        if CLAMP_IDS:
+            local_row = tl.minimum(tl.maximum(index - vocab_start, 0), vocab_end - vocab_start - 1) + ROW_OFFSET
+        else:
+            local_row = tl.where(owned, index - vocab_start, 0) + ROW_OFFSET
+        if not MASK_SHARD:
+            owned = index >= 0
         chunk = local_row // CHUNK
         local = local_row % CHUNK
-        if MXFP8:
+        if ROW_FP8:
+            codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.uint8))
+        elif MXFP8:
             codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.float8e4nv))
         elif QUANTIZED:
             codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.int8))
         else:
             codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.bfloat16))
-        col = tl.arange(0, WIDTH)
-        value = tl.load(codes + local * WIDTH + col).to(tl.float32)
-        if QUANTIZED:
+        col = tl.arange(0, BLOCK_WIDTH if BLOCK_WIDTH else WIDTH)
+        if ROW_FP8:
+            bits = tl.load(codes + local * WIDTH + col, col < WIDTH, other=0)
+            value = bits.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            value = tl.where((bits & 127) == 127, float("nan"), value)
+            scales = tl.load(scales_ptrs + chunk).to(tl.pointer_type(tl.bfloat16))
+            value *= tl.load(scales + local).to(tl.float32)
+        elif BLOCK_WIDTH:
+            value = tl.load(codes + local * WIDTH + col, col < WIDTH, other=0).to(tl.float32)
+        else:
+            # Preserve the existing native-MXFP8 load: an integer `other=0`
+            # cannot be cast to an FP8 element by the Ascend Triton frontend.
+            value = tl.load(codes + local * WIDTH + col).to(tl.float32)
+        if QUANTIZED and not ROW_FP8:
             if MXFP8:
                 scales = tl.load(scales_ptrs + chunk).to(tl.pointer_type(tl.uint8))
             else:
@@ -289,13 +312,74 @@ def _engram_host_uva_gather_dequant_kernel(
                 value = tl.reshape(value, (WIDTH // GROUP, GROUP)) * scale[:, None]
                 value = tl.reshape(value, (WIDTH,))
             else:
-                scale = tl.load(scales + local * (WIDTH // GROUP) + col // GROUP)
+                if BLOCK_WIDTH:
+                    scale = tl.load(scales + local * (WIDTH // GROUP) + col // GROUP, col < WIDTH, other=0)
+                else:
+                    scale = tl.load(scales + local * (WIDTH // GROUP) + col // GROUP)
                 value = value * scale
-        result = value.to(tl.bfloat16)
-        tl.store(
-            output + (token * PAD_HEADS + head_local) * WIDTH + col,
-            tl.where(owned, result, tl.zeros_like(result)),
+        result = value.to(output.dtype.element_ty)
+        output_row = row if PAD_HEADS == LOCAL_HEADS else token * PAD_HEADS + head_local
+        if BLOCK_WIDTH:
+            tl.store(output + output_row * WIDTH + col, tl.where(owned, result, tl.zeros_like(result)), col < WIDTH)
+        else:
+            tl.store(output + output_row * WIDTH + col, tl.where(owned, result, tl.zeros_like(result)))
+
+
+def host_uva_engram_gather(
+    codes_ptrs,
+    scales_ptrs,
+    ids,
+    output,
+    *,
+    chunk_rows,
+    vocab_start,
+    vocab_end,
+    head_start,
+    local_heads,
+    group_size=32,
+    row_fp8=False,
+    clamp_ids=False,
+    mask_shard=True,
+):
+    """Gather chunked BF16/INT8 or per-row FP8 mappings into caller-owned rows.
+
+    Output is contiguous [tokens, padded_heads, width], BF16 or FP32. INT8
+    scales are FP32 per group; row_fp8 uses BF16 per-row scales. By default
+    IDs outside this shard are zero. clamp_ids clamps reads to the owned
+    range; mask_shard=False retains nonnegative out-of-shard IDs as well.
+    Both mappings must outlive graph replay.
+    """
+    if row_fp8 and scales_ptrs is None:
+        raise ValueError("Per-row FP8 gather requires mapped BF16 scales")
+    rows = ids.shape[0] * local_heads
+    if rows:
+        init_device_properties_triton()
+        _engram_host_uva_gather_dequant_kernel[(rows,)](
+            codes_ptrs,
+            scales_ptrs,
+            ids,
+            output,
+            rows,
+            vocab_start,
+            vocab_end,
+            ids.stride(0),
+            CHUNK=chunk_rows,
+            ROW_OFFSET=0,
+            WIDTH=output.shape[-1],
+            GROUP=group_size,
+            HEAD_START=head_start,
+            LOCAL_HEADS=local_heads,
+            PAD_HEADS=output.shape[1],
+            QUANTIZED=scales_ptrs is not None,
+            MXFP8=False,
+            ROW_FP8=row_fp8,
+            CLAMP_IDS=clamp_ids,
+            BLOCK_WIDTH=triton.next_power_of_2(output.shape[-1]),
+            MASK_SHARD=mask_shard,
+            CHECK_ROWS=False,
+            num_warps=4,
         )
+    return output
 
 
 @triton.jit

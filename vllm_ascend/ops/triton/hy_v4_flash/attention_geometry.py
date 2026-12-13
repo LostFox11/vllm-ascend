@@ -6,9 +6,6 @@ from __future__ import annotations
 
 import torch
 
-pass
-
-
 ACL_FORMAT_ND = 2
 
 BF16_QUERY_PROJECTION_LAYER = 1

@@ -7,8 +7,6 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
-pass
-
 
 def sparse_candidates(query, weights, keys, positions, ratio, history_budget):
     """Recall complete groups and the causally visible part of the current group."""

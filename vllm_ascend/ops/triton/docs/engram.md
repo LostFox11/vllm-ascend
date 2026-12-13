@@ -268,6 +268,15 @@ The wrapper accepts a contiguous FP32 output buffer without allocating a
 second output. Strided hash columns are packed before the launch; table
 row offsets retain 64-bit arithmetic across pointer chunks.
 
+The generic chunked read delegates to the shared
+[`host_uva_engram_gather`](../engram_lookup.py) wrapper. Its kernel is also
+used by DeepSeek's existing host-UVA entry. Optional compile-time row-FP8,
+clamped-ID and padded-width modes retain HY4's BF16 row scales, non-power-of-two
+widths and FP32 outputs. Default DeepSeek launches retain group-32 scales,
+shard masking, row offsets and BF16 outputs. Neither model's lookup is changed
+to a CPU lookup or a sequence of separate gather/dequantization operations.
+HY4's four-layer BF16, tiled BF16 and adaptive row-reuse kernels remain intact.
+
 HY4-specific lookup normalization, key/query gates and residual kernels retain
 the model's BF16 rounding boundaries and learned per-channel residual scales.
 The four-layer Decode gather and row-scatter wrappers write the model's

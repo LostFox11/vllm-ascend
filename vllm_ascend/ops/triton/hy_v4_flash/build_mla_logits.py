@@ -7,9 +7,6 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
-pass
-
-
 _LOGIT_TILE = 512
 
 

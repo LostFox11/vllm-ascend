@@ -81,6 +81,10 @@ IndexPool selection policy and hardware fallbacks are retained.
 
 ## Compilation and tests
 
+Reference IndexPool encoding and pooling reuse the paired vLLM HY4
+`fwht_quantize` and `gated_pool` mathematics. Decode fused encoding, Prefill
+matrix encoding and fused pooling retain their existing kernels and dispatch.
+
 Geometry, dtype and selected tile sizes specialize Triton kernels. Request
 lengths and hash contents are runtime values; data pointers must remain
 alive through outstanding NPU reads. These are model-specific operators,

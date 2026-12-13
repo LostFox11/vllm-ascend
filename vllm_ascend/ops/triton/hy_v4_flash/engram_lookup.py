@@ -7,6 +7,8 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.engram_lookup import host_uva_engram_gather
+
 # HY4 uses per-row FP8 scales and also supports batched reads from a contiguous BF16 mapping.
 _ENGRAM_REUSE_PLAN_ROWS = 128
 
@@ -15,54 +17,6 @@ _ENGRAM_REUSE_SETUP_READ_COST = 4096
 _ENGRAM_REUSE_HEAD_TILE = 32
 
 _ENGRAM_REUSE_COLUMN_TILE = 512
-
-
-@triton.jit
-def _flash_engram_mapped_rows_kernel(
-    hashes,
-    weight_ptrs,
-    scale_ptrs,
-    output,
-    vocab_start,
-    vocab_end,
-    HASH_STRIDE: tl.constexpr,
-    HEAD_START: tl.constexpr,
-    LOCAL_HEADS: tl.constexpr,
-    WIDTH: tl.constexpr,
-    BLOCK: tl.constexpr,
-    CHUNK: tl.constexpr,
-    FP8: tl.constexpr,
-    INT8_GROUP: tl.constexpr,
-):
-    row = tl.program_id(0)
-    token = row // LOCAL_HEADS
-    head = HEAD_START + row % LOCAL_HEADS
-    index = tl.load(hashes + token * HASH_STRIDE + head).to(tl.int64)
-    local_row = tl.minimum(tl.maximum(index - vocab_start, 0), vocab_end - vocab_start - 1)
-    chunk = local_row // CHUNK
-    offset = local_row % CHUNK
-    cols = tl.arange(0, BLOCK)
-    addr = tl.load(weight_ptrs + chunk)
-    if INT8_GROUP:
-        weight = addr.to(tl.pointer_type(tl.int8))
-        value = tl.load(weight + offset * WIDTH + cols, cols < WIDTH, other=0).to(tl.float32)
-        scales = tl.load(scale_ptrs + chunk).to(tl.pointer_type(tl.float32))
-        groups: tl.constexpr = WIDTH // INT8_GROUP
-        group_scale = tl.load(scales + offset * groups + cols // INT8_GROUP, cols < WIDTH, other=0)
-        value = value * group_scale
-    elif FP8:
-        weight = addr.to(tl.pointer_type(tl.uint8))
-        bits = tl.load(weight + offset * WIDTH + cols, cols < WIDTH, other=0)
-        value = bits.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-        value = tl.where((bits & 127) == 127, float("nan"), value)
-        scales = tl.load(scale_ptrs + chunk).to(tl.pointer_type(tl.bfloat16))
-        value = value * tl.load(scales + offset).to(tl.float32)
-    else:
-        weight = addr.to(tl.pointer_type(tl.bfloat16))
-        value = tl.load(weight + offset * WIDTH + cols, cols < WIDTH, other=0).to(tl.float32)
-    # INT8 also masks rows outside the local TP shard, matching CPU group dequantization.
-    valid = (index >= vocab_start) & (index < vocab_end) if INT8_GROUP else index >= 0
-    tl.store(output + row * WIDTH + cols, tl.where(valid, value, 0.0), cols < WIDTH)
 
 
 @triton.jit
@@ -475,11 +429,11 @@ def gather_flash_engram_rows(
         raise ValueError("HY4 mapped Engram output must be a contiguous FP32 tensor on the hash device")
     output = out
     if output.numel():
-        init_device_properties_triton()
         # Mapped gather kernels address adjacent hash columns with unit stride.
         if hashes.stride(-1) != 1:
             hashes = hashes.contiguous()
         if scale_ptrs is None and contiguous_bf16:
+            init_device_properties_triton()
             count = tokens * local_heads
             rows_per_tile = 4
             vector_cores = get_vectorcore_num()
@@ -517,20 +471,20 @@ def gather_flash_engram_rows(
                 rows_per_tile,
             )
             return output
-        _flash_engram_mapped_rows_kernel[(tokens * local_heads,)](
-            hashes,
+
+        host_uva_engram_gather(
             weight_ptrs,
-            weight_ptrs if scale_ptrs is None else scale_ptrs,
+            scale_ptrs,
+            hashes,
             output,
-            vocab_start,
-            vocab_end,
-            hashes.stride(0),
-            head_start,
-            local_heads,
-            width,
-            triton.next_power_of_2(width),
-            chunk_rows,
-            scale_ptrs is not None and not int8_group,
-            int8_group,
+            chunk_rows=chunk_rows,
+            vocab_start=vocab_start,
+            vocab_end=vocab_end,
+            head_start=head_start,
+            local_heads=local_heads,
+            group_size=int8_group or 32,
+            row_fp8=scale_ptrs is not None and not int8_group,
+            clamp_ids=True,
+            mask_shard=bool(int8_group),
         )
     return output

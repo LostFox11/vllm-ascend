@@ -3,6 +3,7 @@
 """HY4 Flash encode indexpool fp8."""
 
 import torch
+from vllm.models.hy_v4_flash.amd.indexpool_ops import fwht_quantize
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import _MIN_AMAX, FP8_MAX, INDEX_DIM
@@ -16,47 +17,15 @@ _FP32_FRACTION_BITS = tl.constexpr(23)
 _FP32_EXPONENT_BIAS = tl.constexpr(127)
 
 
-def _normalized_hadamard(vectors: torch.Tensor) -> torch.Tensor:
-    x = vectors.float()
-    width = x.shape[-1]
-    stride = 1
-    while stride < width:
-        left, right = x.reshape(-1, 2, stride).unbind(1)
-        x = torch.stack((left + right, left - right), dim=1).reshape(vectors.shape)
-        stride *= 2
-    return x * width**-0.5
-
-
 def indexpool_fp8(vectors: torch.Tensor) -> torch.Tensor:
     """Apply the orthonormal Hadamard transform and E4M3 row rounding."""
-    x = _normalized_hadamard(vectors)
-    scale = torch.exp2(torch.ceil(torch.log2(x.abs().amax(-1, keepdim=True).clamp_min(1e-4) / FP8_MAX)))
-    magnitude = (x / scale).abs().clamp_max(FP8_MAX)
-    # E4M3FN has three mantissa bits and subnormals spaced at 2**-9.
-    unit = torch.exp2(torch.floor(torch.log2(magnitude.clamp_min(2**-6))) - 3)
-    return (magnitude / unit).round() * unit * x.sign() * scale
-
-
-def encode_prefill_pool_fp8(vectors: torch.Tensor) -> torch.Tensor:
-    """Return FP32 Hadamard rows rounded to the original E4M3 bins."""
-    fp32_fraction_bits = 23
-    fp32_exponent_bias = 127
-    e4m3_fraction_bits = 3
     if not vectors.numel():
         return vectors.float()
-    values = _normalized_hadamard(vectors)
-    magnitude = values.abs()
-    maxima = magnitude.amax(dim=-1, keepdim=True)
-    maxima = maxima.masked_fill(~(magnitude < torch.inf).all(dim=-1, keepdim=True), torch.nan)
-    scale = torch.exp2(torch.ceil(torch.log2(maxima.clamp_min(_MIN_AMAX) / FP8_MAX)))
-    magnitude = (values / scale).abs().clamp_max(FP8_MAX)
-    bits = magnitude.clamp_min(2.0**-6).contiguous().view(torch.int32)
-    exponent = (bits >> fp32_fraction_bits) - fp32_exponent_bias - e4m3_fraction_bits
-    unit = ((exponent + fp32_exponent_bias) << fp32_fraction_bits).view(torch.float32)
-    inverse_unit = ((fp32_exponent_bias - exponent) << fp32_fraction_bits).view(torch.float32)
-    sign = (values > 0).float() - (values < 0).float()
-    result = (magnitude * inverse_unit).round() * unit * sign * scale
-    return result.masked_fill(scale.isnan(), torch.nan)
+    quantized, scale = fwht_quantize(vectors.reshape(-1, INDEX_DIM))
+    return (quantized.float() * scale[:, None]).reshape_as(vectors)
+
+
+encode_prefill_pool_fp8 = indexpool_fp8
 
 
 @triton.jit
