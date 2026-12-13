@@ -24,10 +24,13 @@ from functools import wraps
 if importlib.util.find_spec("vllm.config.engram") is not None:
     from vllm.config.engram import EngramConfig
 
+    # TODO: Remove the saved verifier, wrapper and assignment below once the
+    # verified vLLM revision includes https://github.com/vllm-project/vllm/pull/70177.
+    # Track this separately from the PCP/config adapters: https://github.com/vllm-project/vllm-ascend/issues/25860.
     _verify_model_config = EngramConfig.verify_model_config
 
     def verify_model_config(self, model_config):
-        # HY4 owns same-node shared tables; upstream Flash only has private tables.
+        # Older verified vLLM revisions reject HY4 shared host tables.
         # Validate a copy to bypass only Flash's unsupported-sharing check:
         # the actual config keeps sharing enabled and every other check still runs.
         if (
