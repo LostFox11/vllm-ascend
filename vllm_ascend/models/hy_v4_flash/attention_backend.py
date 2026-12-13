@@ -1320,8 +1320,31 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             geometry[mask_key] = sparse_rows
         return torch.where(sparse_rows[request, :, None], selected, dense[request])
 
+    if (
+        batch_sparse
+        and batched_selected is None
+        and batch_size in (3, 5, 6, 7)
+        and use_c8_pages
+        and layer.decode_data_fusions
+        and (num_queries, layer.indexer.num_heads, layer.indexer.ratio, layer.indexer.budget) == PAGED_POOL_DECODE_SHAPE
+        # Bound the BF16 workspace to 112 MiB for seven requests.
+        and layer.max_model_len <= 262144
+    ):
+        # Keep the fallback's BF16 score path. Switching to paged QLI can change cutoff ties.
+        batched_selected = _select_contiguous_decode_pool(
+            layer,
+            cache,
+            meta.block_table[:batch_size],
+            block_size,
+            seq_lens,
+            logical,
+            positions.ndim,
+            index_query,
+            index_weight,
+            geometry,
+        )
+        logger.info_once("HYV4 Flash batches contiguous BF16 Decode IndexPool selection.")
     if batch_sparse and batched_selected is None:
-        logger.info_once("HY4_CHECK_ROUTE per-request IndexPool select for remaining sizes")
         per_request = []
         for request in range(batch_size):
             start = request * num_queries
@@ -1475,7 +1498,7 @@ def _update_decode_pool(layer, cache, table, block_size, seq_len, num_queries, p
     _write_decode_pool(layer, cache, table, keys, first, end, block_size)
 
 
-def _update_decode_pool_batched(layer, cache, tables, block_size, seq_lens, num_queries, position_ndim):
+def _encode_decode_pool_batched(layer, cache, tables, block_size, seq_lens, num_queries, position_ndim):
     ratio = layer.indexer.ratio
     first = (seq_lens - num_queries).clamp_min(0) // ratio
     end = seq_lens // ratio
@@ -1485,10 +1508,62 @@ def _update_decode_pool_batched(layer, cache, tables, block_size, seq_lens, num_
     history = history.masked_fill(history >= end[:, None] * ratio, 0)
     raw, key_pos = layer._read_index_rows(cache, tables, block_size, history, position_ndim)
     keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True)
-    keys = keys.reshape(tables.shape[0], groups_per_request, -1)
+    return keys.reshape(tables.shape[0], groups_per_request, -1), first, end
+
+
+def _update_decode_pool_batched(layer, cache, tables, block_size, seq_lens, num_queries, position_ndim):
+    keys, first, end = _encode_decode_pool_batched(
+        layer, cache, tables, block_size, seq_lens, num_queries, position_ndim
+    )
+    if (
+        tables.shape[0] == 8
+        and layer.indexer.ratio == 4
+        and num_queries == 6
+        and block_size in (64, 128)
+        and layer.decode_index_scales is not None
+        and layer.decode_data_fusions
+        and cache.dtype == torch.uint8
+        and cache.ndim == 2
+        and cache.is_contiguous()
+        and keys.shape == (8, 2, INDEX_DIM)
+        and keys.is_contiguous()
+    ):
+        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import write_eight_c8_tails
+
+        write_eight_c8_tails(
+            cache, tables, keys, layer.decode_index_pages, layer.decode_index_scales, first, end, block_size
+        )
+        logger.info_once("HYV4 Flash writes eight C8 IndexPool tails in one launch.")
+        return
     # Requests can share physical pages. Keep the original order of page writes.
     for request in range(tables.shape[0]):
         _write_decode_pool(layer, cache, tables[request], keys[request], first[request], end[request], block_size)
+
+
+def _select_contiguous_decode_pool(
+    layer, cache, tables, block_size, seq_lens, logical, position_ndim, query, weights, geometry
+):
+    batch, queries = logical.shape
+    ratio, budget = layer.indexer.ratio, layer.indexer.budget
+    groups = layer.max_model_len // ratio
+    keys, first, end = _encode_decode_pool_batched(layer, cache, tables, block_size, seq_lens, queries, position_ndim)
+    # Tail input lanes are disjoint from pool keys. Snapshot each request immediately
+    # after its write since later requests may overwrite a shared physical page.
+    pool = torch.empty((batch, groups, INDEX_DIM), dtype=torch.bfloat16, device=query.device)
+    for r in range(batch):
+        _write_decode_pool(layer, cache, tables[r], keys[r], first[r], end[r], block_size)
+        layer.ops.copy_pool_keys(cache, tables[r], pool[r], 0, block_size, ratio, write=False, end_group=end[r])
+
+    key = ("contiguous_bf16_pool", batch, queries, groups)
+    state = geometry.get(key)
+    if state is None:
+        selection = prepare_indexpool_selection(logical, queries, groups)
+        width = (budget + 1) * ratio
+        dense = _dense_decode_candidates(logical.flatten(), width).view(batch, queries, width)
+        state = geometry[key] = (selection, dense, (logical // ratio > budget).unsqueeze(-1))
+    selection, dense, sparse = state
+    selected = native_indexpool_select(query, weights, pool, logical, selection, fuse_postprocess=True)
+    return torch.where(sparse, selected, dense)
 
 
 def _write_decode_pool(layer, cache, table, keys, first, end, block_size):

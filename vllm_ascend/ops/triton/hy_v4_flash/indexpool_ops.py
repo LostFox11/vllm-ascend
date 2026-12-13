@@ -129,6 +129,50 @@ def _store_c8_rows(values, data, scales, rows, lanes, live, width: tl.constexpr)
     tl.store(scales + rows, scale, live)
 
 
+@triton.jit
+def _write_c8_tails(
+    cache,
+    tables,
+    keys,
+    pages,
+    scales,
+    first,
+    end,
+    STRIDE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
+):
+    rows = tl.arange(0, 16)
+    lane = tl.arange(0, 128)
+    req = rows // 2
+    group = tl.load(first + req) + rows % 2
+    live = group < tl.load(end + req)
+    per_page = BLOCK_SIZE // 4
+    block = tl.load(tables + req * STRIDE + group // per_page, live, 0).to(tl.int64)
+    target = block * per_page + group % per_page
+    # The next consumer runs only after all eight requests have updated their pages.
+    # Resolve aliases by request order, including two groups mapping to the same block.
+    i = tl.program_id(0)
+    own = tl.max(tl.where(rows == i, target, -1), 0)
+    latest = tl.max(tl.where(live & (target == own), rows, -1), 0)
+    # Use a one-row tile to reuse the scalar writer's exact C8 rounding.
+    target = own + tl.arange(0, 1).to(tl.int64)
+    keep = (i == latest) & (tl.arange(0, 1) == 0)
+    rows = i + tl.arange(0, 1)
+    address = (target[:, None] * 4 + lane[None, :] // 32) * ROW_WIDTH + ROW_WIDTH - 32 + lane[None, :] % 32
+    values = tl.load(keys + rows[:, None] * 128 + lane[None, :])
+    tl.store(cache + address, values, keep[:, None])
+    _store_c8_rows(values, pages, scales, target, lane, keep, 128)
+
+
+def write_eight_c8_tails(cache, tables, keys, pages, scales, first, end, block_size):
+    """Write two candidate groups per request to the BF16 cache and FP8 sidecar."""
+    cache = cache.view(torch.bfloat16)
+    _write_c8_tails[(16,)](
+        cache, tables, keys, pages, scales, first, end, tables.stride(0), block_size, cache.shape[1], num_warps=1
+    )
+
+
 @triton.jit(do_not_specialize=["num_rows"])
 def _pack_c8_queries(query, output, scales, num_rows, WIDTH: tl.constexpr, TILE: tl.constexpr):
     rows = tl.program_id(0) * TILE + tl.arange(0, TILE)

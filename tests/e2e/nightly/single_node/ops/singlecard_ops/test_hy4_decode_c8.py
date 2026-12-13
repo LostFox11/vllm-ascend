@@ -21,6 +21,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import (  # noqa: E402
     select_pages,
     select_pool_candidates,
     supports_c8_page_layout,
+    write_eight_c8_tails,
     write_pages,
     write_pool_scores,
 )
@@ -387,3 +388,55 @@ def test_prefill_indexer_uses_configured_group_geometry(rows, ratio, budget):
     assert torch.equal(selected[:, -ratio:], tail)
     history = selected[:, :-ratio]
     assert ((history >= 0) & (history < (positions // ratio * ratio)[:, None])).all()
+
+
+@pytest.mark.parametrize("block_size", [64, 128])
+def test_eight_c8_tail_writes_preserve_last_live_group(block_size):
+    # A shared block, a cross-page group, and a trailing inactive writer.
+    tables = torch.tensor([[1, 2], [1, 3], [1, 2], [2, 3], [1, 3], [1, 2], [3, 1], [1, 2]], dtype=torch.int32).npu()
+    n = block_size // 4
+    first = torch.tensor([n - 1, 0, n - 1, 1, 0, n, 0, n]).npu()
+    end = first + torch.tensor([2, 2, 1, 2, 1, 2, 2, 0]).npu()
+    keys = torch.randn(8, 2, 128).npu()
+    cache = torch.zeros(4 * block_size, 1000, dtype=torch.uint8).npu()
+    pages = torch.zeros(4, n, 1, 128, dtype=torch.uint8).npu()
+    scales = torch.ones(4, n, 1).npu()
+    actual = cache.clone(), pages.clone(), scales.clone()
+    for r in range(8):
+        copy_pool_keys(
+            cache,
+            tables[r],
+            keys[r],
+            first[r],
+            block_size,
+            4,
+            write=True,
+            end_group=end[r],
+            c8_pages=(pages.view(torch.float8_e4m3fn), scales),
+        )
+    write_eight_c8_tails(
+        actual[0], tables, keys, actual[1].view(torch.float8_e4m3fn), actual[2], first, end, block_size
+    )
+    for got, expected in zip(actual, (cache, pages, scales), strict=True):
+        assert torch.equal(got, expected)
+
+
+@pytest.mark.parametrize("batch", [3, 5, 6, 7])
+def test_contiguous_bf16_decode_matches_individual_selection(batch):
+    from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import native_indexpool_select
+
+    query = torch.randn(batch, 6, 16, 128).bfloat16().npu()
+    weights = torch.randn(batch, 6, 16).npu()
+    pool = torch.randn(batch, 1024, 128).bfloat16().npu()
+    pool[:, 1::2] = pool[:, ::2].clone()
+    query[0].zero_()
+    visible = torch.arange(3100, 3106).expand(batch, -1).clone().npu()
+    visible[-1, -2:] = -1
+    expected = torch.stack(
+        [
+            native_indexpool_select(query[i], weights[i], pool[i], visible[i], fuse_postprocess=True)
+            for i in range(batch)
+        ]
+    )
+    result = native_indexpool_select(query.flatten(0, 1), weights.flatten(0, 1), pool, visible, fuse_postprocess=True)
+    assert torch.equal(result, expected)
