@@ -35,11 +35,16 @@ def _read_c8_rows(
     TABLE_ROW_STRIDE: tl.constexpr = 0,
     TABLE_COLUMN_STRIDE: tl.constexpr = 1,
     POSITIONS_PER_REQUEST: tl.constexpr = 1,
+    value_output=None,
 ):
     i = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     in_bounds = i < count
-    position = tl.load(positions + i, in_bounds, -1)
-    live = in_bounds & (position >= 0)
+    if positions is None:
+        position = i
+        live = in_bounds
+    else:
+        position = tl.load(positions + i, in_bounds, -1)
+        live = in_bounds & (position >= 0)
     table_offset = (position // PAGE_SIZE) * TABLE_COLUMN_STRIDE
     if TABLE_ROW_STRIDE:
         table_offset += (i // POSITIONS_PER_REQUEST) * TABLE_ROW_STRIDE
@@ -56,12 +61,16 @@ def _read_c8_rows(
     # Read each scale once and broadcast it in the vector buffer to its 128 values.
     value = _decode_e4m3fn(bits).reshape((ROWS, LATENT // SCALE_TILE, SCALE_TILE))
     latent = (value * scale[:, :, None]).reshape((ROWS, LATENT))
+    if value_output is not None:
+        latent = latent.to(output.dtype.element_ty)
     dst = i[:, None] * (LATENT + ROPE)
     tl.store(output + dst + lane[None, :], latent, in_bounds[:, None])
+    if value_output is not None:
+        tl.store(value_output + i[:, None] * LATENT + lane[None, :], latent, in_bounds[:, None])
     r = tl.arange(0, ROPE)
-    rope = tl.load(rope_cache + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + r[None, :], live[:, None], 0.0).to(
-        tl.float32
-    )
+    rope = tl.load(rope_cache + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + r[None, :], live[:, None], 0.0)
+    if value_output is None:
+        rope = rope.to(tl.float32)
     tl.store(output + dst + LATENT + r[None, :], rope, in_bounds[:, None])
 
 
@@ -95,6 +104,31 @@ def gather_c8_rows(cache, block_table, block_size, positions, *, output=None):
             num_warps=1,
         )
     return output
+
+
+def read_c8_banded(cache, block_table, block_size, rows):
+    """Read contiguous BF16 K/V through the common C8 dequantizing reader."""
+    key = torch.empty((rows, _LATENT + _ROPE), device=cache.device, dtype=torch.bfloat16)
+    value = torch.empty((rows, _LATENT), device=cache.device, dtype=torch.bfloat16)
+    if rows:
+        _read_c8_rows[(triton.cdiv(rows, _ROWS_PER_PROGRAM),)](
+            cache,
+            cache.view(torch.bfloat16),
+            cache.view(torch.float32),
+            block_table,
+            None,
+            key,
+            rows,
+            cache.shape[-1],
+            block_size,
+            _LATENT,
+            _ROPE,
+            SFA_QSFA_TILE_SIZE,
+            _ROWS_PER_PROGRAM,
+            value_output=value,
+            num_warps=1,
+        )
+    return key, value
 
 
 def gather_c8_rows_torch(cache, block_table, block_size, positions, *, padding_mask=None):

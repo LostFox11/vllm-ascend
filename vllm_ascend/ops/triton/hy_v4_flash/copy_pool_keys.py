@@ -6,7 +6,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import cache_slots
-from vllm_ascend.ops.triton.hy_v4_flash.copy_paged_cache_lanes import copy_paged_cache_lanes, supports_paged_cache_copy
+from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import copy_paged_cache_lanes, supports_paged_cache_copy
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import INDEX_DIM
 from vllm_ascend.ops.triton.hy_v4_flash.pack_c8_queries import _store_c8_rows
 from vllm_ascend.ops.triton.hy_v4_flash.pool_key_addresses import pool_key_addresses

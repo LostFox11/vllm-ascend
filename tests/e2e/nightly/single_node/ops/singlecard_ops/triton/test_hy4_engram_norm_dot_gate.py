@@ -24,6 +24,8 @@ pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5,
         ("decode", 4096, True),
         ("prefill", 512, True),
         ("prefill", 4096, True),
+        ("prefill", 4097, True),
+        ("prefill", 8192, True),
         ("prefill", 16384, True),
     ],
 )
@@ -80,9 +82,13 @@ def test_gated_update_matches_reference(backend, tokens, inactive):
         else:
             inverse = (v.float().square().mean(-1, keepdim=True) + eps).rsqrt()
             signal = (pre * v.float()) * inverse
-            actual = engram_residual(
+            previous = engram_residual(
                 device_hidden, device_hashes, engram_gates(dots, width**-0.5), offsets, signal
             ).cpu()
+            actual = engram_gate_residual(
+                device_hidden, device_hashes, dots, offsets, v, pre, inverse, width**-0.5
+            ).cpu()
+            assert torch.equal(actual, previous)
     torch.testing.assert_close(actual, expected, rtol=2**-6, atol=2**-6)
     assert (actual.float() - expected.float()).abs().max() <= 1
     if inactive:

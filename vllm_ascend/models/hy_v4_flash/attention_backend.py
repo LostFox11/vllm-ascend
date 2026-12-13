@@ -42,9 +42,9 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     window_candidates,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import sparse_candidates
-from vllm_ascend.ops.triton.hy_v4_flash.copy_paged_cache_lanes import copy_paged_cache_lanes, supports_paged_cache_copy
 from vllm_ascend.ops.triton.hy_v4_flash.gather_c8_qk import supports_c8_qk_heads
 from vllm_ascend.ops.triton.hy_v4_flash.gather_compact_c8 import empty_packed_c8_rows, gather_compact_c8_packed_rows
+from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import copy_paged_cache_lanes, supports_paged_cache_copy
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import INDEX_DIM
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_candidates, write_pool_scores
 from vllm_ascend.ops.triton.hy_v4_flash.write_indexpool_pages import supports_c8_page_layout
@@ -980,7 +980,7 @@ def _compact_c8_context(layer, query, cache, table, block_size, selected, prepar
         slots = slice(requests.start * queries, requests.stop * queries)
         ids = selected[requests].reshape(size, queries * width)
         if getattr(layer, "decode_data_fusions", False):
-            from vllm_ascend.ops.triton.hy_v4_flash.gather_packed_c8_rows import gather_packed_c8_rows
+            from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_packed_c8_rows
 
             packed = gather_packed_c8_rows(cache, table[requests], block_size, ids)
         else:
@@ -1440,7 +1440,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8
 
             if getattr(layer, "decode_data_fusions", False):
-                from vllm_ascend.ops.triton.hy_v4_flash.gather_packed_c8_rows import gather_packed_c8_rows
+                from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_packed_c8_rows
 
                 packed = gather_packed_c8_rows(cache, table, block_size, selected)
             else:

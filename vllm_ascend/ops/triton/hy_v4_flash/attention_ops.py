@@ -463,7 +463,7 @@ C8_DENSE_MAX_QUERIES = 8192
 
 def _pack_c8_pages(cache, block_table, block_size, num_pages):
     if HAS_TRITON and 0 < num_pages <= block_table.numel():
-        from vllm_ascend.ops.triton.hy_v4_flash.copy_paged_cache_lanes import (
+        from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import (
             copy_paged_cache_lanes,
             supports_paged_cache_copy,
         )
@@ -617,7 +617,7 @@ def _prepare_banded_c8(cache, block_table, block_size, seq_len):
         and block_table.dtype in (torch.int32, torch.int64)
         and 0 < num_pages <= block_table.numel()
     ):
-        from vllm_ascend.ops.triton.hy_v4_flash.read_c8_banded import read_c8_banded
+        from vllm_ascend.ops.triton.hy_v4_flash.gather_c8_rows import read_c8_banded
 
         return read_c8_banded(cache, block_table, block_size, seq_len)
 

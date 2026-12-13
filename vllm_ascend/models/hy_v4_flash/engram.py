@@ -1108,8 +1108,17 @@ class FlashEngram(nn.Module):
         contiguous_value_norm = (
             use_fused and value.dtype == torch.bfloat16 and value.is_contiguous() and 512 <= value.shape[0] <= 4096
         )
-        if contiguous_value_norm and simple_dots:
-            inverse = torch_npu.npu_rms_norm(value.float(), self._pre_gamma, eps)[1]
+        large_prefill_epilogue = (
+            use_fused and value.dtype == torch.bfloat16 and value.is_contiguous() and 4096 < value.shape[0] <= 16384
+        )
+        if simple_dots and (contiguous_value_norm or large_prefill_epilogue):
+            # Keep the large-block inverse's original FP32 reduction. Only
+            # gate, gamma/value scaling and residual move into the existing op.
+            inverse = (
+                torch_npu.npu_rms_norm(value.float(), self._pre_gamma, eps)[1]
+                if contiguous_value_norm
+                else (value.float().square().mean(-1, keepdim=True) + eps).rsqrt()
+            )
             return engram_gate_residual_ops.engram_gate_residual(
                 hidden,
                 hashes,

@@ -71,8 +71,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     reuse_prefill_metadata,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV, cache_slots, dequantize_c8_rows
-from vllm_ascend.ops.triton.hy_v4_flash.copy_paged_cache_lanes import supports_paged_cache_copy
-from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_paged_field
+from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_paged_field, supports_paged_cache_copy
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import BUDGET, INDEX_DIM, RATIO
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_rope import apply_indexpool_rope_factors, make_indexpool_rope_factors
 from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_packed_cache_rows

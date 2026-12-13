@@ -358,3 +358,15 @@ The shared `layer_norm_fwd_npu` keyword-only options are:
 Nondefault RMS modes disable contraction and graph arithmetic rewrites.
 The default path retains its tile geometry and compiler options. No new
 configuration keys or environment variables select these operator details.
+
+### Large Prefill epilogue
+
+For contiguous BF16 values and gate dots, four channels and hidden width 3072,
+Prefill blocks with `4096 < tokens <= 16384` reuse `engram_gate_residual`.
+The existing FP32 `square/mean/epsilon/rsqrt` inverse computation is retained.
+The gate, two gamma/value scaling operations and residual then use one existing
+kernel instead of four calls. Projection packing, TP reductions and BF16
+rounding boundaries do not change. Other shapes retain their existing paths.
+The T4097/8192/16384 numerical cases compare against the prior GPU composition
+exactly, including inactive rows. Operator timing excludes the unchanged
+inverse calculation; it does not establish a model-throughput improvement.

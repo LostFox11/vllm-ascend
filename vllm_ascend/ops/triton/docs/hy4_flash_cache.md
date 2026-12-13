@@ -76,8 +76,17 @@ execution. Backends without the declaration keep their existing paths.
 
 The source is #25730 at `3ee7a064`. The cleanup merges duplicated host-side
 dispatch and launches, moves model-owned launches behind public wrappers and
-deletes two unreferenced kernels. Active kernel math, tiles, compiler options,
-IndexPool selection policy and hardware fallbacks are retained.
+deletes two unreferenced kernels. Core dimensions, C8 formats, FP8 rounding
+boundaries, IndexPool selection policy and hardware fallback eligibility are retained.
+
+Paged field copies share `gather_paged_field.py`: contiguous page ranges,
+selected word-aligned fields and raw C8 rows use one kernel with their existing
+tiles and output formats. The contiguous range keeps one table load per page;
+indexed copies retain their table/cache/input strides. Raw C8 padding still
+clamps to position zero. The dequantizing reader in `gather_c8_rows.py` instead
+zeros negative positions; it also emits separate BF16 K/V for contiguous banded
+attention. Its K/V rounding and store order match the original banded reader.
+These entries add no data-preparation launch or intermediate slot-ID tensor.
 
 ## Compilation and tests
 
@@ -105,21 +114,22 @@ directory recursively. Device marks use `get_ascend_device_type()` and
 ### Representative accuracy cases
 
 The suite uses explicit parameter rows instead of multiplying independent
-parameter lists. It has **60 cases**, down from 95. The selection retains
+parameter lists. It has **79 HY4 cases** across the ten existing test files. The selection retains
 each implementation category and the regression boundaries below; it is not
 a line/branch coverage percentage.
 
 | Test file | Cases | Retained behavior |
 | --- | --- | --- |
 | `test_hy4_engram_lookup.py` | 20 | BF16/FP8/INT8; empty/small/prefill sizes; four-layer strides; row-reuse eligibility and collisions; all four mapping states; group sizes 5/12/16; TP offsets above 2^31; noncontiguous hashes; pointer chunks; in-place outputs and sentinels |
-| `test_hy4_gather_c8_rows.py` | 2 | 64/128-token pages, scales, rotary lanes, padding |
+| `test_hy4_gather_c8_rows.py` | 8 | 64/128-token pages; scales, rotary lanes and padding; contiguous K/V; empty and strided byte fields; partial pages; graph replay with changed tables |
 | `test_hy4_gather_compact_c8.py` | 13 | Empty queries/candidates; B1/B8/B16/B32; 2049/4096/8192/8193 candidates; request-local strided tables; no fused-path fallback; persistent masks and outputs; three graph replays with changed data |
 | `test_hy4_write_c8_rows.py` | 3 | Singleton/non-unit strides; one/three coordinate axes; invalid slots; byte-exact writes |
 | `test_hy4_engram_hash.py` | 4 | Mixed empty/partial requests; B8/B16/B32; RoPE on/off; eager and graph replay; padding and persistent buffer identity |
 | `test_hy4_select_indexpool.py` | 6 | BF16/FP8 B1/B16/B32; independent TopK reference; partial-group tails; per-request policy |
 | `test_hy4_c8_sparse_attention.py` | 3 | B1/B16/B32, learned sink, fully masked rows, FP32 softmax reference |
 | `test_hy4_engram_lookup_norm.py` | 8 | Grouped RMSNorm, empty and strided hashes, precomputed inverse and Prefill T4096 |
-| `test_hy4_engram_norm_dot_gate.py` | 9 | Upstream Decode update and CANN Prefill composition, learned scales, inactive rows and T16384 |
+| `test_hy4_engram_norm_dot_gate.py` | 11 | Upstream Decode update and CANN Prefill composition; learned scales and inactive rows; large-block fused epilogue at T4097/8192/16384 is bit-exact to the prior GPU composition |
+| `test_hy4_engram_residual.py` | 3 | BF16 residual rounding, normalization and inactive-row masking |
 
 Index/hash/mask and copied-byte results require exact equality. Compact C8
 values round the FP32 reference once to BF16 and then require exact equality.

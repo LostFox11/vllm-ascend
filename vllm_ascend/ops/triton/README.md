@@ -201,7 +201,6 @@ formats; they do not introduce dispatch or numerical alternatives.
 | [hy_v4_flash/build_mla_logits.py](hy_v4_flash/build_mla_logits.py) | HY4 build mla logits; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/c8_layout.py](hy_v4_flash/c8_layout.py) | HY4 c8 layout; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/compact_c8_metadata.py](hy_v4_flash/compact_c8_metadata.py) | HY4 compact c8 metadata; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/copy_paged_cache_lanes.py](hy_v4_flash/copy_paged_cache_lanes.py) | HY4 copy paged cache lanes; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/copy_pool_keys.py](hy_v4_flash/copy_pool_keys.py) | HY4 copy pool keys; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/encode_indexpool_fp8.py](hy_v4_flash/encode_indexpool_fp8.py) | HY4 encode indexpool fp8; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/engram_gate.py](hy_v4_flash/engram_gate.py) | HY4 engram gate; [operator contract](docs/engram.md#hy4-flash-adapter). |
@@ -212,11 +211,10 @@ formats; they do not introduce dispatch or numerical alternatives.
 | [hy_v4_flash/engram_residual.py](hy_v4_flash/engram_residual.py) | HY4 engram residual; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/gate_dynamic_mx_quant.py](hy_v4_flash/gate_dynamic_mx_quant.py) | HY4 gate dynamic mx quant; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/gather_c8_qk.py](hy_v4_flash/gather_c8_qk.py) | HY4 gather c8 qk; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/gather_c8_rows.py](hy_v4_flash/gather_c8_rows.py) | HY4 gather c8 rows; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/gather_c8_rows.py](hy_v4_flash/gather_c8_rows.py) | Selected C8 rows and contiguous banded K/V through one dequantizing reader; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/gather_compact_c8.py](hy_v4_flash/gather_compact_c8.py) | HY4 gather compact c8; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/gather_engram_lookback.py](hy_v4_flash/gather_engram_lookback.py) | HY4 gather engram lookback; [operator contract](docs/engram.md#hy4-flash-adapter). |
-| [hy_v4_flash/gather_packed_c8_rows.py](hy_v4_flash/gather_packed_c8_rows.py) | HY4 gather packed c8 rows; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/gather_paged_field.py](hy_v4_flash/gather_paged_field.py) | HY4 gather paged field; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/gather_paged_field.py](hy_v4_flash/gather_paged_field.py) | Paged byte/word fields, raw C8 rows and contiguous ranges through one copy kernel; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/indexpool_geometry.py](hy_v4_flash/indexpool_geometry.py) | HY4 indexpool geometry; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/indexpool_rope.py](hy_v4_flash/indexpool_rope.py) | HY4 indexpool rope; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/indexpool_scores.py](hy_v4_flash/indexpool_scores.py) | HY4 indexpool scores; [operator contract](docs/hy4_flash_cache.md). |
@@ -228,7 +226,6 @@ formats; they do not introduce dispatch or numerical alternatives.
 | [hy_v4_flash/pool_key_addresses.py](hy_v4_flash/pool_key_addresses.py) | HY4 pool key addresses; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/pool_norm.py](hy_v4_flash/pool_norm.py) | HY4 pool norm; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/pool_with_inverse_norm.py](hy_v4_flash/pool_with_inverse_norm.py) | HY4 pool with inverse norm; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/read_c8_banded.py](hy_v4_flash/read_c8_banded.py) | HY4 read c8 banded; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/read_index_history.py](hy_v4_flash/read_index_history.py) | HY4 read index history; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/round_prefill_fp8_rows.py](hy_v4_flash/round_prefill_fp8_rows.py) | HY4 round prefill fp8 rows; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/scatter_engram_rows.py](hy_v4_flash/scatter_engram_rows.py) | HY4 scatter engram rows; [operator contract](docs/engram.md#hy4-flash-adapter). |
