@@ -9,7 +9,6 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import pack_c8_components
 from vllm_ascend.ops.triton.hy_v4_flash import c8_layout as c8_layout_ops
-from vllm_ascend.ops.triton.hy_v4_flash import gather_c8_rows as gather_c8_rows_ops
 from vllm_ascend.ops.triton.hy_v4_flash import gather_compact_c8 as gather_compact_c8_ops
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
@@ -62,7 +61,7 @@ def test_compact_c8_keeps_request_tables_order_and_graph_buffers(batch, queries,
         raise AssertionError("Supported C8 layouts must retain the fused gather")
 
     if candidates <= 8192:
-        monkeypatch.setattr(gather_c8_rows_ops, "gather_c8_rows_torch", reject_fallback)
+        monkeypatch.setattr(gather_compact_c8_ops, "gather_c8_rows_torch", reject_fallback)
     if batch == 1:
         actual = gather_compact_c8_ops.gather_compact_c8_packed_rows(
             cache, table[0].contiguous().to("npu"), block_size, positions.to("npu"), output=output
