@@ -54,6 +54,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         DraftModelSpeculator.__init__(self, vllm_config, device)
         self._lmhead_tp_validate_draft_sampling()
         self.num_query_per_req = self.num_speculative_steps + 1
+        self.uses_mrope = getattr(self.draft_model_config, "uses_mrope", False)
         self.offsets = torch.arange(self.num_query_per_req, device=device)
         self._step_cols = self.offsets[:-1].to(torch.int32)
         self.cudagraph_manager = None
@@ -123,6 +124,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         kernel_block_sizes=None,
     ):
         self.model_state = model_state
+        if getattr(self, "reuse", None) is not None:
+            self.reuse.bind_target_block_tables(block_tables, kv_cache_config, target_attn_groups)
         rope = getattr(model_state, "rope_state", None)
         if rope is not None:
             if rope.num_dims <= 0 or rope.prefill_delta.gpu.ndim != 1:
@@ -301,8 +304,9 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         if batch == 0:
             return
         positions = self.offsets.repeat(batch)
-        if self.vllm_config.model_config.uses_mrope:
-            positions = positions.expand(self.vllm_config.model_config.mrope_num_dims, -1)
+        model_config = self._draft_vllm_config.model_config
+        if model_config.uses_mrope:
+            positions = positions.expand(model_config.mrope_num_dims, -1)
         token_ids = positions[0] if positions.ndim == 2 else positions
         self.model(self.target.embed_input_ids(token_ids), positions)
 
