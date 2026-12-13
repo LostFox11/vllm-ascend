@@ -6,12 +6,12 @@ from pathlib import Path
 from vllm.logger import logger as graph_logger
 
 
-@lru_cache(maxsize=1)
-def _lookup_library():
+@lru_cache(maxsize=2)
+def _lookup_library(*, int8_g16=False):
     """Retain one library handle for this worker process; CDLL calls release the GIL."""
     try:
         library = ctypes.CDLL(str(Path(__file__).with_name("engram_row_lookup_cpu.so")))
-        fn = library.hy4_engram_rows
+        fn = library.hy4_engram_rows_g16 if int8_g16 else library.hy4_engram_rows
         fn.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_void_p),

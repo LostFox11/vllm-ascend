@@ -344,10 +344,14 @@ class _RowWorkspace:
         self.hash_host = torch.empty(layers * capacity * heads, dtype=torch.int32, pin_memory=True)
         self.hash_device = torch.empty_like(self.hash_host, device=hashes.device)
         size = layers * capacity * local_heads * dim
-        self.row_host = torch.empty(size, dtype=torch.bfloat16, pin_memory=True)
-        self.row_device = torch.empty(size, dtype=torch.bfloat16, device=hashes.device)
+        g16 = embeddings[0].embedding.weight.dtype == torch.int8
+        dtype = torch.float32 if g16 else torch.bfloat16
+        self.row_host = torch.empty(size, dtype=dtype, pin_memory=True)
+        self.row_device = torch.empty(size, dtype=dtype, device=hashes.device)
         self.weights = tuple(e.embedding.weight for e in embeddings)
-        self.pointers = (ctypes.c_void_p * layers)(*(w.data_ptr() for w in self.weights))
+        if g16:
+            self.weights += tuple(e.embedding.scale for e in embeddings)
+        self.pointers = (ctypes.c_void_p * len(self.weights))(*(w.data_ptr() for w in self.weights))
         self.metadata = (ctypes.c_int64 * (layers * METADATA_FIELDS))(
             *(value for e in embeddings for value in (e.head_start, e.head_end, e.vocab_start, e.vocab_end))
         )
@@ -379,6 +383,10 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None):
     shape = tuple(rows[0].shape)
     if len(shape) != 3 or shape[0] != tokens:
         return False
+    dtype = embeddings[0].embedding.weight.dtype
+    if dtype not in (torch.bfloat16, torch.int8):
+        return False
+    g16 = dtype == torch.int8
     for embedding, out in zip(embeddings, rows, strict=True):
         weight = embedding.embedding.weight
         if (
@@ -386,7 +394,7 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None):
             or out.dtype != torch.float32
             or out.device != hashes.device
             or weight.device.type != "cpu"
-            or weight.dtype != torch.bfloat16
+            or weight.dtype != dtype
             or not weight.is_contiguous()
             or weight.ndim != 2
             or embedding.fp8
@@ -399,6 +407,19 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None):
             or weight.shape[0] < embedding.vocab_end - embedding.vocab_start
         ):
             return False
+        if g16:
+            scale = embedding.embedding.scale
+            if (
+                not embedding.int8
+                or embedding.scale_group != 16
+                or embedding.dim != 96
+                or scale is None
+                or scale.dtype != torch.float32
+                or scale.device.type != "cpu"
+                or scale.shape != (weight.shape[0], 6)
+                or not scale.is_contiguous()
+            ):
+                return False
     if packed_hashes is not None and (
         packed_hashes.shape != hashes.shape
         or packed_hashes.dtype != hashes.dtype
@@ -406,7 +427,7 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None):
         or not packed_hashes.is_contiguous()
     ):
         raise ValueError("Invalid packed Engram hash staging view")
-    library = _lookup_library()
+    library = _lookup_library(int8_g16=True) if g16 else _lookup_library()
     if library is None:
         return False
     fn = library[1]
@@ -419,6 +440,7 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None):
         tuple(
             (
                 e.embedding.weight.data_ptr(),
+                e.embedding.scale.data_ptr() if g16 else None,
                 tuple(e.embedding.weight.shape),
                 e.head_start,
                 e.head_end,
@@ -445,7 +467,12 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None):
     source = packed_hashes
     if source is None:
         source = workspace.hash_device[:count].view(hashes.shape)
-        pack_engram_row_hashes(hashes, source)
+        if g16:
+            # Preserve the original hash kernel and avoid a separate JIT
+            # specialization for every incoming request count.
+            source.copy_(hashes)
+        else:
+            pack_engram_row_hashes(hashes, source)
     host_hashes.copy_(source, non_blocking=True)
     workspace.download.record(stream)
     row_count = NUM_LAYERS * tokens * shape[1] * shape[2]
@@ -465,13 +492,20 @@ def try_prepare_engram_rows(state, hashes, rows, packed_hashes=None):
     _lookup_engram_rows(fn, args)
     device_rows = workspace.row_device[:row_count].view(NUM_LAYERS, *shape)
     device_rows.copy_(host_rows.view(NUM_LAYERS, *shape), non_blocking=True)
-    if not scatter_engram_rows(device_rows, rows):
+    if g16:
+        # Device and graph buffers already have the same FP32 representation.
+        # These copies run on the same stream as the subsequent graph replay.
+        for out, value in zip(rows, device_rows.unbind(), strict=True):
+            out.copy_(value)
+        graph_logger.info_once("HYV4 Decode batches four INT8 G16 Engram tables with FP32 output")
+    elif not scatter_engram_rows(device_rows, rows):
         raise RuntimeError("Validated Engram row scatter unexpectedly declined")
     workspace.consumed.record(stream)
     workspace.pending = True
-    graph_logger.info_once(
-        "HYV4 Engram row preparation: pinned buffers, native CPU batch lookup and fused scatter enabled"
-    )
+    if not g16:
+        graph_logger.info_once(
+            "HYV4 Engram row preparation: pinned buffers, native CPU batch lookup and fused scatter enabled"
+        )
     return True
 
 

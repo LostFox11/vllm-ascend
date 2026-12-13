@@ -387,3 +387,123 @@ def test_prefill_indexer_uses_configured_group_geometry(rows, ratio, budget):
     assert torch.equal(selected[:, -ratio:], tail)
     history = selected[:, :-ratio]
     assert ((history >= 0) & (history < (positions // ratio * ratio)[:, None])).all()
+
+
+@pytest.mark.parametrize("batch", [1, 2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("block_size", [64, 128])
+def test_window_page_union_matches_independent_queries(batch, block_size):
+    from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
+        attend_window_c8_pages,
+        prepare_window_c8_pages,
+        window_c8_selection,
+    )
+    from vllm_ascend.ops.triton.hy_v4_flash.cache import gather_packed_c8_rows
+
+    width = 1024
+    count = batch * width
+    table = torch.randperm(count // block_size).int().reshape(batch, -1).npu()
+    source = torch.empty(count, 1000, device="npu", dtype=torch.uint8)
+    latent = torch.randn(count, 512, device="npu") * 0.1
+    scales = torch.pow(2.0, torch.ceil(torch.log2(latent.view(count, 4, 128).abs().amax(-1) / 448)))
+    payload = (latent / scales.repeat_interleave(128, -1)).to(torch.float8_e4m3fn)
+    rope = torch.randn(count, 64, dtype=torch.bfloat16, device="npu")
+    source[:, :656] = torch.cat([x.view(torch.uint8) for x in (payload, rope, scales)], -1)
+    q = torch.randn(batch * 6, 64, 576, device="npu", dtype=torch.bfloat16)
+    sink = torch.randn(64, device="npu")
+    seq = torch.full((batch,), 777, device="npu", dtype=torch.long)
+    live = torch.ones(batch, 6, device="npu", dtype=torch.bool)
+    offsets = torch.arange(-6, 0, device="npu")
+
+    def compare():
+        logical = (seq[:, None] + offsets).masked_fill(~live, -1)
+        ids, metadata = window_c8_selection(logical, 512)
+        packed = gather_packed_c8_rows(source, table, block_size, ids.view(batch, -1))
+        reference = attend_compact_c8(q, packed, ids.flatten(0, 1), sink, 0.0625, prepared_metadata=metadata)
+        pages = prepare_window_c8_pages(logical, seq)
+        return reference, attend_window_c8_pages(q, source, table, block_size, pages, sink, 0.0625)
+
+    compare()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        before, after = compare()
+    for lengths in (
+        [1024, 913, 700, 655, 640, 622, 590, 540],
+        [511, 512, 513, 514, 515, 516, 517, 518],
+        [0, 1, 2, 3, 4, 5, 6, 127],
+        [919, 8, 0, 1024, 230, 17, 516, 513],
+    ):
+        seq.copy_(torch.tensor(lengths[:batch]))
+        live[:, -2:] = lengths[0] != 919
+        graph.replay()
+        assert torch.equal(before.view(torch.int16), after.view(torch.int16))
+
+
+def test_int8_g16_engram_native_matches_cpu_per_layer():
+    from types import SimpleNamespace
+
+    from vllm_ascend.models.hy_v4_flash.engram import FlashEmbedding
+    from vllm_ascend.models.hy_v4_flash.model_state import try_prepare_engram_rows
+    from vllm_ascend.ops.cpu.hy4_engram_lookup import _lookup_library
+
+    if _lookup_library(int8_g16=True) is None:
+        pytest.skip("Requires the native Engram CPU library")
+    embeddings = []
+    for layer in range(4):
+        e = FlashEmbedding.__new__(FlashEmbedding)
+        torch.nn.Module.__init__(e)
+        e.head_start, e.head_end = 0, 16
+        e.vocab_start, e.vocab_end = 0, 4096 + layer
+        e.dim, e.scale_group = 96, 16
+        e.int8, e.fp8 = True, False
+        e.embedding = SimpleNamespace(
+            weight=torch.randint(-128, 128, (e.vocab_end, 96), dtype=torch.int8),
+            scale=torch.rand(e.vocab_end, 6),
+        )
+        embeddings.append(e)
+    storage = torch.empty(4, 96, 16, dtype=torch.int32, device="npu")
+    state = SimpleNamespace(_engram_embeddings=embeddings, _graph_hashes=storage)
+    for n in (48, 6, 24, 42, 48):
+        hashes = storage[:, :n]
+        hashes.copy_(torch.randint(0, 4096, hashes.shape, dtype=torch.int32))
+        hashes[:, -1, :4] = torch.tensor([-1, 0, 4096, 4099], device="npu", dtype=torch.int32)
+        outputs = [torch.empty(n, 16, 96, device="npu") for _ in embeddings]
+        expected = torch.stack([e(h) for e, h in zip(embeddings, hashes, strict=True)])
+        packed = hashes.contiguous() if n == 24 else None
+        assert try_prepare_engram_rows(state, hashes, outputs, packed)
+        assert torch.equal(expected.view(torch.int32), torch.stack(outputs).view(torch.int32))
+        embeddings[1].embedding.scale = torch.rand(4097, 6)
+    embeddings[0].scale_group = 32
+    assert not try_prepare_engram_rows(state, hashes, outputs)
+
+
+@pytest.mark.parametrize("valid", [0, 1, 47, 256, 701, 768, 1536])
+def test_hy4_w4a8_valid_span_matches_expert_counts(valid):
+    from types import SimpleNamespace
+
+    from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynamicFusedMoEMethod
+
+    cls = AscendW4A8MXFPDynamicFusedMoEMethod
+    method = cls.__new__(cls)
+    method.use_decode_valid_span = True
+    x = torch.randn(1536, 3072, device="npu", dtype=torch.bfloat16) * 10
+    ends = torch.empty(256, dtype=torch.int64, device="npu")
+    batch = SimpleNamespace(group_list=ends, group_list_type=0, swiglu_limit=10.0)
+
+    def compare():
+        method.use_decode_valid_span = False
+        expected = method._apply_clamped_silu_quant(batch, x)
+        method.use_decode_valid_span = True
+        return expected, method._apply_clamped_silu_quant(batch, x)
+
+    ends.fill_(valid)
+    compare()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        before, after = compare()
+    for ids in (torch.zeros(valid, dtype=torch.long), torch.randint(0, 256, (valid,))):
+        ends.copy_(torch.bincount(ids, minlength=256).cumsum(0))
+        graph.replay()
+        torch.npu.synchronize()
+        for a, b in zip(before, after, strict=True):
+            assert a.shape == b.shape and a.dtype == b.dtype
+            assert torch.equal(a[:valid].view(torch.uint8), b[:valid].view(torch.uint8))

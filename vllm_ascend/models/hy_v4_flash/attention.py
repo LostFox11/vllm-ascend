@@ -530,7 +530,21 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         q_pe, k_pe = self._rotate_qk(positions, *rotary_inputs)
         q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
         out_shape = (q.shape[0], self.local_heads * self.v_dim)
-        out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)
+        # Graph window attention writes every live and padded output row.
+        full_window = (
+            graph_decode
+            and self.use_pd_decode
+            and self.native_decode_attention
+            and self.use_fp8_cache
+            and self.indexer is None
+            and self.local_heads == 64
+            and min(self.window, self.max_model_len) == 512
+            and q.shape[0] == meta.query_start_loc[-1] > 0
+            and q.shape[0] == 6 * meta.decode_seq_lens.shape[0]
+            and q.device.type == "npu"
+            and q.dtype == torch.bfloat16
+        )
+        out = hidden_states.new_empty(out_shape) if full_prefill or full_window else hidden_states.new_zeros(out_shape)
         fuse_gate = self.fuse_attn_output_gate and graph_decode and self._can_fuse_output_gate(out)
         prefill_overlap = self.use_cann_prefill and full_prefill and q.shape[0] >= 2048
         overlap_gate = (

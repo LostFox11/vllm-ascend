@@ -182,14 +182,17 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
         model_config = getattr(vllm_config, "model_config", None)
         text_config = getattr(model_config, "hf_text_config", None)
+        self.use_decode_valid_span = False
         self.fused_clamped_silu = False
         if self.group_size == 32 and getattr(text_config, "model_type", None) == "hy_v4_flash":
             from vllm_ascend.models.hy_v4_flash.config import (
+                is_decode_consumer,
                 uses_decode_fusions,
                 uses_prefill_ops,
             )
 
             self.fused_clamped_silu = uses_prefill_ops(vllm_config) or uses_decode_fusions(vllm_config)
+            self.use_decode_valid_span = self.fused_clamped_silu and is_decode_consumer(vllm_config)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
         # This adapter owns the checkpoint layout used by V4.1 target and DSpark.
@@ -474,10 +477,25 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             return self.apply_act_quant(mlp_compute_input, activated)
 
         # Mode 2 clamps the contiguous gate and up halves before SiLU.
-        # Group mode 0 expects token counts, matching vLLM's group list type 1.
+        # No per-expert scales or biases are passed here. Each row is quantized
+        # independently. The final prefix sum counts all valid rows before padding.
+        groups = mlp_compute_input.group_list
+        if (
+            self.use_decode_valid_span
+            and mlp_compute_input.group_list_type == 0
+            and groups.shape == (256,)
+            and groups.dtype == torch.int64
+            and groups.is_contiguous()
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == 3072
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            counts = groups[-1:]
+        else:
+            counts = cumsum_group_list(groups, mlp_compute_input.group_list_type, 1)
         hidden_states, out_scale = torch_npu.npu_swiglu_mx_quant(
             hidden_states,
-            group_index=cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 1),
+            group_index=counts,
             group_mode=0,
             activate_left=True,
             dst_type=self.act_quant_type,

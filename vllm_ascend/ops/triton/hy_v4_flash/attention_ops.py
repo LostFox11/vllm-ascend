@@ -73,6 +73,42 @@ def c8_sparse_attention(query, kv, indices, sink, scale, **layout):
     return context
 
 
+def prepare_window_c8_pages(logical, seq_lens):
+    """Share five temporary 128-row pages per request across six verification slots."""
+    batch, queries = logical.shape
+    device = logical.device
+    # A full window advances by one row per slot. Place short contexts at
+    # offset zero, retaining a per-query KV length even for mixed batches.
+    first = (seq_lens - 517).clamp_min(0)
+    positions = first[:, None] + torch.arange(640, device=device)
+    positions.masked_fill_(positions > logical.amax(dim=1, keepdim=True), -1)
+    lengths = (logical + 1 - first[:, None]).flatten().clamp_min(1).int()
+    lanes = torch.arange(512, device=device, dtype=torch.int32)
+    indices = ((lengths - 512).clamp_min(0)[:, None] + lanes).view(-1, 1, 1, 512)
+    table = torch.arange(batch * 5, device=device, dtype=torch.int32).view(batch, 5)
+    table = table.repeat_interleave(queries, dim=0)
+    return positions, lengths, indices, table, (logical.flatten() < 0)[:, None, None]
+
+
+def attend_window_c8_pages(query, source, table, block_size, metadata, sink, scale):
+    """Gather one window union, but keep the original independent BSND queries."""
+    positions, lengths, indices, pages, empty = metadata
+    packed = cache.gather_packed_c8_rows(source, table, block_size, positions)
+    kv = packed.view(-1, 128, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
+    context = c8_sparse_attention(
+        query.unsqueeze(1),
+        kv,
+        indices,
+        sink.contiguous(),
+        scale,
+        block_table=pages,
+        actual_seq_lengths_kv=lengths,
+        layout_query="BSND",
+        layout_kv="PA_BSND",
+    )
+    return context[:, 0].masked_fill_(empty, 0)
+
+
 def attend_compact_c8(query, packed, selected, sink, scale, *, fuse_metadata=False, prepared_metadata=None):
     """Treat each verification slot as one independent sparse-attention batch."""
     queries, heads, _ = query.shape

@@ -246,8 +246,10 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
             if use_c8_index_pages:
                 layer.decode_index_scales = torch.ones(shape, dtype=torch.float32, device=cache.device)
         if full_graph:
-            _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out)
-            return out
+            result = _forward_decode_graph(
+                layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out, reuse_output=True
+            )
+            return out if result is None else result
 
         if keys is not None and layer.incremental_index_pool:
             layer._update_index_pool(cache, block_size, meta, keys, positions)
@@ -1037,7 +1039,9 @@ def _attend_decode_request(
     out[start:stop].copy_(_head_bmm(context, wv).reshape_as(out[start:stop]))
 
 
-def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out):
+def _forward_decode_graph(
+    layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out, *, reuse_output=False
+):
     seq_lens = meta.decode_seq_lens
     num_tokens = query.shape[0]
     num_queries = num_tokens // seq_lens.shape[0]
@@ -1060,6 +1064,42 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     live, seq_lens, offsets, logical = layout
     snapshot = layer.topk_snapshot
     window = min(layer.window, layer.max_model_len)
+    if (
+        layer.use_pd_decode
+        and layer.native_decode_attention
+        and layer.use_fp8_cache
+        and layer.indexer is None
+        and getattr(layer, "decode_data_fusions", False)
+        and snapshot is None
+        and num_queries == 6
+        and window == 512
+        and layer.local_heads == 64
+        and 1 <= seq_lens.shape[0] <= 8
+        and query.dtype == torch.bfloat16
+        and query.device.type == "npu"
+    ):
+        from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_window_c8_pages, prepare_window_c8_pages
+
+        pages = geometry.get("window_c8_pages")
+        if pages is None:
+            pages = geometry["window_c8_pages"] = prepare_window_c8_pages(logical, seq_lens)
+            geometry["window_c8_padding"] = ~live.reshape(-1, 1)
+        context = attend_window_c8_pages(
+            query,
+            cache,
+            meta.block_table[: seq_lens.shape[0]],
+            block_size,
+            pages,
+            layer.learnable_sink_param,
+            layer.scale,
+        )
+        value = _head_bmm(context, wv)
+        value = value.reshape_as(out[:num_tokens]).masked_fill_(geometry["window_c8_padding"], 0)
+        logger.info_once("HYV4 Decode shares SWA C8 pages across verification queries")
+        if reuse_output and num_tokens == out.shape[0] and value.dtype == out.dtype and value.is_contiguous():
+            return value
+        out[:num_tokens].copy_(value)
+        return
     shared_positions = None
     if (
         layer.share_swa_c8_reads
@@ -1339,9 +1379,11 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         context = _compact_c8_context(
             layer, query, cache, meta.block_table[:batch_size], block_size, selected, seq_lens=seq_lens
         )
-        value = _head_bmm(context, wv)
-        out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
+        value = _head_bmm(context, wv).reshape_as(out[:num_tokens])
         logger.info_once("HYV4 Flash uses batched compact CANN C8 attention for sparse Decode verification.")
+        if reuse_output and value.shape == out.shape and value.dtype == out.dtype and value.is_contiguous():
+            return value
+        out[:num_tokens].copy_(value)
         return
     for request in range(seq_lens.shape[0]):
         start = request * num_queries
