@@ -67,7 +67,8 @@ def layer_norm_gated_ref(
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend NPU",
 )
 @pytest.mark.parametrize(
     (
@@ -144,7 +145,8 @@ def test_layer_norm_fwd_npu_correctness(
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend NPU",
 )
 @torch.inference_mode()
 def test_layer_norm_fwd_npu_rejects_invalid_group_size():
@@ -153,3 +155,36 @@ def test_layer_norm_fwd_npu_rejects_invalid_group_size():
 
     with pytest.raises(AssertionError):
         layer_norm_fwd_npu(x, weight, None, 1e-5, group_size=6)
+
+
+@pytest.mark.parametrize("mode,precomputed", [("rsqrt", False), ("corrected_reciprocal", False), ("rsqrt", True)])
+@torch.inference_mode()
+def test_grouped_rms_mask_and_optional_inverse(mode, precomputed):
+    torch.manual_seed(1024)
+    tokens, groups, width = 67, 3, 96
+    x = torch.randn(tokens, groups, width, device=DEVICE)
+    gamma = torch.rand(groups, width, device=DEVICE) + 0.5
+    hashes = torch.ones(tokens, groups, dtype=torch.int32, device=DEVICE)
+    hashes[:, ::2] = -1
+    clean = x.masked_fill(hashes[..., None] < 0, 0)
+    eps = torch.finfo(torch.float32).eps
+    inverse = (clean.square().mean(-1) + eps).rsqrt()
+    expected = ((clean * inverse[..., None]) * gamma).bfloat16()
+    out = torch.empty_like(x, dtype=torch.bfloat16)
+    actual, mean, rstd = layer_norm_fwd_npu(
+        x.flatten(1),
+        gamma.flatten(),
+        None,
+        eps,
+        out=out.flatten(1),
+        group_size=width,
+        is_rms_norm=True,
+        row_mask=hashes,
+        inverse=inverse if precomputed else None,
+        rstd_mode=mode,
+        return_rstd=False,
+    )
+    assert mean is None and rstd is None
+    assert actual.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(out, expected, rtol=2**-6, atol=2**-6)
+    assert torch.count_nonzero(out[:, ::2]) == 0

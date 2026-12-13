@@ -23,6 +23,8 @@ def _activation_id(activation: str) -> int:
 
 @triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
 @triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
+@triton.heuristics({"HAS_ROW_MASK": lambda args: args["RowMask"] is not None})
+@triton.heuristics({"HAS_INVERSE": lambda args: args["Inverse"] is not None})
 @triton.jit(do_not_specialize=["stride_x_row", "stride_y_row", "stride_z_row", "M", "N", "eps"])
 def _layer_norm_fwd_1pass_kernel_npu(
     X,  # pointer to the input
@@ -45,13 +47,21 @@ def _layer_norm_fwd_1pass_kernel_npu(
     NORM_BEFORE_GATE: tl.constexpr,
     IS_RMS_NORM: tl.constexpr,
     ACTIVATION: tl.constexpr,
+    RowMask=None,
+    Inverse=None,
+    GROUPS: tl.constexpr = 1,
+    HAS_ROW_MASK: tl.constexpr = False,
+    HAS_INVERSE: tl.constexpr = False,
+    RSTD_MODE: tl.constexpr = 0,
+    RMS_WIDTH: tl.constexpr = 0,
 ):
     # Map the program id to the row of X and Y it should compute.
     pid_m = tl.program_id(0)
     group = tl.program_id(1)
     if not IS_RMS_NORM:
         Mean += group * M
-    Rstd += group * M
+    if Rstd is not None:
+        Rstd += group * M
     W += group * N
     if HAS_BIAS:
         B += group * N
@@ -72,6 +82,9 @@ def _layer_norm_fwd_1pass_kernel_npu(
     # Load X: shape [BLOCK_M, BLOCK_N]
     x_ptrs = X + rows[:, None] * stride_x_row + cols[None, :] + group * N
     x = tl.load(x_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
+    if HAS_ROW_MASK:
+        live = tl.load(RowMask + rows * GROUPS + group, row_mask, other=-1) >= 0
+        x = tl.where(live[:, None], x, 0.0)
 
     # Load Z if needed
     if HAS_Z:
@@ -91,10 +104,22 @@ def _layer_norm_fwd_1pass_kernel_npu(
         tl.store(Mean + rows, mean, mask=row_mask)
     else:
         xbar = tl.where(col_mask[None, :], x, 0.0)
-        var = tl.sum(xbar * xbar, axis=1) / N
+        if RMS_WIDTH:
+            var = tl.sum(xbar * xbar, axis=1) * (1.0 / RMS_WIDTH)
+        else:
+            var = tl.sum(xbar * xbar, axis=1) / N
 
-    rstd = 1.0 / tl.sqrt(var + eps)  # [BLOCK_M]
-    tl.store(Rstd + rows, rstd, mask=row_mask)
+    if HAS_INVERSE:
+        rstd = tl.load(Inverse + rows * GROUPS + group, row_mask, other=0)
+    elif RSTD_MODE == 1:
+        rstd = tl.rsqrt(var + eps)
+    else:
+        root = tl.sqrt(var + eps)
+        rstd = 1.0 / root  # [BLOCK_M]
+        if RSTD_MODE == 2:
+            rstd = tl.fma(rstd, tl.fma(-root, rstd, 1.0), rstd)
+    if Rstd is not None:
+        tl.store(Rstd + rows, rstd, mask=row_mask)
 
     # Normalize
     if not IS_RMS_NORM:
@@ -129,12 +154,25 @@ def layer_norm_fwd_npu(
     norm_before_gate=True,
     is_rms_norm=False,
     activation: str = "swish",
+    *,
+    row_mask=None,
+    inverse=None,
+    rstd_mode: str = "reciprocal",
+    return_rstd: bool = True,
 ):
     M, N = x.shape
     if group_size is None:
         group_size = N
     assert N % group_size == 0
     ngroups = N // group_size
+    modes = {"reciprocal": 0, "rsqrt": 1, "corrected_reciprocal": 2}
+    if rstd_mode not in modes:
+        raise ValueError(f"Unsupported reciprocal standard deviation: {rstd_mode}")
+    if row_mask is not None or inverse is not None:
+        assert is_rms_norm
+        for tensor in (row_mask, inverse):
+            if tensor is not None:
+                assert tensor.shape == (M, ngroups) and tensor.is_contiguous()
 
     assert x.stride(-1) == 1
     if z is not None:
@@ -152,7 +190,7 @@ def layer_norm_fwd_npu(
         out = torch.empty_like(x)
     assert out.stride(-1) == 1
     mean = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device) if not is_rms_norm else None
-    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device) if return_rstd else None
 
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
@@ -161,6 +199,9 @@ def layer_norm_fwd_npu(
 
     # Choose BLOCK_M: e.g., 16, 32, 64 — depends on NPU vector core capacity
     BLOCK_M = 64  # Tune this based on your NPU's register/shared memory
+    strict_rms = rstd_mode != "reciprocal" or inverse is not None or row_mask is not None
+    if strict_rms:
+        BLOCK_M = min(BLOCK_M, triton.next_power_of_2(max(M, 1)))
 
     # Now grid is (num blocks over M, num groups)
     grid = (triton.cdiv(M, BLOCK_M), ngroups)
@@ -183,6 +224,12 @@ def layer_norm_fwd_npu(
         NORM_BEFORE_GATE=norm_before_gate,
         IS_RMS_NORM=is_rms_norm,
         ACTIVATION=_activation_id(activation),
+        RowMask=row_mask,
+        Inverse=inverse,
+        GROUPS=ngroups,
+        RSTD_MODE=modes[rstd_mode],
+        RMS_WIDTH=group_size if strict_rms else 0,
+        **({"enable_fp_fusion": False, "enable_graph_optimize": False} if strict_rms else {}),
         # Remove multibuffer if not needed
     )
     return out, mean, rstd

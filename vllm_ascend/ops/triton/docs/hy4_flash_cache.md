@@ -118,9 +118,8 @@ a line/branch coverage percentage.
 | `test_hy4_engram_hash.py` | 4 | Mixed empty/partial requests; B8/B16/B32; RoPE on/off; eager and graph replay; padding and persistent buffer identity |
 | `test_hy4_select_indexpool.py` | 6 | BF16/FP8 B1/B16/B32; independent TopK reference; partial-group tails; per-request policy |
 | `test_hy4_c8_sparse_attention.py` | 3 | B1/B16/B32, learned sink, fully masked rows, FP32 softmax reference |
-| `test_hy4_engram_lookup_norm.py` | 3 | Normalization, invalid hashes, BF16 rounding at T1/T32/T512 |
-| `test_hy4_engram_norm_dot_gate.py` | 3 | Independent normalized-dot and gate reference at T1/T32/T512 |
-| `test_hy4_engram_residual.py` | 3 | Independent residual reference, per-channel scales and inactive rows at T1/T32/T512 |
+| `test_hy4_engram_lookup_norm.py` | 8 | Grouped RMSNorm, empty and strided hashes, precomputed inverse and Prefill T4096 |
+| `test_hy4_engram_norm_dot_gate.py` | 9 | Upstream Decode update and CANN Prefill composition, learned scales, inactive rows and T16384 |
 
 Index/hash/mask and copied-byte results require exact equality. Compact C8
 values round the FP32 reference once to BF16 and then require exact equality.
@@ -154,3 +153,6 @@ and target graph replay using the common graph manager. The official
 CUDAGraph statistics reported FULL mode on both Decode ranks. These
 functional checks, CPU tests and the
 source-copy audit do not qualify dataset accuracy or performance.
+
+`test_hy4_engram_residual.py` retains three independent Prefill residual cases,
+including the optional precomputed inverse.

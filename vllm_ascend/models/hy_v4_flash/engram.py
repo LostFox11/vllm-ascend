@@ -33,7 +33,6 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
 from vllm_ascend.ops.triton.hy_v4_flash import engram_lookup as engram_lookup_ops
-from vllm_ascend.ops.triton.hy_v4_flash import pack_engram_hashes as pack_engram_hashes_ops
 from vllm_ascend.ops.triton.hy_v4_flash import scatter_engram_rows as scatter_engram_rows_ops
 from vllm_ascend.ops.triton.hy_v4_flash.engram_hash import MAX_FUSED_QUERY_LEN, fused_engram_hashes
 from vllm_ascend.ops.triton.hy_v4_flash.gather_engram_lookback import gather_engram_lookback
@@ -873,13 +872,7 @@ class FlashEngram(nn.Module):
         )
         self.register_buffer("_decode_kv_weight", None, persistent=False)
         self.register_buffer("_decode_kv_bias", None, persistent=False)
-        self.use_fused_decode_gate = self.use_packed_decode_projection
-        self.register_buffer("_decode_gate_key_gamma", None, persistent=False)
-        self.register_buffer("_decode_gate_query_gamma", None, persistent=False)
-        self._decode_gate_eps = None
         self.register_buffer("_lookup_gamma", None, persistent=False)
-        self.register_buffer("_key_gamma", None, persistent=False)
-        self.register_buffer("_query_gamma", None, persistent=False)
         self.register_buffer("_packed_kv_weight", None, persistent=False)
         self.register_buffer("_packed_kv_bias", None, persistent=False)
         self.register_buffer("_pre_gamma", None, persistent=False)
@@ -942,12 +935,6 @@ class FlashEngram(nn.Module):
             self._pre_gamma = self.unified_pre_gamma.float()
             self._residual_scales = torch.stack(list(self.unified_per_hc_scales)).float()
 
-            if all(
-                norm.eps is None and norm.weight.dtype == torch.bfloat16 for norm in (*self.norm_key, *self.norm_query)
-            ):
-                self._key_gamma = torch.stack([norm.weight for norm in self.norm_key])
-                self._query_gamma = torch.stack([norm.weight for norm in self.norm_query])
-
             if self.multi_head_embedding.tp_size == 4 and self.hc_mult == 4 and self.hidden_size == 3072:
                 projections = (*self.key_projs, self.value_proj)
                 if all(p.weight.shape[1] == 384 and p.weight.dtype == torch.bfloat16 for p in projections):
@@ -957,9 +944,6 @@ class FlashEngram(nn.Module):
     def _invalidate_decode_weights(self):
         self._decode_kv_weight = None
         self._decode_kv_bias = None
-        self._decode_gate_key_gamma = None
-        self._decode_gate_query_gamma = None
-        self._decode_gate_eps = None
         self._decode_pack_constants = None
 
     @torch.no_grad()
@@ -987,55 +971,6 @@ class FlashEngram(nn.Module):
         # Keep the original parameters and loaders for fallback and reload.
         self._decode_kv_weight = torch.cat([projection.weight for projection in projections])
         self._decode_kv_bias = torch.cat([projection.bias for projection in projections])
-        self._pack_decode_gate_weights()
-
-    def _pack_decode_gate_weights(self):
-        if not getattr(self, "use_fused_decode_gate", False):
-            return
-        norms = (*self.norm_key, *self.norm_query)
-        if not all(
-            type(norm) is nn.RMSNorm
-            and norm.weight.shape == (self.hidden_size,)
-            and norm.weight.dtype == torch.bfloat16
-            and norm.weight.device == cast(torch.Tensor, self._decode_kv_weight).device
-            and norm.weight.is_contiguous()
-            for norm in norms
-        ):
-            return
-        key_eps = [norm.eps if norm.eps is not None else torch.finfo(torch.float32).eps for norm in self.norm_key]
-        query_eps = [norm.eps if norm.eps is not None else torch.finfo(torch.float32).eps for norm in self.norm_query]
-        if len(set(key_eps)) != 1 or len(set(query_eps)) != 1:
-            return
-        self._decode_gate_key_gamma = torch.stack([norm.weight for norm in self.norm_key])
-        self._decode_gate_query_gamma = torch.stack([norm.weight for norm in self.norm_query])
-        self._decode_gate_eps = (key_eps[0], query_eps[0])
-
-    def _project_decode_gates(self, projections, hidden):
-        if (
-            not getattr(self, "use_fused_decode_gate", False)
-            or projections is None
-            or self._decode_gate_eps is None
-            or self._decode_gate_key_gamma is None
-            or self._decode_gate_query_gamma is None
-            or hidden.device.type != "npu"
-            or self._decode_gate_key_gamma.device != hidden.device
-            or self._decode_gate_query_gamma.device != hidden.device
-            or hidden.ndim != 3
-            or hidden.shape[1:] != (self.hc_mult, self.hidden_size)
-            or hidden.dtype != torch.bfloat16
-            or not hidden.is_contiguous()
-            or len(projections) != self.hc_mult + 1
-            or projections[0].dtype != hidden.dtype
-            or projections[0].device != hidden.device
-            or projections[0].shape != (hidden.shape[0], self.hidden_size)
-            or projections[0].stride() != ((self.hc_mult + 1) * self.hidden_size, 1)
-        ):
-            return None
-        from vllm_ascend.ops.triton.hy_v4_flash.engram_norm_dot_gate import fused_norm_dot_gates
-
-        return fused_norm_dot_gates(
-            projections[0], hidden, self._decode_gate_key_gamma, self._decode_gate_query_gamma, *self._decode_gate_eps
-        )
 
     def _project_decode_kv(self, x):
         weight, bias = self._decode_kv_weight, self._decode_kv_bias
@@ -1089,11 +1024,8 @@ class FlashEngram(nn.Module):
         )
         if use_fused:
             from vllm_ascend.ops.triton.hy_v4_flash import engram_gate as engram_gate_ops
-            from vllm_ascend.ops.triton.hy_v4_flash import engram_gate_dot as engram_gate_dot_ops
             from vllm_ascend.ops.triton.hy_v4_flash import engram_gate_residual as engram_gate_residual_ops
-            from vllm_ascend.ops.triton.hy_v4_flash import engram_normalized_dot as engram_normalized_dot_ops
             from vllm_ascend.ops.triton.hy_v4_flash import engram_residual as engram_residual_ops
-            from vllm_ascend.ops.triton.hy_v4_flash import engram_value_inverse as engram_value_inverse_ops
 
         gamma = (
             self._lookup_gamma
@@ -1130,10 +1062,6 @@ class FlashEngram(nn.Module):
         else:
             x = (x * inverse * gamma).to(hidden.dtype)
         x = x.flatten(1)
-        # Cap the batched workspace based on the current token count.
-        use_batched_norm = (
-            use_fused and 512 <= hidden.shape[0] <= 2048 and self._key_gamma is not None and x.dtype is torch.bfloat16
-        )
         gate_scale = self.hidden_size**-0.5
         # This TP4 message range keeps the BF16 collective's tested reduction order.
         packed_projection = (
@@ -1149,64 +1077,30 @@ class FlashEngram(nn.Module):
             packed = projected.unflatten(-1, (self.hc_mult + 1, self.hidden_size))
             *packed_keys, value = packed.transpose(0, 1).contiguous().unbind(0)
 
-        dots: tuple[Any, ...] | list[torch.Tensor]
-        # Match CANN reductions for the two full Prefill scheduling buckets.
-        if use_fused and x.shape[0] in (2048, 4096) and self._key_gamma is not None:
-            dots = tuple(
-                engram_gate_dot_ops.gate_dot(
-                    self._project(projection, x),
-                    hidden,
-                    self._key_gamma[channel],
-                    self._query_gamma[channel],
-                    channel,
-                    eps,
-                )
-                for channel, projection in enumerate(self.key_projs)
-            )
-            value = self._project(self.value_proj, x)
-            inverse = engram_value_inverse_ops.gate_value_inverse(value, eps)
-            return engram_gate_residual_ops.engram_gate_residual(
-                hidden,
-                hashes,
-                dots,
-                self._residual_scales,
-                value,
-                self._pre_gamma,
-                inverse,
-                gate_scale,
-            )
-
-        if use_batched_norm:
-            keys = (
-                tuple(packed_keys)
-                if packed_projection
-                else tuple(self._project(projection, x) for projection in self.key_projs)
-            )
-            dots = engram_normalized_dot_ops.engram_batched_dots(keys, hidden, self._key_gamma, self._query_gamma)
-        else:
-            dots = []
-            for channel, projection in enumerate(self.key_projs):
-                key = packed_keys[channel] if packed_projection else self._project(projection, x)
-                query = hidden[:, channel]
-                key_norm = self.norm_key[channel]
-                query_norm = self.norm_query[channel]
-                if (
-                    use_fused
-                    and hidden.shape[0] >= 512
-                    and key.dtype is torch.bfloat16
-                    and key.is_contiguous()
-                    and key_norm.eps is None
-                    and query_norm.eps is None
-                    and key_norm.weight.dtype == query_norm.weight.dtype == torch.bfloat16
-                    and key_norm.weight.is_contiguous()
-                    and query_norm.weight.is_contiguous()
-                ):
-                    dot = engram_normalized_dot_ops.engram_normalized_dot(
-                        key, query, key_norm.weight, query_norm.weight
-                    )
-                else:
-                    dot = (key_norm(key) * query_norm(query)).sum(-1)
-                dots.append(dot)
+        dots = []
+        for channel, projection in enumerate(self.key_projs):
+            key = packed_keys[channel] if packed_projection else self._project(projection, x)
+            query = hidden[:, channel]
+            key_norm, query_norm = self.norm_key[channel], self.norm_query[channel]
+            if (
+                use_fused
+                and hidden.shape[0] >= 512
+                and key.dtype is torch.bfloat16
+                and key.is_contiguous()
+                and key_norm.eps is None
+                and query_norm.eps is None
+                and key_norm.weight.dtype == query_norm.weight.dtype == torch.bfloat16
+                and key_norm.weight.is_contiguous()
+                and query_norm.weight.is_contiguous()
+            ):
+                # CANN retains the BF16 RMSNorm output boundary. Queries are
+                # channel views; materialize only the input required by CANN.
+                key = torch_npu.npu_rms_norm(key, key_norm.weight, eps)[0]
+                query = torch_npu.npu_rms_norm(query.contiguous(), query_norm.weight, eps)[0]
+                dot = (key * query).sum(-1)
+            else:
+                dot = (key_norm(key) * query_norm(query)).sum(-1)
+            dots.append(dot)
 
         if not packed_projection:
             value = self._project(self.value_proj, x)
@@ -1215,7 +1109,7 @@ class FlashEngram(nn.Module):
             use_fused and value.dtype == torch.bfloat16 and value.is_contiguous() and 512 <= value.shape[0] <= 4096
         )
         if contiguous_value_norm and simple_dots:
-            inverse = engram_value_inverse_ops.engram_value_inverse(value, eps)
+            inverse = torch_npu.npu_rms_norm(value.float(), self._pre_gamma, eps)[1]
             return engram_gate_residual_ops.engram_gate_residual(
                 hidden,
                 hashes,
@@ -1238,7 +1132,7 @@ class FlashEngram(nn.Module):
             scaled = [dot * gate_scale for dot in dots]
             gate = torch.stack([(g.abs().clamp_min(1e-6).sqrt() * g.sign()).sigmoid() for g in scaled], dim=1)
         if contiguous_value_norm:
-            inverse = engram_value_inverse_ops.engram_value_inverse(value, eps)
+            inverse = torch_npu.npu_rms_norm(value.float(), self._pre_gamma, eps)[1]
             return engram_residual_ops.engram_residual(
                 hidden,
                 hashes,
@@ -1260,43 +1154,35 @@ class FlashEngram(nn.Module):
         return hidden + result.masked_fill((hashes < 0).all(-1)[:, None, None], 0)
 
     def _forward_decode(self, hidden, hashes, embedding_rows=None):
-        from vllm_ascend.ops.triton.hy_v4_flash.engram_lookup_norm import fused_lookup_norm
-        from vllm_ascend.ops.triton.hy_v4_flash.engram_norm_dot_gate import fused_norm_dot_gate
-        from vllm_ascend.ops.triton.hy_v4_flash.engram_residual import fused_residual
+        from vllm.models.hy_v4_flash.common.engram_ops import gated_update
 
+        from vllm_ascend.ops.triton.hy_v4_flash.engram_lookup_norm import fused_lookup_norm
+
+        if any(norm.eps is not None for norm in (*self.norm_key, *self.norm_query)):
+            return self._forward_prefill(hidden, hashes, embedding_rows)
         rows = self.multi_head_embedding(hashes) if embedding_rows is None else embedding_rows
         eps = torch.finfo(torch.float32).eps
         if self._decode_pack_constants is None:
-            # Graph replays consume the same checkpoint-derived tensors.
             self._decode_pack_constants = (
                 torch.stack([norm.weight for norm in self.lookup_per_head_norms]).float(),
                 torch.stack(list(self.unified_per_hc_scales)).float(),
                 self.unified_pre_gamma.detach().float(),
+                torch.stack([norm.weight for norm in self.norm_key]),
+                torch.stack([norm.weight for norm in self.norm_query]),
             )
-        gamma, scales, unified_gamma = self._decode_pack_constants
+        gamma, scales, unified_gamma, key_gamma, query_gamma = self._decode_pack_constants
         local = self.multi_head_embedding
         local_hashes = hashes[:, local.head_start : local.head_end]
         x = fused_lookup_norm(rows, local_hashes, gamma, eps, hidden.dtype).flatten(1)
-        packed_projections = self._project_decode_kv(x)
-        gate = self._project_decode_gates(packed_projections, hidden)
-        if gate is None:
-            gates = []
-            for channel, projection in enumerate(self.key_projs):
-                key = packed_projections[channel] if packed_projections is not None else self._project(projection, x)
-                gates.append(
-                    fused_norm_dot_gate(key, hidden[:, channel], self.norm_key[channel], self.norm_query[channel])
-                )
-            gate = torch.stack(gates, dim=1)
-        value = packed_projections[-1] if packed_projections is not None else self._project(self.value_proj, x)
-        value = value.float()
-        inverse = _engram_inverse_rms(
-            value, unified_gamma, eps, self.use_cann_inverse_rms, layer_name=self.metadata_layer_name
-        )
-        return fused_residual(hidden, value, unified_gamma, inverse, gate, scales, hashes)
+        parts = self._project_decode_kv(x)
+        if parts is None:
+            projected = torch.cat([self._project(p, x) for p in (*self.key_projs, self.value_proj)], dim=-1)
+        else:
+            projected = parts[0].as_strided((hidden.shape[0], (self.hc_mult + 1) * self.hidden_size), parts[0].stride())
+        return gated_update(hidden, projected, hashes, key_gamma, query_gamma, unified_gamma, scales)
 
 
 NUM_LAYERS = 4
-pack_engram_row_hashes = pack_engram_hashes_ops.pack_engram_row_hashes
 scatter_engram_rows = scatter_engram_rows_ops.scatter_engram_rows
 try_gather_decode_engram_rows = engram_lookup_ops.try_gather_decode_engram_rows
 

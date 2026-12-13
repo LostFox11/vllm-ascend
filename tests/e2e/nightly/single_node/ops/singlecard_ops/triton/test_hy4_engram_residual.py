@@ -30,8 +30,14 @@ def test_residual_matches_reference(tokens):
     residual = ((expected_gate.float()[..., None] + scales) * ((gamma * value) * inverse[:, None])[:, None]).bfloat16()
     residual.masked_fill_((hashes < 0).all(-1)[:, None, None], 0)
     expected = hidden + residual
-    actual = engram_residual_ops.fused_residual(
-        hidden.to("npu"), value.to("npu"), gamma.to("npu"), inverse.to("npu"), gate, scales.to("npu"), hashes.to("npu")
+    actual = engram_residual_ops.engram_residual(
+        hidden.to("npu"),
+        hashes.to("npu"),
+        gate,
+        scales.to("npu"),
+        value.to("npu"),
+        gamma=gamma.to("npu"),
+        inverse=inverse.to("npu"),
     ).cpu()
     torch.testing.assert_close(actual, expected, rtol=2**-6, atol=2**-6)
     assert (actual.float() - expected.float()).abs().max() <= 1

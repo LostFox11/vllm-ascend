@@ -205,15 +205,11 @@ formats; they do not introduce dispatch or numerical alternatives.
 | [hy_v4_flash/copy_pool_keys.py](hy_v4_flash/copy_pool_keys.py) | HY4 copy pool keys; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/encode_indexpool_fp8.py](hy_v4_flash/encode_indexpool_fp8.py) | HY4 encode indexpool fp8; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/engram_gate.py](hy_v4_flash/engram_gate.py) | HY4 engram gate; [operator contract](docs/engram.md#hy4-flash-adapter). |
-| [hy_v4_flash/engram_gate_dot.py](hy_v4_flash/engram_gate_dot.py) | HY4 engram gate dot; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/engram_gate_residual.py](hy_v4_flash/engram_gate_residual.py) | HY4 engram gate residual; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/engram_hash.py](hy_v4_flash/engram_hash.py) | HY4 engram hash; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/engram_lookup.py](hy_v4_flash/engram_lookup.py) | HY4 engram lookup; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/engram_lookup_norm.py](hy_v4_flash/engram_lookup_norm.py) | HY4 engram lookup norm; [operator contract](docs/engram.md#hy4-flash-adapter). |
-| [hy_v4_flash/engram_norm_dot_gate.py](hy_v4_flash/engram_norm_dot_gate.py) | HY4 engram norm dot gate; [operator contract](docs/engram.md#hy4-flash-adapter). |
-| [hy_v4_flash/engram_normalized_dot.py](hy_v4_flash/engram_normalized_dot.py) | HY4 engram normalized dot; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/engram_residual.py](hy_v4_flash/engram_residual.py) | HY4 engram residual; [operator contract](docs/engram.md#hy4-flash-adapter). |
-| [hy_v4_flash/engram_value_inverse.py](hy_v4_flash/engram_value_inverse.py) | HY4 engram value inverse; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/gate_dynamic_mx_quant.py](hy_v4_flash/gate_dynamic_mx_quant.py) | HY4 gate dynamic mx quant; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/gather_c8_qk.py](hy_v4_flash/gather_c8_qk.py) | HY4 gather c8 qk; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/gather_c8_rows.py](hy_v4_flash/gather_c8_rows.py) | HY4 gather c8 rows; [operator contract](docs/hy4_flash_cache.md). |
@@ -228,7 +224,6 @@ formats; they do not introduce dispatch or numerical alternatives.
 | [hy_v4_flash/pack_attention_projections.py](hy_v4_flash/pack_attention_projections.py) | HY4 pack attention projections; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/pack_c8_queries.py](hy_v4_flash/pack_c8_queries.py) | HY4 pack c8 queries; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/pack_decode_rotary_inputs.py](hy_v4_flash/pack_decode_rotary_inputs.py) | HY4 pack decode rotary inputs; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/pack_engram_hashes.py](hy_v4_flash/pack_engram_hashes.py) | HY4 pack engram hashes; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/pack_rope_inputs.py](hy_v4_flash/pack_rope_inputs.py) | HY4 pack rope inputs; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/pool_key_addresses.py](hy_v4_flash/pool_key_addresses.py) | HY4 pool key addresses; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/pool_norm.py](hy_v4_flash/pool_norm.py) | HY4 pool norm; [operator contract](docs/hy4_flash_cache.md). |

@@ -233,7 +233,8 @@ the `ENGRAM_MXFP8` hardware capability. This test does not exercise RDMA or URMA
 ## HY4 Flash adapter
 
 The HY4 operators are organized by operation under [hy_v4_flash/](../hy_v4_flash/),
-with lookup, hash, normalization, gates and residuals in separate modules.
+with lookup/hash implementations, a grouped RMSNorm layout adapter, and
+Prefill gate/residual epilogues.
 The [inventory](../README.md#hy4-flash-operators) links every implementation.
 They are reused from PR #24524. The model owns TP-partitioned table storage, same-node
 DP sharing, checkpoint loading, host registration and mapping lifetimes.
@@ -243,7 +244,10 @@ DP sharing, checkpoint loading, host registration and mapping lifetimes.
 The hash algorithm XORs signed 64-bit token products and takes positive
 remainders in each head's prime bucket. Lookup resolves a TP-local row,
 converts BF16/FP8/groupwise INT8 storage to FP32 and preserves the caller's shard mask.
-Normalization and residual kernels retain the reference multiply/round order.
+Decode delegates the complete normalization/dot/gate/residual update to
+`vllm.models.hy_v4_flash.common.engram_ops.gated_update`. Prefill uses public
+CANN RMSNorm for eligible BF16 key/query/value tensors and retains the fused
+BF16 gate/residual epilogues.
 These HY4 wrappers target Ascend 950; other hardware uses the tensor fallback.
 
 | Parameter family | Direction | Shape and meaning | Type/layout |
@@ -277,8 +281,15 @@ shard masking, row offsets and BF16 outputs. Neither model's lookup is changed
 to a CPU lookup or a sequence of separate gather/dequantization operations.
 HY4's four-layer BF16, tiled BF16 and adaptive row-reuse kernels remain intact.
 
-HY4-specific lookup normalization, key/query gates and residual kernels retain
-the model's BF16 rounding boundaries and learned per-channel residual scales.
+Lookup normalization delegates to `layer_norm_fwd_npu` with per-head gamma,
+invalid-hash masks, optional precomputed inverse RMS and explicit reciprocal
+rounding. Other callers retain the public operator's existing defaults.
+The upstream `gated_update` consumes Decode key/value projections and learned
+per-channel residual scales. Prefill retains its projection/all-reduce layout
+and fused gate/residual epilogues; key/query RMSNorm and value inverse RMS
+delegate to `torch_npu.npu_rms_norm` for the supported BF16 scheduling buckets.
+The local ordered-dot, norm-squares/products and value-inverse kernels are
+removed. No projection packing or BF16 collective reduction order is changed.
 The four-layer Decode gather and row-scatter wrappers write the model's
 persistent graph inputs for compatible callers. Capture and replay are owned
 by the common graph manager.
@@ -326,3 +337,24 @@ unsupported layouts. Model Runner graph capture is outside this PR's scope.
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_*.py
 ```
+
+### Grouped RMSNorm adapter
+
+`engram_lookup_norm.py` contains layout adapters, with no JIT kernel. Inputs
+are FP32 `[tokens, heads, width]` gathered rows and gamma `[heads, width]`;
+output is caller-selected BF16/FP32 with the same shape. Decode accepts
+strided `[tokens, heads]` hashes and stages them contiguously; negative hashes
+zero the row before normalization. Prefill rows are already masked.
+
+The shared `layer_norm_fwd_npu` keyword-only options are:
+
+| Option | Contract |
+| --- | --- |
+| `row_mask` | Optional contiguous integer `[tokens, groups]`; negative entries zero inputs. RMSNorm only. |
+| `inverse` | Optional contiguous FP32 `[tokens, groups]` inverse RMS, consumed without recomputing statistics. RMSNorm only. |
+| `rstd_mode` | `reciprocal` (unchanged default), `rsqrt`, or `corrected_reciprocal` (sqrt followed by an FMA-corrected reciprocal). |
+| `return_rstd` | Defaults to true. False avoids allocating/writing unused inverse statistics. |
+
+Nondefault RMS modes disable contraction and graph arithmetic rewrites.
+The default path retains its tile geometry and compiler options. No new
+configuration keys or environment variables select these operator details.
