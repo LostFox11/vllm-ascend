@@ -14,6 +14,7 @@ from vllm_ascend.utils import vllm_version_is
 pytestmark = pytest.mark.skipif(vllm_version_is("0.34.0"), reason="HY4 DFly model APIs require paired vLLM main")
 
 if not vllm_version_is("0.34.0"):
+    from vllm.models.hy_v4.common import dfly_inputs as upstream_dfly_inputs
     from vllm.models.hy_v4.common import dfly_speculator as upstream_dfly
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
@@ -22,6 +23,7 @@ if not vllm_version_is("0.34.0"):
     from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
     from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
     from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
+    from vllm_ascend.worker.v2.spec_decode.dfly import attention_metadata
     from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
     from vllm_ascend.worker.v2.spec_decode.dfly import target_reuse
 
@@ -283,6 +285,84 @@ def test_replay_refreshes_captured_metadata_as_batch_changes():
             seeds=inputs.seeds,
         )
     assert spec.cudagraph_manager.run_fullgraph.call_count == 3
+
+
+def test_set_attn_derives_draft_block_table_width_after_kv_auto_fit():
+    spec = make_speculator(3)
+    # Simulate draft loading at 128K context before KV auto-fit reduces to 32K.
+    spec.vllm_config.model_config.max_model_len = 131072
+    source = spec.target.model.layers[0].self_attn
+    source.kv_cache = torch.zeros(1, 1, 128, 576)
+    spec.reuse = target_reuse.AscendDFlyTargetReuse(
+        spec.target, spec.model, spec.vllm_config, spec.max_num_tokens, spec.query_capacity, spec.device
+    )
+    spec.vllm_config.model_config.max_model_len = 32768
+    spec.max_model_len_gpu = torch.tensor(32768, dtype=torch.int32)
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["target.0"])])
+    block_tables = SimpleNamespace(
+        block_tables=[SimpleNamespace(gpu=torch.zeros((spec.max_num_reqs, 256), dtype=torch.int32))]
+    )
+    spec.set_attn(spec.model_state, kv_cache_config, block_tables, None, [])
+    spec._prepare_query(None, 0, spec.query_capacity)
+    captured = spec.reuse.metadata["draft.0"]
+    assert captured.block_table.shape == (spec.query_capacity, 256)
+
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 18, 3)
+    spec.cudagraph_manager = SimpleNamespace(dispatch=lambda *args, **kwargs: desc, run_fullgraph=Mock())
+    inputs = target_inputs(spec, 2)
+    input_batch = SimpleNamespace(
+        num_reqs=2,
+        query_start_loc=inputs.query_start_loc,
+        positions=inputs.positions,
+        idx_mapping=inputs.idx_mapping,
+        seq_lens_cpu_upper_bound=torch.zeros(2, dtype=torch.int32),
+    )
+    target_table = torch.full((2, 256), 7, dtype=torch.int32)
+    run_propose(
+        spec,
+        input_batch,
+        attn_metadata={"target.0": SimpleNamespace(block_table_tensor=target_table)},
+        last_hidden_states=inputs.last_hidden_states,
+        num_sampled=inputs.num_sampled,
+        num_rejected=inputs.num_rejected,
+        last_sampled=inputs.last_sampled,
+        temperature=inputs.temperature,
+        seeds=inputs.seeds,
+    )
+    assert captured.block_table[:2].eq(7).all() and captured.block_table[2:].eq(0).all()
+
+
+def test_npu_metadata_builder_dispatches_upstream_reuse_indices(monkeypatch):
+    spec = make_speculator(4)
+    builder = spec.reuse.builder
+    builder.init_attention_buffers()
+    assert builder.query_indices_buffer is not None
+    builder.query_indices_buffer.fill_(-77)
+    builder.device = SimpleNamespace(type="npu")
+    monkeypatch.setattr(attention_metadata, "HAS_TRITON", True)
+    seen = []
+
+    def fake_build_indices(out, snapshots, slots, active, source_rows, anchors, topk, window, width, padded_batch):
+        assert out is builder.query_indices_buffer
+        assert out.dtype == torch.int32 and out.stride(-1) == 1
+        assert snapshots.shape == (1, spec.max_num_tokens, 4) and snapshots.stride(-1) == 1
+        assert slots.tolist() == [0]
+        assert (topk, window, width, padded_batch) == (4, 2, 6, 2)
+        out[:, : padded_batch * width].fill_(13)
+        seen.append(padded_batch)
+
+    monkeypatch.setattr(upstream_dfly_inputs, "build_dfly_reuse_indices", fake_build_indices)
+    spec.reuse.prepare_query(2, torch.arange(24))
+    target_table = torch.full((2, 16), 5, dtype=torch.int32)
+    active = torch.tensor([True, True, False, False])
+    sources = torch.zeros(4, dtype=torch.long)
+    anchors = torch.arange(4) + 10
+    with spec.reuse.use_target_metadata({"target.0": SimpleNamespace(block_table_tensor=target_table)}):
+        spec.reuse.update_indices(active, sources, anchors, 4)
+    metadata = spec.reuse.metadata["draft.0"]
+    assert seen == [2]
+    assert metadata.indices[:2].eq(13).all() and metadata.indices[2:].eq(-1).all()
+    assert metadata.block_table[:2].eq(5).all() and metadata.block_table[2:].eq(0).all()
 
 
 def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
