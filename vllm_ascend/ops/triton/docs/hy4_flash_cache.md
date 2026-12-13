@@ -117,6 +117,36 @@ including changed-input graph replay. Attention retains the independent FP32
 softmax/sink reference. Same-card old/new timings are reported separately
 from full-model accuracy and ITL.
 
+### Operator file consolidation
+
+The HY4 directory has 28 implementation modules, excluding `__init__.py`.
+The 67 JIT definitions, including device helpers, are retained. This
+organization changes imports and placement only: numerical function bodies,
+wrapper contracts, allocations, guards, launch grids and compile options
+remain unchanged.
+
+- `engram_lookup.py` owns the HY4 grouped-RMSNorm adapters; both existing
+  common RMSNorm modes and their output/mask behavior are retained.
+- `engram_hash.py` owns the lookback adapter and continues to launch the
+  unchanged common lookback kernel.
+- `pool_norm.py` owns both existing pooling/statistics implementations;
+  their distinct reduction order and native rsqrt calls are preserved.
+- `indexpool_cache.py` owns group-address computation, authoritative
+  transferable key reads/writes, and local scoring-page refresh/update.
+  These remain separate implementations with their existing write masks.
+- `encode_indexpool_fp8.py` owns the Prefill rounding kernel as well as
+  the existing encoders. IEEE division, signed-zero/nonfinite handling and
+  the different Prefill/Decode rounding boundaries are not combined.
+- `indexpool_rope.py` owns the native rotary-input packer and the final
+  IndexPool output copy/cast helper. The original native path remains.
+- `pack_attention_projections.py` owns the Prefill full-field pack and
+  Decode rotary-only pack. Decode keeps its original non-rotary/latent
+  views and RMSNorm input strides; it does not use the Prefill packer.
+
+No compatibility shim files or replacement fallback are introduced. The
+separate RoPE/Hadamard/FP8 numerical-fusion experiment is not part of this
+placement-only change.
+
 ## Compilation and tests
 
 Reference IndexPool encoding and pooling reuse the paired vLLM HY4

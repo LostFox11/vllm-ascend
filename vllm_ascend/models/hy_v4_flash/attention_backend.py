@@ -48,9 +48,9 @@ from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import (
     supports_c8_qk_heads,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import copy_paged_cache_lanes, supports_paged_cache_copy
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import supports_c8_page_layout
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import INDEX_DIM
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_candidates, write_pool_scores
-from vllm_ascend.ops.triton.hy_v4_flash.write_indexpool_pages import supports_c8_page_layout
 from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
 
@@ -296,7 +296,7 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
         if keys is not None and layer.incremental_index_pool:
             layer._update_index_pool(cache, block_size, meta, keys, positions)
         if layer.decode_index_pages is not None:
-            from vllm_ascend.ops.triton.hy_v4_flash.write_indexpool_pages import refresh_pages
+            from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import refresh_pages
 
             scales = layer.decode_index_scales
             for request, length in enumerate(meta.seq_lens):
@@ -1526,7 +1526,7 @@ def _write_decode_pool(layer, cache, table, keys, first, end, block_size):
     sidecar = {"c8_pages": (layer.decode_index_pages, scales)} if scales is not None else {}
     layer.ops.copy_pool_keys(cache, table, keys, first, block_size, ratio, write=True, end_group=end, **sidecar)
     if layer.decode_index_pages is not None and scales is None:
-        from vllm_ascend.ops.triton.hy_v4_flash.write_indexpool_pages import write_pages
+        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import write_pages
 
         write_pages(keys, layer.decode_index_pages, table, first, end, block_size)
 

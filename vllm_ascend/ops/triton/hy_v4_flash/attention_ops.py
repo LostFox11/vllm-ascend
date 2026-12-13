@@ -16,8 +16,8 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.ops.triton.hy_v4_flash import c8_sparse_attention as c8_ops
-from vllm_ascend.ops.triton.hy_v4_flash import copy_pool_keys as copy_pool_keys_ops
 from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as encode_indexpool_fp8_ops
+from vllm_ascend.ops.triton.hy_v4_flash import indexpool_cache as indexpool_cache_ops
 from vllm_ascend.ops.triton.hy_v4_flash import write_c8_rows as write_c8_rows_ops
 from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV, dequantize_c8_rows
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
@@ -51,7 +51,7 @@ gather_c8_rows = c8_ops.gather_c8_rows
 
 write_c8_rows = write_c8_rows_ops.write_c8_rows
 
-copy_pool_keys = copy_pool_keys_ops.copy_pool_keys
+copy_pool_keys = indexpool_cache_ops.copy_pool_keys
 
 encode_indexpool_fp8 = encode_indexpool_fp8_ops.encode_indexpool_fp8
 
@@ -126,7 +126,7 @@ def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
     """Map HY4's even/odd input to CANN half layout and retain its output order."""
     layout = None
     if fuse_layout:
-        from vllm_ascend.ops.triton.hy_v4_flash.pack_rope_inputs import pack_rope_inputs
+        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_rope import pack_rope_inputs
 
         layout = pack_rope_inputs(even, odd, cos, sin)
     if layout is None:
@@ -146,7 +146,7 @@ def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
         rotary_mode="half",
     ).reshape_as(packed)
     if fuse_layout and torch.npu.is_current_stream_capturing():
-        from vllm_ascend.ops.triton.hy_v4_flash.pack_decode_rotary_inputs import pack_indexpool_rope_output
+        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_rope import pack_indexpool_rope_output
 
         return pack_indexpool_rope_output(nope, rotated)
     return torch.cat((nope, rotated.to(dtype)), -1)
@@ -710,11 +710,11 @@ def _attend_c8_window_chunk(query, cache, block_table, block_size, seq_len, sink
 class PrefillAttentionOps:
     """Operator implementations selected once for a dedicated Prefill attention layer."""
 
-    copy_pool_keys = staticmethod(copy_pool_keys_ops.copy_prefill_pool_keys)
+    copy_pool_keys = staticmethod(indexpool_cache_ops.copy_prefill_pool_keys)
     encode_indexpool_fp8 = staticmethod(encode_indexpool_fp8_ops.encode_prefill_pool_fp8)
     gather_c8_qk = staticmethod(c8_ops.gather_prefill_c8_qk)
     gather_c8_rows = staticmethod(c8_ops.gather_c8_rows_torch)
-    read_prefill_pool = staticmethod(copy_pool_keys_ops.read_prefill_pool)
+    read_prefill_pool = staticmethod(indexpool_cache_ops.read_prefill_pool)
     write_c8_rows = staticmethod(write_c8_rows_ops.write_prefill_c8_rows)
 
     @staticmethod
