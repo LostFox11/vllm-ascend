@@ -201,32 +201,24 @@ formats; they do not introduce dispatch or numerical alternatives.
 | [hy_v4_flash/build_mla_logits.py](hy_v4_flash/build_mla_logits.py) | HY4 build mla logits; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/c8_layout.py](hy_v4_flash/c8_layout.py) | HY4 c8 layout; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/c8_sparse_attention.py](hy_v4_flash/c8_sparse_attention.py) | Packed C8 attention: candidate preparation, paged/dequantizing reads, fused QK and CANN sparse attention; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/copy_pool_keys.py](hy_v4_flash/copy_pool_keys.py) | HY4 copy pool keys; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/encode_indexpool_fp8.py](hy_v4_flash/encode_indexpool_fp8.py) | HY4 encode indexpool fp8; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/encode_indexpool_fp8.py](hy_v4_flash/encode_indexpool_fp8.py) | IndexPool Hadamard/E4M3 encoders and precise Prefill rounding; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/engram_gate.py](hy_v4_flash/engram_gate.py) | HY4 engram gate; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/engram_gate_residual.py](hy_v4_flash/engram_gate_residual.py) | HY4 engram gate residual; [operator contract](docs/engram.md#hy4-flash-adapter). |
-| [hy_v4_flash/engram_hash.py](hy_v4_flash/engram_hash.py) | HY4 engram hash; [operator contract](docs/engram.md#hy4-flash-adapter). |
-| [hy_v4_flash/engram_lookup.py](hy_v4_flash/engram_lookup.py) | HY4 engram lookup; [operator contract](docs/engram.md#hy4-flash-adapter). |
-| [hy_v4_flash/engram_lookup_norm.py](hy_v4_flash/engram_lookup_norm.py) | HY4 engram lookup norm; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/engram_hash.py](hy_v4_flash/engram_hash.py) | Request-local hashes/positions and the common lookback adapter; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/engram_lookup.py](hy_v4_flash/engram_lookup.py) | Mapped lookup and common grouped-RMSNorm adapters; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/engram_residual.py](hy_v4_flash/engram_residual.py) | HY4 engram residual; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/gate_dynamic_mx_quant.py](hy_v4_flash/gate_dynamic_mx_quant.py) | HY4 gate dynamic mx quant; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/gather_engram_lookback.py](hy_v4_flash/gather_engram_lookback.py) | HY4 gather engram lookback; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/gather_paged_field.py](hy_v4_flash/gather_paged_field.py) | Paged byte/word fields, raw C8 rows and contiguous ranges through one copy kernel; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/indexpool_cache.py](hy_v4_flash/indexpool_cache.py) | IndexPool shared addressing, transferable key reads/writes and local scoring-page refresh/update; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/indexpool_geometry.py](hy_v4_flash/indexpool_geometry.py) | HY4 indexpool geometry; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/indexpool_rope.py](hy_v4_flash/indexpool_rope.py) | HY4 indexpool rope; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/indexpool_rope.py](hy_v4_flash/indexpool_rope.py) | IndexPool phase/rotation, native input packing and output copy/cast; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/indexpool_scores.py](hy_v4_flash/indexpool_scores.py) | HY4 indexpool scores; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/mrope_factors.py](hy_v4_flash/mrope_factors.py) | HY4 mrope factors; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/pack_attention_projections.py](hy_v4_flash/pack_attention_projections.py) | HY4 pack attention projections; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/pack_attention_projections.py](hy_v4_flash/pack_attention_projections.py) | Prefill full-field packing and the separate Decode rotary-only path; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/pack_c8_queries.py](hy_v4_flash/pack_c8_queries.py) | HY4 pack c8 queries; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/pack_decode_rotary_inputs.py](hy_v4_flash/pack_decode_rotary_inputs.py) | HY4 pack decode rotary inputs; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/pack_rope_inputs.py](hy_v4_flash/pack_rope_inputs.py) | HY4 pack rope inputs; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/pool_key_addresses.py](hy_v4_flash/pool_key_addresses.py) | HY4 pool key addresses; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/pool_norm.py](hy_v4_flash/pool_norm.py) | HY4 pool norm; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/pool_with_inverse_norm.py](hy_v4_flash/pool_with_inverse_norm.py) | HY4 pool with inverse norm; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/pool_norm.py](hy_v4_flash/pool_norm.py) | Pooled keys and the existing FP32 pooling/statistics variants; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/read_index_history.py](hy_v4_flash/read_index_history.py) | HY4 read index history; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/round_prefill_fp8_rows.py](hy_v4_flash/round_prefill_fp8_rows.py) | HY4 round prefill fp8 rows; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/scatter_engram_rows.py](hy_v4_flash/scatter_engram_rows.py) | HY4 scatter engram rows; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/select_indexpool.py](hy_v4_flash/select_indexpool.py) | HY4 select indexpool; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/window_flash256.py](hy_v4_flash/window_flash256.py) | HY4 window flash256; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/write_c8_rows.py](hy_v4_flash/write_c8_rows.py) | HY4 write c8 rows; [operator contract](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/write_indexpool_pages.py](hy_v4_flash/write_indexpool_pages.py) | HY4 write indexpool pages; [operator contract](docs/hy4_flash_cache.md). |

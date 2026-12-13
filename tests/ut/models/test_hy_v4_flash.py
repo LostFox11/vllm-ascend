@@ -50,7 +50,7 @@ from vllm_ascend.ops.triton.hy_v4_flash import c8_sparse_attention as gather_com
 from vllm_ascend.ops.triton.hy_v4_flash import write_c8_rows as write_c8_rows_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import mla_context
 from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV
-from vllm_ascend.ops.triton.hy_v4_flash.pack_rope_inputs import pack_rope_inputs
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_rope import pack_rope_inputs
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.registry import get_scheme_class
 

@@ -5,6 +5,7 @@
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.engram_hash import _engram_req_index_kernel
+from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
 from vllm_ascend.ops.triton.hy_v4_flash.mrope_factors import has_prefill_rope_row, prefill_rope_position
 
 
@@ -466,3 +467,19 @@ def fused_engram_hashes(
         packed_output is not None,
     )
     return output
+
+
+def gather_engram_lookback(output, idx_mapping, num_computed_tokens, all_token_ids):
+    """Gather each request's preceding tokens into its preallocated history row."""
+    num_reqs, depth = output.shape
+    if num_reqs:
+        _gather_lookback_kernel[(num_reqs,)](
+            output,
+            idx_mapping,
+            num_computed_tokens,
+            all_token_ids,
+            all_token_ids.stride(0),
+            num_reqs,
+            DEPTH=depth,
+            BLOCK_DEPTH=triton.next_power_of_2(depth),
+        )

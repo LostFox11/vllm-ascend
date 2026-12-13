@@ -8,6 +8,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.engram_lookup import host_uva_engram_gather
+from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
 
 # HY4 uses per-row FP8 scales and also supports batched reads from a contiguous BF16 mapping.
 _ENGRAM_REUSE_PLAN_ROWS = 128
@@ -486,5 +487,43 @@ def gather_flash_engram_rows(
             row_fp8=scale_ptrs is not None and not int8_group,
             clamp_ids=True,
             mask_shard=bool(int8_group),
+        )
+    return output
+
+
+def fused_lookup_norm(source, hashes, gamma, epsilon, output_dtype):
+    tokens, heads, width = source.shape
+    output = torch.empty(source.shape, device=source.device, dtype=output_dtype)
+    if tokens:
+        layer_norm_fwd_npu(
+            source.flatten(1),
+            gamma.flatten(),
+            None,
+            epsilon,
+            out=output.flatten(1),
+            group_size=width,
+            is_rms_norm=True,
+            row_mask=hashes.contiguous(),
+            rstd_mode="rsqrt",
+            return_rstd=False,
+        )
+    return output
+
+
+def apply_lookup_norm(rows, gamma, dtype, eps, *, inverse=None):
+    tokens, heads, width = rows.shape
+    output = torch.empty_like(rows, dtype=dtype)
+    if tokens:
+        layer_norm_fwd_npu(
+            rows.flatten(1),
+            gamma.flatten(),
+            None,
+            eps,
+            out=output.flatten(1),
+            group_size=width,
+            is_rms_norm=True,
+            inverse=None if inverse is None else inverse.reshape(tokens, heads),
+            rstd_mode="corrected_reciprocal",
+            return_rstd=False,
         )
     return output

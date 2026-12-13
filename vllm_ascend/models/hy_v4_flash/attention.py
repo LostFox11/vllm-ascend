@@ -50,8 +50,6 @@ from vllm_ascend.ops.triton.hy_v4_flash import build_indexpool_candidates as bui
 from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as encode_indexpool_fp8_ops
 from vllm_ascend.ops.triton.hy_v4_flash import indexpool_geometry as indexpool_geometry_ops
 from vllm_ascend.ops.triton.hy_v4_flash import pool_norm as pool_norm_ops
-from vllm_ascend.ops.triton.hy_v4_flash import pool_with_inverse_norm as pool_with_inverse_norm_ops
-from vllm_ascend.ops.triton.hy_v4_flash import round_prefill_fp8_rows as round_prefill_fp8_rows_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     ACL_FORMAT_ND,
     BF16_QUERY_PROJECTION_LAYER,
@@ -103,7 +101,7 @@ def _encode_prefill_indexpool_fp8(vectors, *, output_dtype=torch.float32):
     stream = torch.npu.current_stream(vectors.device)
     basis = _indexpool_hadamard_basis(vectors.device, stream.npu_stream)
     transformed = torch.mm(vectors.view(-1, INDEX_DIM), basis, out_dtype=torch.float32)
-    return round_prefill_fp8_rows_ops.round_prefill_fp8_rows(transformed, output_dtype=output_dtype).view_as(vectors)
+    return encode_indexpool_fp8_ops.round_prefill_fp8_rows(transformed, output_dtype=output_dtype).view_as(vectors)
 
 
 class FlashIndexPool(nn.Module):
@@ -392,9 +390,7 @@ class FlashIndexPool(nn.Module):
             values = F.linear(raw_fp32, value_weight)
             probabilities = (F.linear(raw_fp32, gate_weight) + self.intra_group_ape).softmax(dim=1)
             if values.is_contiguous() and probabilities.is_contiguous():
-                pooled, inverse_norm = pool_with_inverse_norm_ops.pool_with_inverse_norm(
-                    values, probabilities, self.eps
-                )
+                pooled, inverse_norm = pool_norm_ops.pool_with_inverse_norm(values, probabilities, self.eps)
                 normalization = (self.key_norm.weight, inverse_norm)
         if not decode_pool and normalization is None:
             # Both projections consume the same FP32 input. Materialize it once in prefill.
@@ -1184,7 +1180,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
             q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
         kv_c = self.kv_a_layernorm(kv_c)
-        from vllm_ascend.ops.triton.hy_v4_flash.pack_decode_rotary_inputs import pack_decode_rotary_inputs
+        from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import pack_decode_rotary_inputs
 
         rotary_inputs = (
             pack_decode_rotary_inputs(q_pe, k_pe)

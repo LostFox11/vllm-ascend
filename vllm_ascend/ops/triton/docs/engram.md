@@ -294,11 +294,10 @@ The four-layer Decode gather and row-scatter wrappers write the model's
 persistent graph inputs for compatible callers. Capture and replay are owned
 by the common graph manager.
 
-[engram_hash.py](../hy_v4_flash/engram_hash.py) owns `fused_engram_hashes`;
-[gather_engram_lookback.py](../hy_v4_flash/gather_engram_lookback.py) owns
-`gather_engram_lookback`. The former writes request-local hashes and
+[engram_hash.py](../hy_v4_flash/engram_hash.py) owns `fused_engram_hashes`
+and `gather_engram_lookback`. The hash entry writes request-local hashes and
 optional RoPE positions, including padding and an optional compact hash copy;
-the latter reuses the common Engram lookback kernel. Inputs and histories have
+the lookback entry reuses the common Engram lookback kernel. Inputs and histories have
 contiguous rows, INT32 hash outputs may be capacity slices, and the optional
 compact copy has the same shape and dtype with contiguous storage. ModelState
 allocates these layouts and checks the query-length bound before selection.
