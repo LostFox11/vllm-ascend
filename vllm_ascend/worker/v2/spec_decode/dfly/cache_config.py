@@ -10,6 +10,8 @@ from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
+HY4_PACKED_CACHE_DTYPE = "hy4_packed"
+
 
 def uses_c8_mirror(config):
     """Return whether this deployment can own a local packed C8 mirror."""
@@ -27,16 +29,18 @@ def uses_c8_mirror(config):
     return layout.is_layer_compact and layout.is_block_compact and KVPPConfig.from_vllm_config(config).size == 1
 
 
+def _is_target_mirror_layer(name: str, spec, target_layers: set[int]) -> bool:
+    if getattr(spec, "cache_dtype_str", None) != HY4_PACKED_CACHE_DTYPE:
+        return False
+    padded_name = f".{name}."
+    return any(f".layers.{layer}." in padded_name for layer in target_layers)
+
+
 def mirror_specs(config, specs):
     """Select the packed target layers referenced by the draft."""
     speculative = config.speculative_config
     layers = set(speculative.draft_model_config.hf_text_config.target_kv_layers)
-    return {
-        name: spec
-        for name, spec in specs.items()
-        if getattr(spec, "cache_dtype_str", None) == "hy4_packed"
-        and any(f".layers.{layer}." in f".{name}." for layer in layers)
-    }
+    return {name: spec for name, spec in specs.items() if _is_target_mirror_layer(name, spec, layers)}
 
 
 class DFlyKVCacheConfigBuilder(AscendKVCacheConfigBuilder):
