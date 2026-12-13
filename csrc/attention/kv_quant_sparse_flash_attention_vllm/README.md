@@ -68,7 +68,7 @@ A3/A5 的量化 DCP 统一保留完整 packed query，由 adaptor 处理连续�
       <tr>
           <td>key</td>
           <td>输入</td>
-          <td>attention结构的K输入，不支持非连续。k_nope、query相同数据类型的k_rope和float32的量化参数按D维度拼接得到。layout_kv为"BSND"时shape为[B, KV_S, KV_N, KV_D]。layout_kv为"TND"时shape为[KV_T, KV_N, KV_D]。layout_kv为"PA_BSND"时shape为[block_num, block_size, KV_N, KV_D]，其中block_num为PageAttention时block总数，block_size为一个block的token数，block_size取值为16的整数倍，最大支持到1024。KV_N仅支持1；KV_D = 512 + rope_head_dim*2 + 4*4，表示每行拼接数据的字节数。A2/A3 INT8 C8支持528（rope_head_dim=0）或656（rope_head_dim=64）；A5 INT8和FLOAT8_E4M3FN场景同样支持528或656，HiFloat8场景仍仅支持656。4个FLOAT32 scale组成的区域起始偏移分别为512或640字节，偏移从0开始。</td>
+          <td>attention结构的K输入，不支持非连续。k_nope、query相同数据类型的k_rope和float32的量化参数按D维度拼接得到。layout_kv为"BSND"时shape为[B, KV_S, KV_N, KV_D]。layout_kv为"TND"时shape为[KV_T, KV_N, KV_D]。layout_kv为"PA_BSND"时shape为[block_num, block_size, KV_N, KV_D]，其中block_num为PageAttention时block总数，block_size为一个block的token数，block_size取值为16的整数倍，最大支持到1024。KV_N仅支持1；KV_D = 512 + rope_head_dim*2 + 4*4，表示每行拼接数据的字节数。A2/A3 INT8 C8支持528（rope_head_dim=0）或656（rope_head_dim=64）；A5 INT8和FLOAT8_E4M3FN场景同样支持528或656，HiFloat8场景仍仅支持656。A5 FLOAT8_E4M3FN 的 PA_BSND 布局在 rope_head_dim=64 时允许 K/V 的物理行宽相同且大于656字节，行宽须按4字节对齐。算子只读取每行前656字节。4个FLOAT32 scale组成的区域起始偏移分别为512或640字节，偏移从0开始。</td>
           <td>FLOAT8_E4M3FN、INT8、HIFLOAT8</td>
           <td>ND</td>
       </tr>

@@ -19,14 +19,12 @@ def _stable_partition(valid, cols):
 
 
 @triton.jit
-def _store_partitioned_block_tables(tables_ptr, row, num_queries, table_width, cols, live, history_page, scratch_page):
-    tl.store(tables_ptr + row * table_width + cols, history_page, live)
-    tl.store(tables_ptr + (num_queries + row) * table_width + cols, scratch_page, live)
+def _store_partitioned_block_tables(tables_ptr, row, num_queries, table_width, cols, live, page):
+    tl.store(tables_ptr + row * table_width + cols, page, live)
+    tl.store(tables_ptr + (num_queries + row) * table_width + cols, page, live)
 
 
-@triton.jit(
-    do_not_specialize=["scratch_first_page", "position_stride", "table_stride", "table_width", "num_candidates"]
-)
+@triton.jit(do_not_specialize=["position_stride", "table_stride", "table_width", "num_candidates"])
 def _prepare_partitioned_c8_metadata_kernel(
     selected_ptr,
     positions_ptr,
@@ -35,9 +33,7 @@ def _prepare_partitioned_c8_metadata_kernel(
     tables_ptr,
     lengths_ptr,
     partition_live_ptr,
-    slots_ptr,
-    scratch_first_page,
-    block_size,
+    query_slots_ptr,
     position_stride,
     table_stride,
     table_width,
@@ -67,19 +63,19 @@ def _prepare_partitioned_c8_metadata_kernel(
             table_cols < table_width,
             0,
         )
-    scratch_page = scratch_first_page + request
+    slots = tl.load(query_slots_ptr + first_query + local_cols, local_cols < QUERIES_PER_REQUEST, -1)
     for offset in tl.static_range(QUERIES_PER_REQUEST):
         row = first_query + offset
         local_row = num_queries + row
         local_ptr = selected_ptr + row * num_candidates + history_width
         local_position = tl.load(local_ptr + local_cols, local_cols < QUERIES_PER_REQUEST, -1)
-        local_valid = local_position >= 0
+        local_valid = (local_position >= 0) & (slots >= 0)
         local_order, local_size = _stable_partition(local_valid, local_cols)
         tl.store(indices_ptr + row * index_width + order, tl.where(valid, position, -1), cols < index_width)
         tl.store(indices_ptr + local_row * index_width + cols, -1, (cols >= LOCAL_TILE) & (cols < index_width))
         tl.store(
             indices_ptr + local_row * index_width + local_order,
-            tl.where(local_valid, local_cols, -1),
+            tl.where(local_valid, local_position, -1),
             local_order < index_width,
         )
         if TABLE_TILE:
@@ -91,20 +87,17 @@ def _prepare_partitioned_c8_metadata_kernel(
                 table_cols,
                 table_cols < table_width,
                 history_page,
-                scratch_page,
             )
         tl.store(lengths_ptr + row, tl.maximum(tl.maximum(anchor, size), 1))
-        tl.store(lengths_ptr + local_row, QUERIES_PER_REQUEST)
+        tl.store(lengths_ptr + local_row, tl.maximum(anchor + offset + 1, 1))
         tl.store(partition_live_ptr + row, size > 0)
         tl.store(partition_live_ptr + local_row, local_size > 0)
-        tl.store(slots_ptr + row, scratch_page.to(tl.int64) * block_size + offset)
 
 
-@triton.jit(do_not_specialize=["scratch_first_page", "table_stride", "table_width"])
+@triton.jit(do_not_specialize=["table_stride", "table_width"])
 def _copy_partitioned_c8_block_tables_kernel(
     block_table_ptr,
     tables_ptr,
-    scratch_first_page,
     table_stride,
     table_width,
     QUERIES_PER_REQUEST: tl.constexpr,
@@ -115,13 +108,10 @@ def _copy_partitioned_c8_block_tables_kernel(
     cols = tl.program_id(1) * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
     live = cols < table_width
     history_page = tl.load(block_table_ptr + request * table_stride + cols * TABLE_COLUMN_STRIDE, live, 0)
-    scratch_page = scratch_first_page + request
     num_queries = tl.num_programs(0) * QUERIES_PER_REQUEST
     for offset in tl.static_range(QUERIES_PER_REQUEST):
         row = request * QUERIES_PER_REQUEST + offset
-        _store_partitioned_block_tables(
-            tables_ptr, row, num_queries, table_width, cols, live, history_page, scratch_page
-        )
+        _store_partitioned_block_tables(tables_ptr, row, num_queries, table_width, cols, live, history_page)
 
 
 def prepare_paged_c8_metadata(
@@ -129,18 +119,15 @@ def prepare_paged_c8_metadata(
     positions: torch.Tensor,
     block_table: torch.Tensor,
     block_size: int,
-    scratch_first_page: int,
+    query_slots: torch.Tensor,
     *,
     index_alignment: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build QSFA indices, tables, lengths, valid rows, and scratch slots.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build QSFA partitions over the same target table.
 
-    The integer inputs are selected positions [batch, queries, candidates],
-    query positions [batch, queries], and a possibly strided page table
-    [batch, pages], on one device. The candidate tail holds one position per
-    draft slot; preceding history candidates are shared across a request's
-    queries. Positions have dense query columns. Inputs are read-only;
-    returned metadata owns fresh storage.
+    Selected positions are [batch, queries, candidates], with shared history
+    followed by the causal draft tail. A negative slot masks an unwritable
+    draft row. Both partitions use absolute token positions in the target table.
     """
     batch, queries, candidates = selected.shape
     if batch <= 0 or not 0 < queries <= block_size or candidates <= queries or index_alignment <= 0:
@@ -158,13 +145,11 @@ def prepare_paged_c8_metadata(
     tables = torch.empty((2 * num_queries, table_width), dtype=torch.int32, device=device)
     lengths = torch.empty(2 * num_queries, dtype=torch.int32, device=device)
     partition_live = torch.empty(2 * num_queries, dtype=torch.bool, device=device)
-    slots = torch.empty(num_queries, dtype=torch.int64, device=device)
     table_tile = triton.next_power_of_2(table_width)
     if table_tile > _BLOCK_TABLE_TILE:
         _copy_partitioned_c8_block_tables_kernel[(batch, triton.cdiv(table_width, _BLOCK_TABLE_TILE))](
             block_table,
             tables,
-            scratch_first_page,
             table_stride,
             table_width,
             QUERIES_PER_REQUEST=queries,
@@ -180,9 +165,7 @@ def prepare_paged_c8_metadata(
         tables,
         lengths,
         partition_live,
-        slots,
-        scratch_first_page,
-        block_size,
+        query_slots,
         positions.stride(0),
         table_stride,
         table_width,
@@ -194,4 +177,4 @@ def prepare_paged_c8_metadata(
         TABLE_TILE=table_tile,
         TABLE_COLUMN_STRIDE=table_column_stride,
     )
-    return indices, tables, lengths, partition_live, slots
+    return indices, tables, lengths, partition_live

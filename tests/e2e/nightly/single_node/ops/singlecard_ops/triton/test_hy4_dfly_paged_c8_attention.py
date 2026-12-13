@@ -17,26 +17,24 @@ pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5,
 
 @torch.inference_mode()
 def test_paged_qsfa_matches_dense_attention_with_one_sink():
-    """Exercise the actual QSFA max/sum DMA, not just synthetic statistics."""
+    """Write across nonadjacent target pages and compare with dense attention."""
     enable_custom_op()
     torch.manual_seed(1024)
-    history, queries, heads, block_size = 75, 6, 32, 64
+    history, queries, heads, block_size = 61, 6, 32, 64
     latent = torch.randn(history + queries, 512, device="npu", dtype=torch.bfloat16)
     rope = torch.randn(history + queries, 64, device="npu", dtype=torch.bfloat16)
     payload, scales = torch_npu.npu_dynamic_block_quant(
         latent.unsqueeze(1), dst_type=torch.float8_e4m3fn, row_block_size=1, col_block_size=SFA_QSFA_TILE_SIZE
     )
     rows = pack_c8_components(payload, rope, scales)
-    cache = torch.zeros(3 * block_size, C8_ROW_BYTES, dtype=torch.uint8, device="npu")
-
-    def write(slots, q_payload, q_rope, q_scales):
-        packed = pack_c8_components(q_payload, q_rope.contiguous(), q_scales)
-        cache.view(torch.int32).index_copy_(0, slots, packed.view(torch.int32))
-
-    cache[:history].copy_(rows[:history])
-    original = cache[: 2 * block_size].clone()
+    cache = torch.full((4 * block_size, C8_ROW_BYTES + 64), 0xA5, dtype=torch.uint8, device="npu")
+    table = torch.tensor([[3, 1]], dtype=torch.int32, device="npu")
+    logical = torch.arange(history + queries, device="npu")
+    slots = table[0, logical // block_size].long() * block_size + logical % block_size
+    cache[slots[:history], :C8_ROW_BYTES] = rows[:history]
+    original = cache.clone()
     selected = torch.full((1, queries, 128 + queries), -1, dtype=torch.int32, device="npu")
-    recalled = torch.tensor([1, 3, 60, 74], device="npu")
+    recalled = torch.tensor([1, 3, 58, 60], device="npu")
     selected[:, :, :4] = recalled
     for step in range(queries):
         selected[0, step, 128 : 128 + step + 1] = torch.arange(history, history + step + 1, device="npu")
@@ -49,17 +47,14 @@ def test_paged_qsfa_matches_dense_attention_with_one_sink():
         return draft_paged_c8_attention(
             q,
             cache,
-            torch.tensor([[0, 1]], dtype=torch.int32, device="npu"),
+            table,
             block_size,
-            2,
-            draft_payload,
-            draft_rope,
-            scales[history:],
+            pack_c8_components(draft_payload, draft_rope.contiguous(), scales[history:]),
+            slots[history:][None],
             positions,
             selected,
             sinks,
             scale,
-            write_cache=write,
         )
 
     actual = attend(query, payload[history:], rope[history:])
@@ -77,10 +72,9 @@ def test_paged_qsfa_matches_dense_attention_with_one_sink():
     expected = torch.stack(reference)
     torch.testing.assert_close(actual.cpu().float(), expected, atol=2**-6, rtol=2**-6)
     assert (actual.cpu().float() - expected).abs().max() <= 1
-    torch.testing.assert_close(cache[: 2 * block_size], original, rtol=0, atol=0)
-    scratch = cache[2 * block_size : 2 * block_size + queries]
-    torch.testing.assert_close(scratch, rows[history:], rtol=0, atol=0)
-    # Reuse the same scratch pages with different draft KV. Zero query logits
+    original[slots[history:], :C8_ROW_BYTES] = rows[history:]
+    torch.testing.assert_close(cache, original, rtol=0, atol=0)
+    # Rewrite the same draft slots with different KV. Zero query logits
     # give an independent sum/(count + exp(sink)) reference for the second step.
     next_payload = (-payload[history:].float()).to(payload.dtype)
     next_rope = -rope[history:]
@@ -90,5 +84,5 @@ def test_paged_qsfa_matches_dense_attention_with_one_sink():
     expected_update = numerator[:, None] / (counts[:, None, None] + cpu_sinks.exp()[None, :, None])
     torch.testing.assert_close(updated.cpu().float(), expected_update, atol=2**-6, rtol=2**-6)
     assert (updated.cpu().float() - expected_update).abs().max() <= 1
-    torch.testing.assert_close(cache[: 2 * block_size], original, rtol=0, atol=0)
-    torch.testing.assert_close(scratch, pack_c8_components(next_payload, next_rope, scales[history:]), rtol=0, atol=0)
+    original[slots[history:], :C8_ROW_BYTES] = pack_c8_components(next_payload, next_rope, scales[history:])
+    torch.testing.assert_close(cache, original, rtol=0, atol=0)

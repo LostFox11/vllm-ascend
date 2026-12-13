@@ -1351,11 +1351,14 @@ ge::graphStatus QSFATilingCheck::CheckFeatureMlaAntiquantShapeSparseAndHeadDim()
                 " for rope_head_dim=" + std::to_string(ropeHeadDim_)),
         return ge::GRAPH_FAILED);
 
-    OP_CHECK_IF(kHeadDim_ != expectedKHeadDim,
+    // A5 paged FP8 MLA with RoPE permits aligned metadata after the C8 payload.
+    const bool paddedC8Row = isA5_ && kvStorageMode_ == KvStorageMode::PAGE_ATTENTION &&
+        inputKvType_ == ge::DT_FLOAT8_E4M3FN && ropeHeadDim_ != 0 &&
+        kHeadDim_ > expectedKHeadDim && kHeadDim_ % sizeof(uint32_t) == 0 && vHeadDim_ == kHeadDim_;
+    OP_CHECK_IF(kHeadDim_ != expectedKHeadDim && !paddedC8Row,
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "kHeadDim_",
             std::to_string(kHeadDim_).c_str(),
-            "packed k_head_dim should be " + std::to_string(expectedKHeadDim) +
-                " for rope_head_dim=" + std::to_string(ropeHeadDim_)),
+            "invalid packed KV row width for rope_head_dim=" + std::to_string(ropeHeadDim_)),
         return ge::GRAPH_FAILED);
 
     return ge::GRAPH_SUCCESS;

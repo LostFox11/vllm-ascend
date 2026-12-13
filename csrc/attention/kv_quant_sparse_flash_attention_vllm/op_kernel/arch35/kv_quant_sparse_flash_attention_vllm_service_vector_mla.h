@@ -235,9 +235,9 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline int64_t QSFAVectorService<TEMPLATE_AR
     if constexpr (isPa) {
         int64_t blkTableIdx = s2Idx / blockSize;
         int64_t blkTableOffset = s2Idx % blockSize;
-        realkeyOffset = blockTableGm.GetValue(runInfo.boIdx * maxBlockNumPerBatch + blkTableIdx) *
-            static_cast<int64_t>(blockSize) * (NO_ROPE ? 528 : 656) +
-            blkTableOffset * (NO_ROPE ? 528 : 656); // BlockNum, BlockSize, N(1), D
+        // The physical row can include fields after the packed C8 payload.
+        realkeyOffset = (blockTableGm.GetValue(runInfo.boIdx * maxBlockNumPerBatch + blkTableIdx) *
+            static_cast<int64_t>(blockSize) + blkTableOffset) * constInfo.dSizeVInput; // BlockNum, BlockSize, N(1), D
     } else {
         if constexpr (LAYOUT_T == QSFA_LAYOUT::BSND) {
             realkeyOffset = (runInfo.boIdx * constInfo.s2Size + s2Idx) * (NO_ROPE ? 528 : 656); // BSN(1)D
@@ -310,8 +310,8 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t QSFAVectorService<TEMPLATE_A
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t QSFAVectorService<TEMPLATE_ARGS>::CopyInKvSparse(LocalTensor<KV_T> kvInUb , int64_t startRow,
     int64_t token0Idx, int64_t token1Idx, const RunInfo &runInfo, ConstInfo &constInfo)
 {
+    constexpr uint32_t combineBytes = NO_ROPE ? 528 : 656;
     if constexpr (IS_VEC_S2PHYADDR) {
-        uint32_t combineBytes = constInfo.dSizeVInput * sizeof(KV_T);
         CopyInSingleKv(kvInUb, startRow, token0Idx, combineBytes);
         CopyInSingleKv(kvInUb, startRow + 1, token1Idx, combineBytes);
         return (token1Idx > -1) + (token0Idx > -1);
@@ -322,7 +322,6 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t QSFAVectorService<TEMPLATE_A
     if (unlikely(keyOffset0 < 0 && keyOffset1 < 0)) {
         return 0;
     }
-    constexpr uint32_t combineBytes = NO_ROPE ? 528 : 656;
     int64_t keySrcStride = (keyOffset0 > keyOffset1 ? (keyOffset0 - keyOffset1) * sizeof(KV_T):
         (keyOffset1 - keyOffset0)) * sizeof(KV_T) - combineBytes;
     if (keySrcStride >= INT32_MAX || keySrcStride < 0 || constInfo.sparseBlockSize > 1) {

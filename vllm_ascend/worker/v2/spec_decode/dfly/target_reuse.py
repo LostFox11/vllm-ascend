@@ -8,7 +8,7 @@ import torch
 
 from vllm_ascend.models.hy_v4_flash.dfly import target_attention_layers
 
-from .attention_metadata import DFlyAttentionMetadataBuilder, prepare_scratch_storage
+from .attention_metadata import DFlyAttentionMetadataBuilder, can_share_target_kv
 
 
 class AscendDFlyTargetReuse:
@@ -18,11 +18,15 @@ class AscendDFlyTargetReuse:
             attn.topk_snapshot = torch.empty(
                 (max_num_tokens, draft.config.target_index_topk), dtype=torch.int64, device=device
             )
-        prepare_scratch_storage(config, self.kv_layers, device)
         for layer, source in zip(draft.layers, self.kv_layers, strict=True):
             layer.self_attn.bind_target(source)
         self.builder = DFlyAttentionMetadataBuilder(
-            draft, self.kv_layers, capacity, config.model_config.max_model_len, device
+            draft,
+            self.kv_layers,
+            capacity,
+            config.model_config.max_model_len,
+            device,
+            share_target_kv=can_share_target_kv(config, device),
         )
         self.metadata = {}
         self.target_metadata = None

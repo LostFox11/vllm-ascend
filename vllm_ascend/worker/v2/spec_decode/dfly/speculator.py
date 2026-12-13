@@ -211,8 +211,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         manager.capture(create_forward_fn)
 
     def _prepare_query(self, inputs, num_reqs, padded_batch, write_slots=False):
-        # C8 draft queries have no writable target KV slots. The reuse adapter
-        # builds C8/Top-K metadata after upstream has filled accepted query rows.
+        # The reuse adapter builds slots from Ascend's per-layer target tables
+        # after upstream has filled accepted query rows.
         real = getattr(self, "_real_num_reqs", None)
         num_reqs = num_reqs if real is None else min(num_reqs, real)
         self.reuse.prepare_query(num_reqs, self.input_buffers.positions)
