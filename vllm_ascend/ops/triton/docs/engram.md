@@ -300,10 +300,13 @@ and read-only registration. BF16/INT8 NPU cases live in the corresponding
 
 The BF16/FP8 implementation is reused from #24524. The INT8 extension adds
 on-device group dequantization in the existing mapped-row kernel while
-retaining the CPU multiply order. On Ascend 950DT, 32 operator cases passed:
-mapped INT8 matched the CPU reference exactly, including partial mappings,
+retaining the CPU multiply order. At execution snapshot
+`0815cd598599bca954e4cf0ef695e633ac360fd2`, all 60 selected HY4 operator cases
+passed three times on Ascend 950DT/CANN 9.3.0, with zero failures or skips.
+Each run includes 33 Engram hash/lookup/normalization/gate/residual cases.
+Mapped INT8 matched the CPU reference exactly, including partial mappings,
 TP bounds above 2^31, group widths, output-buffer padding and pointer chunks;
-the existing BF16 cases also passed. Mapped INT8 tests prohibit calls into
+BF16 and FP8 lookup cases also passed. Mapped INT8 tests prohibit calls into
 the CPU gather/dequantization functions. No throughput or ITL benefit is
 claimed from these correctness checks.
 Mapped tables and address tensors must stay alive until all NPU reads finish;

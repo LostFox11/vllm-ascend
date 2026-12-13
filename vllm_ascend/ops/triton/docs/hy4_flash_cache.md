@@ -130,10 +130,18 @@ Run on real A5 hardware:
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_*.py
 ```
 
-The reorganized 60-case selection requires its own NPU run. The earlier
-95-case result belongs to `cc6b405e`, before this organization/test reduction.
-Kernel arithmetic, launch grids, compile options and eligibility conditions
-are unchanged by the file split; this alone is not new hardware validation.
+The reorganized selection at `0815cd598599bca954e4cf0ef695e633ac360fd2`
+passed in three separate pytest processes on Ascend 950DT with CANN 9.3.0:
+**60 passed, zero failures/errors/skips in each run**. All three runs collected
+the same case IDs and retained the repository e2e/ops fixtures. Native logs,
+JUnit XML and execution/source evidence were downloaded and SHA256-verified.
+The compact-gather test patches the fallback binding consumed by the wrapper,
+so a supported fused layout cannot pass by silently taking that fallback.
+
+The earlier 95-case result belongs to `cc6b405e`, before this organization/test
+reduction. Kernel arithmetic, launch grids, compile options and eligibility
+conditions are unchanged by the file split. These operator results do not
+qualify full-dataset model accuracy or end-to-end performance.
 
 Prior Ascend 950DT operator regression passed 36 cases, including exact INT8
 lookup equivalence and C8 page/scale/padding checks. Real W4A4 P DP2 +
