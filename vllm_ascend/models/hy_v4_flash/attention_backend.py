@@ -27,6 +27,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     BATCH_VERIFY_MAX_QUERIES,
     BATCH_VERIFY_SPARSE_SHAPE,
     BATCH_VERIFY_SWA_SHAPE,
+    INDEX_DIM,
     MAX_FUSED_C8_READ_ROWS,
     PAGED_POOL_DECODE_SHAPE,
     QUERY_CHUNK,
@@ -49,7 +50,6 @@ from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import (
 )
 from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import copy_paged_cache_lanes, supports_paged_cache_copy
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import supports_c8_page_layout
-from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import INDEX_DIM
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_candidates, write_pool_scores
 from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
@@ -241,7 +241,7 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
             and snapshot is None
             and block_size == 64
         ):
-            from vllm_ascend.ops.triton.hy_v4_flash.window_flash256 import attend_expanded_window
+            from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_expanded_window
 
             value = attend_expanded_window(
                 q_nope[:num_tokens],

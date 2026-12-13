@@ -45,18 +45,21 @@ from vllm_ascend.models.hy_v4_flash.config import (
     uses_eager_prefill_fusions,
     uses_prefill_ops,
 )
+from vllm_ascend.ops.triton.hy_v4_flash import attention_geometry as indexpool_geometry_ops
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
 from vllm_ascend.ops.triton.hy_v4_flash import build_indexpool_candidates as build_indexpool_candidates_ops
 from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as encode_indexpool_fp8_ops
-from vllm_ascend.ops.triton.hy_v4_flash import indexpool_geometry as indexpool_geometry_ops
 from vllm_ascend.ops.triton.hy_v4_flash import pool_norm as pool_norm_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     ACL_FORMAT_ND,
     BF16_QUERY_PROJECTION_LAYER,
+    BUDGET,
+    INDEX_DIM,
     MAX_FUSED_C8_READ_ROWS,
     MAX_FUSED_C8_WRITE_TOKENS,
     MAX_FUSED_INDEXPOOL_ROWS,
     POSITION_LANES,
+    RATIO,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     _head_bmm,
@@ -70,7 +73,6 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
 )
 from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV, cache_slots, dequantize_c8_rows
 from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_paged_field, supports_paged_cache_copy
-from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import BUDGET, INDEX_DIM, RATIO
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_rope import apply_indexpool_rope_factors, make_indexpool_rope_factors
 from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_packed_cache_rows
 from vllm_ascend.quantization.methods.base import PreparedLinearInput as _PreparedLinearInput
@@ -1399,7 +1401,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             and self.use_fp8_cache
             and 0 <= first_token < end_token <= table.numel() * block_size
         ):
-            from vllm_ascend.ops.triton.hy_v4_flash.read_index_history import read_index_history
+            from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import read_index_history
 
             if supports_paged_cache_copy(cache, table, block_size):
                 return read_index_history(
@@ -1467,7 +1469,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             assemble = False
 
         if assemble:
-            from vllm_ascend.ops.triton.hy_v4_flash.assemble_index_pool_groups import assemble_index_pool_groups
+            from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import assemble_index_pool_groups
 
             raw, group_map, history_positions = assemble_index_pool_groups(
                 cache,
@@ -1712,7 +1714,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             return
         attention_query = query if query_fp32 is None else query_fp32
         if fuse_prefill_logits:
-            from vllm_ascend.ops.triton.hy_v4_flash.build_mla_logits import build_mla_logits
+            from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import build_mla_logits
 
             scores = torch.bmm(attention_query.float(), kv_selected.float().transpose(1, 2))
             if torch_npu.get_npu_format(scores) != ACL_FORMAT_ND:

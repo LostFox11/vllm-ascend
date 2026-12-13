@@ -7,7 +7,7 @@ import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.hy_v4_flash import pack_c8_queries as pack_c8_queries_ops
+from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as pack_c8_queries_ops
 from vllm_ascend.ops.triton.hy_v4_flash import select_indexpool as select_indexpool_ops
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")

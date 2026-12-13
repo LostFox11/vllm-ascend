@@ -7,10 +7,10 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM, RATIO
 from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import cache_slots
+from vllm_ascend.ops.triton.hy_v4_flash.encode_indexpool_fp8 import _store_c8_rows
 from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import copy_paged_cache_lanes, supports_paged_cache_copy
-from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import INDEX_DIM, RATIO
-from vllm_ascend.ops.triton.hy_v4_flash.pack_c8_queries import _store_c8_rows
 
 
 @triton.jit
@@ -265,3 +265,152 @@ def write_pages(keys, pages, table, first, end, block_size):
     count = keys.shape[0]
     if count:
         _write_pages[(triton.cdiv(count, COPY_GROUPS),)](keys, pages, table, first, end, count, block_size, num_warps=1)
+
+
+@triton.jit(do_not_specialize=["first_token"])
+def _read_index_history(
+    cache,
+    table,
+    keys,
+    positions,
+    first_token,
+    PAGE_ROWS: tl.constexpr,
+    ROW_WORDS: tl.constexpr,
+    KEY_OFFSET: tl.constexpr,
+    KEY_WORDS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    token = first_token + row
+    page = tl.load(table + token // PAGE_ROWS).to(tl.int64)
+    slot = page * PAGE_ROWS + token % PAGE_ROWS
+    source = cache + slot * ROW_WORDS + KEY_OFFSET
+    key = tl.arange(0, KEY_WORDS)
+    tl.store(keys + row * KEY_WORDS + key, tl.load(source + key))
+    coord = tl.arange(0, 8)
+    valid_coord = coord < 6
+    coord_words = tl.load(source + KEY_WORDS + coord, valid_coord, other=0)
+    tl.store(positions + row * 6 + coord, coord_words, valid_coord)
+
+
+def read_index_history(cache, table, block_size, first_token, count, key_offset, position_ndim):
+    keys = torch.empty((count, 128), dtype=torch.bfloat16, device=cache.device)
+    positions = torch.empty((count, 3), dtype=torch.int64, device=cache.device)
+    _read_index_history[(count,)](
+        cache.view(torch.int32),
+        table,
+        keys.view(torch.int32),
+        positions.view(torch.int32),
+        first_token,
+        block_size,
+        cache.size(1) // 4,
+        key_offset // 4,
+        64,
+    )
+    return keys, positions[:, 0] if position_ndim == 1 else positions.T
+
+
+@triton.jit(do_not_specialize=["First", "Past", "Current", "Rows", "Destination", "HistoryIndex"])
+def _assemble_index_pool_groups(
+    Keys,
+    CacheKeys,
+    CachePositions,
+    BlockTable,
+    Raw,
+    GroupMap,
+    HistoryPositions,
+    First,
+    Past,
+    Current,
+    Rows,
+    Destination,
+    HistoryIndex,
+    PAGE_ROWS: tl.constexpr,
+    KEY_ROW: tl.constexpr,
+    POSITION_ROW: tl.constexpr,
+    KEY_START: tl.constexpr,
+    POSITION_START: tl.constexpr,
+    AXES: tl.constexpr,
+    WITH_HISTORY: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    row = tile * TILE + tl.arange(0, TILE)
+    channel = tl.arange(0, 128)
+    if WITH_HISTORY and tile == 0:
+        is_history = row < Past
+        token = First + row
+        page = tl.load(BlockTable + token // PAGE_ROWS, is_history, other=0).to(tl.int64)
+        slot = page * PAGE_ROWS + token % PAGE_ROWS
+        history = tl.load(
+            CacheKeys + slot[:, None] * KEY_ROW + KEY_START + channel[None, :],
+            is_history[:, None],
+            other=0,
+        )
+        current = tl.load(
+            Keys + (Current + row[:, None] - Past) * 128 + channel[None, :],
+            ((row < Rows) & ~is_history)[:, None],
+            other=0,
+        )
+        key = tl.where(is_history[:, None], history, current)
+        first_page = tl.load(BlockTable + First // PAGE_ROWS).to(tl.int64)
+        first_slot = first_page * PAGE_ROWS + First % PAGE_ROWS
+        axis = tl.arange(0, 1 if AXES == 1 else 4)
+        coordinate = tl.load(
+            CachePositions + first_slot * POSITION_ROW + POSITION_START + axis,
+            axis < AXES,
+            other=0,
+        )
+        tl.store(HistoryPositions + HistoryIndex * AXES + axis, coordinate, axis < AXES)
+    else:
+        key = tl.load(
+            Keys + (Current + row[:, None] - Past) * 128 + channel[None, :],
+            row[:, None] < Rows,
+            other=0,
+        )
+    tl.store(Raw + (Destination + row[:, None]) * 128 + channel[None, :], key.to(tl.float32), row[:, None] < Rows)
+
+    group = tile * (TILE // 4) + tl.arange(0, TILE // 4)
+    first_row = group * 4
+    # Negative entries address the compact history instead of the current batch.
+    source = tl.where(first_row < Past, -1 - HistoryIndex, Current + first_row - Past)
+    tl.store(GroupMap + Destination // 4 + group, source, first_row < Rows)
+
+
+def assemble_index_pool_groups(cache, block_table, block_size, key_offset, keys, positions_ndim, segments):
+    axes = 1 if positions_ndim == 1 else 3
+    total_rows = sum(rows for _, _, _, _, rows in segments)
+    history_count = sum(past > 0 for _, _, past, _, _ in segments)
+    raw = torch.empty((total_rows, 128), dtype=torch.float32, device=keys.device)
+    group_map = torch.empty(total_rows // 4, dtype=torch.int32, device=keys.device)
+    history = torch.empty((history_count, axes), dtype=torch.int64, device=keys.device)
+    key_cache = cache.view(torch.bfloat16)
+    position_cache = cache.view(torch.int64)
+    tile = 32
+    destination = history_index = 0
+    for request, first_token, past, first_new, rows in segments:
+        _assemble_index_pool_groups[(triton.cdiv(rows, tile),)](
+            keys,
+            key_cache,
+            position_cache,
+            block_table[request],
+            raw,
+            group_map,
+            history,
+            first_token,
+            past,
+            first_new,
+            rows,
+            destination,
+            history_index,
+            block_size,
+            key_cache.stride(0),
+            position_cache.stride(0),
+            key_offset // 2,
+            (key_offset + 256) // 8,
+            axes,
+            past > 0,
+            tile,
+        )
+        destination += rows
+        history_index += past > 0
+    return raw, group_map, history[:, 0] if axes == 1 else history.T

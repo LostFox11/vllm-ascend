@@ -7,8 +7,8 @@ from torch.nn.functional import pad
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
+from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import _WORD_BYTES
-from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import INDEX_DIM
 
 _LATENT_WORDS = 512 // _WORD_BYTES
 

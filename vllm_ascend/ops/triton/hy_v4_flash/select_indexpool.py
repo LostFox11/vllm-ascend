@@ -6,10 +6,15 @@ import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import _SELECTION_BUDGET, _SELECTION_RATIO
+from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
+    _SELECTION_BUDGET,
+    _SELECTION_RATIO,
+    BUDGET,
+    INDEX_DIM,
+    RATIO,
+)
 from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import mask_group_ids, sparse_candidates
-from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import BUDGET, INDEX_DIM, RATIO
-from vllm_ascend.ops.triton.hy_v4_flash.pack_c8_queries import pack_c8_queries
+from vllm_ascend.ops.triton.hy_v4_flash.encode_indexpool_fp8 import pack_c8_queries
 
 
 def prepare_paged_indexpool_selection(

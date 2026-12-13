@@ -5,8 +5,8 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import pool_key_addresses
-from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import INDEX_DIM
 
 _QUERIES = 6
 
