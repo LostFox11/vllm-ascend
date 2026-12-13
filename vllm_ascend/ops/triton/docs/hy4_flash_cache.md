@@ -129,7 +129,7 @@ alive through outstanding NPU reads. These are model-specific operators,
 not replacements for upstream kernels. Existing eager/JIT/capture startup
 warms the variants used by the selected backend; there is no new registry.
 `engram_hash.py:fused_engram_hashes` and
-`gather_engram_lookback.py:gather_engram_lookback` are the public preparation entries. Model code does not launch their kernels directly.
+`engram_hash.py:gather_engram_lookback` are the public preparation entries. Model code does not launch their kernels directly.
 ModelState owns their preallocated buffers and fixed metadata layouts; the
 wrapper does not recheck those setup invariants on every decode step.
 

@@ -233,8 +233,9 @@ the `ENGRAM_MXFP8` hardware capability. This test does not exercise RDMA or URMA
 ## HY4 Flash adapter
 
 The HY4 operators are organized by operation under [hy_v4_flash/](../hy_v4_flash/),
-with lookup/hash implementations, a grouped RMSNorm layout adapter, and
-Prefill gate/residual epilogues.
+in three modules: `engram_hash.py` for history/hash preparation,
+`engram_lookup.py` for lookup, grouped RMSNorm adapters and persistent-buffer
+writes, and `engram_gate.py` for Prefill gate/residual epilogues.
 The [inventory](../README.md#hy4-flash-operators) links every implementation.
 They are reused from PR #24524. The model owns TP-partitioned table storage, same-node
 DP sharing, checkpoint loading, host registration and mapping lifetimes.
@@ -294,9 +295,8 @@ The four-layer Decode gather and row-scatter wrappers write the model's
 persistent graph inputs for compatible callers. Capture and replay are owned
 by the common graph manager.
 
-[engram_hash.py](../hy_v4_flash/engram_hash.py) owns `fused_engram_hashes`;
-[gather_engram_lookback.py](../hy_v4_flash/gather_engram_lookback.py) owns
-`gather_engram_lookback`. The former writes request-local hashes and
+[engram_hash.py](../hy_v4_flash/engram_hash.py) owns both
+`fused_engram_hashes` and `gather_engram_lookback`. The former writes request-local hashes and
 optional RoPE positions, including padding and an optional compact hash copy;
 the latter reuses the common Engram lookback kernel. Inputs and histories have
 contiguous rows, INT32 hash outputs may be capacity slices, and the optional
@@ -315,6 +315,29 @@ and tensor fallbacks. Imported CPU regression
 coverage checks hash boundaries, projection packing, shared storage, reload
 and read-only registration. BF16/INT8 NPU cases live in the corresponding
 `test_hy4_engram_*.py` files. End-to-end performance remains unqualified.
+
+### Implementation organization and shared reuse
+
+The eight HY4 Engram implementation files are consolidated into three:
+
+| Module | Responsibility |
+| --- | --- |
+| `engram_hash.py` | Request history, checkpoint hash rules, optional fused RoPE preparation |
+| `engram_lookup.py` | BF16/FP8/INT8 lookup, public grouped RMSNorm adapters, four-layer graph-buffer writes |
+| `engram_gate.py` | Prefill gates, residuals and fused gate/residual epilogues |
+
+There are no forwarding modules at the five removed paths. All numerical
+functions, public wrapper bodies, launch grids/options and eligibility guards
+are retained. This is a file/entry-point consolidation, not a new numerical
+fusion: the 17 JIT definitions, including device helpers, are unchanged.
+Existing tests continue to exercise each operation independently.
+
+Reuse stays at the common operator boundary: `host_uva_engram_gather`,
+`layer_norm_fwd_npu`, the common Engram lookback/request-index kernels and
+upstream HY4 Decode `gated_update`. DeepSeek model files, public operator
+defaults, dtype/rounding behavior and worker/graph configuration are unchanged.
+HY4's normalized value, learned per-channel residual scales and BF16
+intermediate boundaries prevent substituting the DSV4.1 gate unchanged.
 
 ### Origin, constraints and tests
 
@@ -340,7 +363,8 @@ pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engr
 
 ### Grouped RMSNorm adapter
 
-`engram_lookup_norm.py` contains layout adapters, with no JIT kernel. Inputs
+`engram_lookup.py` contains the layout adapters `fused_lookup_norm` and
+`apply_lookup_norm`; neither adds a JIT kernel. Inputs
 are FP32 `[tokens, heads, width]` gathered rows and gamma `[heads, width]`;
 output is caller-selected BF16/FP32 with the same shape. Decode accepts
 strided `[tokens, heads]` hashes and stages them contiguously; negative hashes
@@ -358,6 +382,52 @@ The shared `layer_norm_fwd_npu` keyword-only options are:
 Nondefault RMS modes disable contraction and graph arithmetic rewrites.
 The default path retains its tile geometry and compiler options. No new
 configuration keys or environment variables select these operator details.
+
+### Consolidation validation on Ascend 950DT
+
+The 2026-12-13 consolidation retains the ASTs of all 32 functions in the eight
+original Engram modules. The existing real-NPU suite passed **93 cases**;
+HY4 CPU regression passed **248 cases and 20 subtests**, and the separate
+public/DeepSeek Engram CPU selection passed **315 cases**. There are no new
+test files or nightly routing entries.
+
+Twenty-four matched old/new operator pairs are bit-exact in eager execution,
+graph execution and replay after changing input values. They cover gates,
+T512/T8192/T16384 gate/residual epilogues, masked/precomputed grouped RMSNorm,
+four-layer buffer writes, lookback and real read-only mapped BF16 tables.
+Both sides use the same card, inputs, libraries and launch options. Timing
+captures ten calls per graph, measures twenty replays per sample and alternates
+old/new order across nine samples. The preserved resident service was idle;
+no model inference load was sent.
+
+| Local operator scenario | Before, microseconds | After, microseconds |
+| --- | ---: | ---: |
+| Four-layer read-only UVA, B8/Q6/H16/D96 | 78.619 | 78.591 |
+| Four-layer read-only UVA, B16/Q6/H16/D96 | 150.801 | 150.796 |
+| Four-layer read-only UVA, B32/Q6/H16/D96 | 289.725 | 289.762 |
+| BF16 gate/residual, T8192/H4/D3072 | 267.847 | 268.785 |
+| BF16 gate/residual, T16384/H4/D3072 | 551.305 | 552.368 |
+
+These observations show steady operator latency parity, not a model ITL or
+throughput improvement. The singleton-column comparison initially failed
+because its byte view retained stride four; a supplemental run uses fresh
+flat comparison buffers and passes, without a production change. Both the
+initial raw result and supplemental result are retained. Full-model accuracy
+and end-to-end performance were not rerun for this file relocation.
+
+A separate integration with #25730 `74ba2f35` and latest #25715 `e02fc9f0`
+passed 151 unique real-NPU cases: 138 passed in the combined run, then the
+13 native-input cases initially skipped by an obsolete RoPE-module presence
+guard passed separately after that guard was aligned. The private integration
+also aligns the native input import to `mrope_factors` and retains the target
+C8 composite implementation. Its CPU selection passed 258 cases and 23
+subtests. This is operator compatibility evidence, not full-model accuracy
+qualification for the published companion heads.
+
+Compile-time geometry, flags, grids and launch options are unchanged. Moving
+JIT definitions can require cached artifacts to be regenerated; cold compile
+and cache restoration were not quantified. Existing startup/capture warms
+the selected variants before steady measurements.
 
 ### Large Prefill epilogue
 

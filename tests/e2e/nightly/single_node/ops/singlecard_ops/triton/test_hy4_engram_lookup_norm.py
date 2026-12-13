@@ -7,7 +7,7 @@ import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.hy_v4_flash import engram_lookup_norm as engram_lookup_norm_ops
+from vllm_ascend.ops.triton.hy_v4_flash import engram_lookup as engram_lookup_ops
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
 
@@ -41,9 +41,9 @@ def test_lookup_norm_matches_reference(kind, tokens):
         # TP-local head columns need not be contiguous.
         strided = torch.empty(tokens, heads * 2, dtype=ids.dtype, device="npu")
         strided[:, ::2] = ids
-        actual_lookup = engram_lookup_norm_ops.fused_lookup_norm(rows, strided[:, ::2], weights, eps, torch.bfloat16)
+        actual_lookup = engram_lookup_ops.fused_lookup_norm(rows, strided[:, ::2], weights, eps, torch.bfloat16)
     else:
         rows.masked_fill_(ids[..., None] < 0, 0)
         inverse = (rows.square().mean(-1, keepdim=True) + eps).rsqrt() if kind == "inverse" else None
-        actual_lookup = engram_lookup_norm_ops.apply_lookup_norm(rows, weights, torch.bfloat16, eps, inverse=inverse)
+        actual_lookup = engram_lookup_ops.apply_lookup_norm(rows, weights, torch.bfloat16, eps, inverse=inverse)
     torch.testing.assert_close(actual_lookup.cpu(), expected_lookup, rtol=2**-6, atol=2**-6)

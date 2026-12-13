@@ -7,7 +7,7 @@ import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.hy_v4_flash import engram_residual as engram_residual_ops
+from vllm_ascend.ops.triton.hy_v4_flash import engram_gate as engram_gate_ops
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
 
@@ -30,7 +30,7 @@ def test_residual_matches_reference(tokens):
     residual = ((expected_gate.float()[..., None] + scales) * ((gamma * value) * inverse[:, None])[:, None]).bfloat16()
     residual.masked_fill_((hashes < 0).all(-1)[:, None, None], 0)
     expected = hidden + residual
-    actual = engram_residual_ops.engram_residual(
+    actual = engram_gate_ops.engram_residual(
         hidden.to("npu"),
         hashes.to("npu"),
         gate,

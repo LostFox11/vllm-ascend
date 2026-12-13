@@ -62,9 +62,7 @@ def test_gated_update_matches_reference(backend, tokens, inactive):
     if backend == "decode":
         actual = gated_update(device_hidden, device_packed.flatten(1), device_hashes, kg, qg, pre, offsets).cpu()
     else:
-        from vllm_ascend.ops.triton.hy_v4_flash.engram_gate import engram_gates
-        from vllm_ascend.ops.triton.hy_v4_flash.engram_gate_residual import engram_gate_residual
-        from vllm_ascend.ops.triton.hy_v4_flash.engram_residual import engram_residual
+        from vllm_ascend.ops.triton.hy_v4_flash.engram_gate import engram_gate_residual, engram_gates, engram_residual
 
         dots = tuple(
             (

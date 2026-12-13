@@ -33,9 +33,11 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
 from vllm_ascend.ops.triton.hy_v4_flash import engram_lookup as engram_lookup_ops
-from vllm_ascend.ops.triton.hy_v4_flash import scatter_engram_rows as scatter_engram_rows_ops
-from vllm_ascend.ops.triton.hy_v4_flash.engram_hash import MAX_FUSED_QUERY_LEN, fused_engram_hashes
-from vllm_ascend.ops.triton.hy_v4_flash.gather_engram_lookback import gather_engram_lookback
+from vllm_ascend.ops.triton.hy_v4_flash.engram_hash import (
+    MAX_FUSED_QUERY_LEN,
+    fused_engram_hashes,
+    gather_engram_lookback,
+)
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 from .attention_backend import flash_metadata_batch
@@ -1024,8 +1026,6 @@ class FlashEngram(nn.Module):
         )
         if use_fused:
             from vllm_ascend.ops.triton.hy_v4_flash import engram_gate as engram_gate_ops
-            from vllm_ascend.ops.triton.hy_v4_flash import engram_gate_residual as engram_gate_residual_ops
-            from vllm_ascend.ops.triton.hy_v4_flash import engram_residual as engram_residual_ops
 
         gamma = (
             self._lookup_gamma
@@ -1056,7 +1056,7 @@ class FlashEngram(nn.Module):
             else _engram_inverse_rms(x, gamma[0], eps, self.use_cann_inverse_rms, layer_name=self.metadata_layer_name)
         )
         if use_lookup_kernel and (inverse is None or (inverse.dtype == torch.float32 and inverse.is_contiguous())):
-            from vllm_ascend.ops.triton.hy_v4_flash.engram_lookup_norm import apply_lookup_norm
+            from vllm_ascend.ops.triton.hy_v4_flash.engram_lookup import apply_lookup_norm
 
             x = apply_lookup_norm(x, gamma, hidden.dtype, eps, inverse=inverse)
         else:
@@ -1119,7 +1119,7 @@ class FlashEngram(nn.Module):
                 if contiguous_value_norm
                 else (value.float().square().mean(-1, keepdim=True) + eps).rsqrt()
             )
-            return engram_gate_residual_ops.engram_gate_residual(
+            return engram_gate_ops.engram_gate_residual(
                 hidden,
                 hashes,
                 dots,
@@ -1142,7 +1142,7 @@ class FlashEngram(nn.Module):
             gate = torch.stack([(g.abs().clamp_min(1e-6).sqrt() * g.sign()).sigmoid() for g in scaled], dim=1)
         if contiguous_value_norm:
             inverse = torch_npu.npu_rms_norm(value.float(), self._pre_gamma, eps)[1]
-            return engram_residual_ops.engram_residual(
+            return engram_gate_ops.engram_residual(
                 hidden,
                 hashes,
                 gate,
@@ -1154,7 +1154,7 @@ class FlashEngram(nn.Module):
         value = value.float()
         if use_fused:
             signal = self._pre_gamma * value * (value.square().mean(-1, keepdim=True) + eps).rsqrt()
-            return engram_residual_ops.engram_residual(hidden, hashes, gate, self._residual_scales, signal)
+            return engram_gate_ops.engram_residual(hidden, hashes, gate, self._residual_scales, signal)
         gamma = self.unified_pre_gamma.float()
         inverse = _engram_inverse_rms(value, gamma, eps, self.use_cann_inverse_rms, layer_name=self.metadata_layer_name)
         signal = gamma * value * inverse
@@ -1165,7 +1165,7 @@ class FlashEngram(nn.Module):
     def _forward_decode(self, hidden, hashes, embedding_rows=None):
         from vllm.models.hy_v4_flash.common.engram_ops import gated_update
 
-        from vllm_ascend.ops.triton.hy_v4_flash.engram_lookup_norm import fused_lookup_norm
+        from vllm_ascend.ops.triton.hy_v4_flash.engram_lookup import fused_lookup_norm
 
         if any(norm.eps is not None for norm in (*self.norm_key, *self.norm_query)):
             return self._forward_prefill(hidden, hashes, embedding_rows)
@@ -1192,7 +1192,7 @@ class FlashEngram(nn.Module):
 
 
 NUM_LAYERS = 4
-scatter_engram_rows = scatter_engram_rows_ops.scatter_engram_rows
+scatter_engram_rows = engram_lookup_ops.scatter_engram_rows
 try_gather_decode_engram_rows = engram_lookup_ops.try_gather_decode_engram_rows
 
 
