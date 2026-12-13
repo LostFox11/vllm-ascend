@@ -1,0 +1,8 @@
+pr: 60
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash on Ascend 950DT with disaggregated Prefill and Decode can process
+      more tokens per second during steady Decode. In a 2P2D test at concurrency 16
+      with 131072 input tokens and 1024 output tokens, mean steady server throughput
+      rose 4.44% and mean AISBench steady throughput rose 0.52%.
