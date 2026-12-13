@@ -173,22 +173,19 @@ directory recursively. Device marks use `get_ascend_device_type()` and
 ### Representative accuracy cases
 
 The suite uses explicit parameter rows instead of multiplying independent
-parameter lists. It has **85 HY4 cases** across the ten existing test files. The selection retains
+parameter lists. It has **85 HY4 cases** across seven operation-aligned test files. The selection retains
 each implementation category and the regression boundaries below; it is not
 a line/branch coverage percentage.
 
 | Test file | Cases | Retained behavior |
 | --- | --- | --- |
-| `test_hy4_engram_lookup.py` | 20 | BF16/FP8/INT8; empty/small/prefill sizes; four-layer strides; row-reuse eligibility and collisions; all four mapping states; group sizes 5/12/16; TP offsets above 2^31; noncontiguous hashes; pointer chunks; in-place outputs and sentinels |
-| `test_hy4_gather_c8_rows.py` | 8 | 64/128-token pages; scales, rotary lanes and padding; contiguous K/V; empty and strided byte fields; partial pages; graph replay with changed tables |
-| `test_hy4_gather_compact_c8.py` | 13 | Empty queries/candidates; B1/B8/B16/B32; 2049/4096/8192/8193 candidates; request-local strided tables; no fused-path fallback; persistent masks and outputs; three graph replays with changed data |
+| `test_hy4_engram_lookup.py` | 28 | BF16/FP8/INT8 lookup; empty/strided hashes and pointer chunks; read-only mappings, TP offsets and output sentinels; grouped RMSNorm and precomputed inverse, Prefill T4096 |
+| `test_hy4_c8_sparse_attention.py` | 24 | Paged/dequantizing and compact reads; empty and B1/B8/B16/B32 inputs; K2049/4096/8192/8193; stable masks and buffers; no fused-path fallback; changed-data graph replay; learned sinks and FP32 softmax reference |
+| `test_hy4_gather_paged_field.py` | 6 | Empty/strided byte fields, raw rows, partial pages and changed-table graph replay |
 | `test_hy4_write_c8_rows.py` | 3 | Singleton/non-unit strides; one/three coordinate axes; invalid slots; byte-exact writes |
 | `test_hy4_engram_hash.py` | 4 | Mixed empty/partial requests; B8/B16/B32; RoPE on/off; eager and graph replay; padding and persistent buffer identity |
 | `test_hy4_select_indexpool.py` | 6 | BF16/FP8 B1/B16/B32; independent TopK reference; partial-group tails; per-request policy |
-| `test_hy4_c8_sparse_attention.py` | 9 | B1/B16/B32, learned sink, fully masked rows, FP32 softmax reference; window/sparse lengths and indices, strided INT64 inputs, K8192 and changed-visibility graph replay |
-| `test_hy4_engram_lookup_norm.py` | 8 | Grouped RMSNorm, empty and strided hashes, precomputed inverse and Prefill T4096 |
-| `test_hy4_engram_norm_dot_gate.py` | 11 | Upstream Decode update and CANN Prefill composition; learned scales and inactive rows; large-block fused epilogue at T4097/8192/16384 is bit-exact to the prior GPU composition |
-| `test_hy4_engram_residual.py` | 3 | BF16 residual rounding, normalization and inactive-row masking |
+| `test_hy4_engram_gate.py` | 14 | Upstream Decode gated update; CANN Prefill composition; learned scales, BF16 residual rounding and inactive rows; large-block fused epilogue at T4097/8192/16384 matches the prior composition exactly |
 
 Index/hash/mask and copied-byte results require exact equality. Compact C8
 values round the FP32 reference once to BF16 and then require exact equality.
@@ -223,5 +220,5 @@ CUDAGraph statistics reported FULL mode on both Decode ranks. These
 functional checks, CPU tests and the
 source-copy audit do not qualify dataset accuracy or performance.
 
-`test_hy4_engram_residual.py` retains three independent Prefill residual cases,
+`test_hy4_engram_gate.py` retains the three independent Prefill residual cases,
 including the optional precomputed inverse.
