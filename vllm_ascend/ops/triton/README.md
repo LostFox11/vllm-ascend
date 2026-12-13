@@ -202,7 +202,7 @@ formats; they do not introduce dispatch or numerical alternatives.
 | [hy_v4_flash/encode_indexpool_fp8.py](hy_v4_flash/encode_indexpool_fp8.py) | IndexPool Hadamard/E4M3 encoders, precise Prefill rounding and Decode query packing; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/engram_gate.py](hy_v4_flash/engram_gate.py) | HY4 Engram gate, residual and fused epilogues; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/engram_hash.py](hy_v4_flash/engram_hash.py) | Request-local hashes/positions and the common lookback adapter; [operator contract](docs/engram.md#hy4-flash-adapter). |
-| [hy_v4_flash/engram_lookup.py](hy_v4_flash/engram_lookup.py) | Mapped lookup and common grouped-RMSNorm adapters; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/engram_lookup.py](hy_v4_flash/engram_lookup.py) | Isolated mapped lookup and grouped-RMSNorm adapters; [operator contract](docs/engram.md#hy4-flash-adapter). |
 | [hy_v4_flash/gate_dynamic_mx_quant.py](hy_v4_flash/gate_dynamic_mx_quant.py) | HY4 gate dynamic mx quant; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/gather_paged_field.py](hy_v4_flash/gather_paged_field.py) | Paged byte/word fields, raw C8 rows and contiguous ranges through one copy kernel; [operator contract](docs/hy4_flash_cache.md). |
 | [hy_v4_flash/indexpool_cache.py](hy_v4_flash/indexpool_cache.py) | IndexPool shared addressing, history/group preparation, transferable keys and local scoring pages; [operator contract](docs/hy4_flash_cache.md). |

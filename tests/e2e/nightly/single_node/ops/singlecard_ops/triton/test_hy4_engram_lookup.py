@@ -272,3 +272,36 @@ def test_lookup_norm_matches_reference(kind, tokens):
         inverse = (rows.square().mean(-1, keepdim=True) + eps).rsqrt() if kind == "inverse" else None
         actual_lookup = engram_lookup_ops.apply_lookup_norm(rows, weights, torch.bfloat16, eps, inverse=inverse)
     torch.testing.assert_close(actual_lookup.cpu(), expected_lookup, rtol=2**-6, atol=2**-6)
+
+
+@pytest.mark.parametrize("mode,precomputed", [("rsqrt", False), ("corrected_reciprocal", False), ("rsqrt", True)])
+@torch.inference_mode()
+def test_grouped_rms_mask_and_optional_inverse(mode, precomputed):
+    torch.manual_seed(1024)
+    tokens, groups, width = 67, 3, 96
+    x = torch.randn(tokens, groups, width, device="npu")
+    gamma = torch.rand(groups, width, device="npu") + 0.5
+    hashes = torch.ones(tokens, groups, dtype=torch.int32, device="npu")
+    hashes[:, ::2] = -1
+    clean = x.masked_fill(hashes[..., None] < 0, 0)
+    eps = torch.finfo(torch.float32).eps
+    inverse = (clean.square().mean(-1) + eps).rsqrt()
+    expected = ((clean * inverse[..., None]) * gamma).bfloat16()
+    out = torch.empty_like(x, dtype=torch.bfloat16)
+    actual, mean, rstd = engram_lookup_ops.layer_norm_fwd_npu(
+        x.flatten(1),
+        gamma.flatten(),
+        None,
+        eps,
+        out=out.flatten(1),
+        group_size=width,
+        is_rms_norm=True,
+        row_mask=hashes,
+        inverse=inverse if precomputed else None,
+        rstd_mode=mode,
+        return_rstd=False,
+    )
+    assert mean is None and rstd is None
+    assert actual.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(out, expected, rtol=2**-6, atol=2**-6)
+    assert torch.count_nonzero(out[:, ::2]) == 0

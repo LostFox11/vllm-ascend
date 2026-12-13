@@ -273,16 +273,16 @@ The wrapper accepts a contiguous FP32 output buffer without allocating a
 second output. Strided hash columns are packed before the launch; table
 row offsets retain 64-bit arithmetic across pointer chunks.
 
-The generic chunked read delegates to the shared
-[`host_uva_engram_gather`](../engram_lookup.py) wrapper. Its kernel is also
-used by DeepSeek's existing host-UVA entry. Optional compile-time row-FP8,
+The generic chunked read uses the HY4-local `host_uva_engram_gather` in
+[`hy_v4_flash/engram_lookup.py`](../hy_v4_flash/engram_lookup.py). Row-FP8,
 clamped-ID and padded-width modes retain HY4's BF16 row scales, non-power-of-two
-widths and FP32 outputs. Default DeepSeek launches retain group-32 scales,
-shard masking, row offsets and BF16 outputs. Neither model's lookup is changed
-to a CPU lookup or a sequence of separate gather/dequantization operations.
+widths and FP32 outputs. Its kernel is isolated from DeepSeek's host-UVA entry:
+shared `ops/triton/engram_lookup.py` is byte-identical to main, including its
+fixed BF16 rounding even when a caller provides an FP32 destination.
+Neither lookup becomes a CPU lookup or separate gather/dequantization sequence.
 HY4's four-layer BF16, tiled BF16 and adaptive row-reuse kernels remain intact.
 
-Lookup normalization delegates to `layer_norm_fwd_npu` with per-head gamma,
+Lookup normalization delegates to the HY4-local `layer_norm_fwd_npu` with per-head gamma,
 invalid-hash masks, optional precomputed inverse RMS and explicit reciprocal
 rounding. Other callers retain the public operator's existing defaults.
 The upstream `gated_update` consumes Decode key/value projections and learned
@@ -323,7 +323,7 @@ The eight HY4 Engram implementation files are consolidated into three:
 | Module | Responsibility |
 | --- | --- |
 | `engram_hash.py` | Request history, checkpoint hash rules, optional fused RoPE preparation |
-| `engram_lookup.py` | BF16/FP8/INT8 lookup, public grouped RMSNorm adapters, four-layer graph-buffer writes |
+| `engram_lookup.py` | BF16/FP8/INT8 lookup, isolated grouped RMSNorm adapters, four-layer graph-buffer writes |
 | `engram_gate.py` | Prefill gates, residuals and fused gate/residual epilogues |
 
 There are no forwarding modules at the five removed paths. All numerical
@@ -332,10 +332,12 @@ are retained. This is a file/entry-point consolidation, not a new numerical
 fusion: the 17 JIT definitions, including device helpers, are unchanged.
 Existing tests continue to exercise each operation independently.
 
-Reuse stays at the common operator boundary: `host_uva_engram_gather`,
-`layer_norm_fwd_npu`, the common Engram lookback/request-index kernels and
-upstream HY4 Decode `gated_update`. DeepSeek model files, public operator
-defaults, dtype/rounding behavior and worker/graph configuration are unchanged.
+The common Engram lookback/request-index kernels, E8M0 decoder and upstream
+HY4 Decode `gated_update` remain reused. HY4 mapped lookup and normalization
+now own separate entry points and kernels in this same module. Both shared
+`engram_lookup.py` and `layernorm_gated.py` match main byte-for-byte; legacy
+signatures, JIT source/dependencies, rounding and launches are retained.
+DeepSeek model files and worker/graph configuration are unchanged.
 HY4's normalized value, learned per-channel residual scales and BF16
 intermediate boundaries prevent substituting the DSV4.1 gate unchanged.
 
@@ -364,23 +366,27 @@ pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engr
 ### Grouped RMSNorm adapter
 
 `engram_lookup.py` contains the layout adapters `fused_lookup_norm` and
-`apply_lookup_norm`; neither adds a JIT kernel. Inputs
+`apply_lookup_norm`, backed by an isolated normalization specialization. Inputs
 are FP32 `[tokens, heads, width]` gathered rows and gamma `[heads, width]`;
 output is caller-selected BF16/FP32 with the same shape. Decode accepts
 strided `[tokens, heads]` hashes and stages them contiguously; negative hashes
 zero the row before normalization. Prefill rows are already masked.
 
-The shared `layer_norm_fwd_npu` keyword-only options are:
+The HY4-local `layer_norm_fwd_npu` keyword-only options are:
 
 | Option | Contract |
 | --- | --- |
 | `row_mask` | Optional contiguous integer `[tokens, groups]`; negative entries zero inputs. RMSNorm only. |
 | `inverse` | Optional contiguous FP32 `[tokens, groups]` inverse RMS, consumed without recomputing statistics. RMSNorm only. |
 | `rstd_mode` | `reciprocal` (unchanged default), `rsqrt`, or `corrected_reciprocal` (sqrt followed by an FMA-corrected reciprocal). |
-| `return_rstd` | Defaults to true. False avoids allocating/writing unused inverse statistics. |
+| `return_rstd` | Defaults to true for this local adapter. False avoids allocating/writing unused inverse statistics. |
 
 Nondefault RMS modes disable contraction and graph arithmetic rewrites.
-The default path retains its tile geometry and compiler options. No new
+The legacy public operator is unchanged and does not accept these HY4-only
+keywords. The isolated implementations retain the qualified arithmetic,
+launch geometry, compiler options and output allocation expressions. Moving
+HY4 kernels changes their JIT source keys; no startup improvement is claimed.
+No new
 configuration keys or environment variables select these operator details.
 
 ### Consolidation validation on Ascend 950DT
@@ -440,3 +446,29 @@ rounding boundaries do not change. Other shapes retain their existing paths.
 The T4097/8192/16384 numerical cases compare against the prior GPU composition
 exactly, including inactive rows. Operator timing excludes the unchanged
 inverse calculation; it does not establish a model-throughput improvement.
+
+### Isolation from legacy public kernels
+
+The HY4 specializations live in this existing module. The two shared files
+`ops/triton/engram_lookup.py` and `ops/triton/layernorm_gated.py` match main
+byte-for-byte. Old callers keep their original signatures, BF16 intermediate
+rounding, allocation/launch rules and JIT source keys. In particular, the
+legacy INT8 lookup still rounds through BF16 when its destination is FP32.
+HY4 alone uses the isolated FP32 output and strict RMSNorm modes.
+
+The five relocated functions retain their ASTs, and all sixteen pre-existing
+functions in the HY4 lookup module also retain theirs. No new implementation
+file or configuration key is added. Two local JIT definitions replace the
+shared extensions, so HY4 has 69 definitions over 19 implementation modules;
+this trades a little duplication for isolation. The shared E8M0 decoder and
+Engram input/history helpers remain reused without changing their source.
+
+On Ascend 950DT/CANN9.3, 101 native cases passed, including original public
+LayerNorm/gated RMSNorm, BF16/INT8/MXFP8 lookup and FP32-destination legacy
+rounding. Thirty-three paired operator checks match byte-for-byte in eager,
+graph execution and changed-input replay: twelve legacy pairs against main,
+and twenty-one HY4 pairs against the preceding implementation. Legacy JIT
+keys match main. HY4's relocated kernels have new keys; first dispatch was
+recorded separately, but cache-empty compilation and full-model startup were
+not measured. No full-model accuracy or ITL result is attributed to this
+isolation step. Existing hardware and shape coverage limits still apply.

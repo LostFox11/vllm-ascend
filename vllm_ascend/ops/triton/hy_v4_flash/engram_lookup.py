@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""HY4 Engram row lookup, shared RMSNorm adapters and persistent-buffer writes."""
+"""Isolated HY4 Engram lookup, normalization and persistent-buffer writes."""
 
 from __future__ import annotations
 
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.engram_lookup import host_uva_engram_gather
-from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
+from vllm_ascend.ops.triton.engram_lookup import _decode_e8m0
+from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 # HY4 uses per-row FP8 scales and also supports batched reads from a contiguous BF16 mapping.
 _ENGRAM_REUSE_PLAN_ROWS = 128
@@ -598,3 +598,377 @@ def scatter_engram_rows(source, outputs):
             256,
         )
     return True
+
+
+# HY4 has different output/rounding contracts from the shared Engram kernels.
+# Keep these specializations local so legacy kernels and their cache keys stay intact.
+@triton.jit
+def _engram_host_uva_gather_dequant_kernel(
+    codes_ptrs,
+    scales_ptrs,
+    ids,
+    output,
+    rows,
+    vocab_start,
+    vocab_end,
+    ids_stride_t,
+    CHUNK: tl.constexpr,
+    ROW_OFFSET: tl.constexpr,
+    WIDTH: tl.constexpr,
+    GROUP: tl.constexpr,
+    HEAD_START: tl.constexpr,
+    LOCAL_HEADS: tl.constexpr,
+    PAD_HEADS: tl.constexpr,
+    QUANTIZED: tl.constexpr,
+    MXFP8: tl.constexpr,
+    ROW_FP8: tl.constexpr = False,
+    CLAMP_IDS: tl.constexpr = False,
+    BLOCK_WIDTH: tl.constexpr = 0,
+    MASK_SHARD: tl.constexpr = True,
+    CHECK_ROWS: tl.constexpr = True,
+):
+    row = tl.program_id(0)
+    if not CHECK_ROWS or row < rows:
+        token = row // LOCAL_HEADS
+        head_local = row % LOCAL_HEADS
+        index = tl.load(ids + token * ids_stride_t + HEAD_START + head_local).to(tl.int64)
+        owned = (index >= vocab_start) & (index < vocab_end)
+        if CLAMP_IDS:
+            local_row = tl.minimum(tl.maximum(index - vocab_start, 0), vocab_end - vocab_start - 1) + ROW_OFFSET
+        else:
+            local_row = tl.where(owned, index - vocab_start, 0) + ROW_OFFSET
+        if not MASK_SHARD:
+            owned = index >= 0
+        chunk = local_row // CHUNK
+        local = local_row % CHUNK
+        if ROW_FP8:
+            codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.uint8))
+        elif MXFP8:
+            codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.float8e4nv))
+        elif QUANTIZED:
+            codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.int8))
+        else:
+            codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.bfloat16))
+        col = tl.arange(0, BLOCK_WIDTH if BLOCK_WIDTH else WIDTH)
+        if ROW_FP8:
+            bits = tl.load(codes + local * WIDTH + col, col < WIDTH, other=0)
+            value = bits.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            value = tl.where((bits & 127) == 127, float("nan"), value)
+            scales = tl.load(scales_ptrs + chunk).to(tl.pointer_type(tl.bfloat16))
+            value *= tl.load(scales + local).to(tl.float32)
+        elif BLOCK_WIDTH:
+            value = tl.load(codes + local * WIDTH + col, col < WIDTH, other=0).to(tl.float32)
+        else:
+            # Preserve the existing native-MXFP8 load: an integer `other=0`
+            # cannot be cast to an FP8 element by the Ascend Triton frontend.
+            value = tl.load(codes + local * WIDTH + col).to(tl.float32)
+        if QUANTIZED and not ROW_FP8:
+            if MXFP8:
+                scales = tl.load(scales_ptrs + chunk).to(tl.pointer_type(tl.uint8))
+            else:
+                scales = tl.load(scales_ptrs + chunk).to(tl.pointer_type(tl.float32))
+            if MXFP8:
+                # Read and decode each group scale once, then broadcast to
+                # its values instead of gathering WIDTH repeated bytes.
+                groups = tl.arange(0, WIDTH // GROUP)
+                scale = tl.load(scales + local * (WIDTH // GROUP) + groups)
+                scale = _decode_e8m0(scale)
+                value = tl.reshape(value, (WIDTH // GROUP, GROUP)) * scale[:, None]
+                value = tl.reshape(value, (WIDTH,))
+            else:
+                if BLOCK_WIDTH:
+                    scale = tl.load(scales + local * (WIDTH // GROUP) + col // GROUP, col < WIDTH, other=0)
+                else:
+                    scale = tl.load(scales + local * (WIDTH // GROUP) + col // GROUP)
+                value = value * scale
+        result = value.to(output.dtype.element_ty)
+        output_row = row if PAD_HEADS == LOCAL_HEADS else token * PAD_HEADS + head_local
+        if BLOCK_WIDTH:
+            tl.store(output + output_row * WIDTH + col, tl.where(owned, result, tl.zeros_like(result)), col < WIDTH)
+        else:
+            tl.store(output + output_row * WIDTH + col, tl.where(owned, result, tl.zeros_like(result)))
+
+
+def host_uva_engram_gather(
+    codes_ptrs,
+    scales_ptrs,
+    ids,
+    output,
+    *,
+    chunk_rows,
+    vocab_start,
+    vocab_end,
+    head_start,
+    local_heads,
+    group_size=32,
+    row_fp8=False,
+    clamp_ids=False,
+    mask_shard=True,
+):
+    """Gather chunked BF16/INT8 or per-row FP8 mappings into caller-owned rows.
+
+    Output is contiguous [tokens, padded_heads, width], BF16 or FP32. INT8
+    scales are FP32 per group; row_fp8 uses BF16 per-row scales. By default
+    IDs outside this shard are zero. clamp_ids clamps reads to the owned
+    range; mask_shard=False retains nonnegative out-of-shard IDs as well.
+    Both mappings must outlive graph replay.
+    """
+    if row_fp8 and scales_ptrs is None:
+        raise ValueError("Per-row FP8 gather requires mapped BF16 scales")
+    rows = ids.shape[0] * local_heads
+    if rows:
+        init_device_properties_triton()
+        _engram_host_uva_gather_dequant_kernel[(rows,)](
+            codes_ptrs,
+            scales_ptrs,
+            ids,
+            output,
+            rows,
+            vocab_start,
+            vocab_end,
+            ids.stride(0),
+            CHUNK=chunk_rows,
+            ROW_OFFSET=0,
+            WIDTH=output.shape[-1],
+            GROUP=group_size,
+            HEAD_START=head_start,
+            LOCAL_HEADS=local_heads,
+            PAD_HEADS=output.shape[1],
+            QUANTIZED=scales_ptrs is not None,
+            MXFP8=False,
+            ROW_FP8=row_fp8,
+            CLAMP_IDS=clamp_ids,
+            BLOCK_WIDTH=triton.next_power_of_2(output.shape[-1]),
+            MASK_SHARD=mask_shard,
+            CHECK_ROWS=False,
+            num_warps=4,
+        )
+    return output
+
+
+# Adapted from fla/modules/layernorm_gated.py, Copyright (c) 2024, Tri Dao.
+# Retain the qualified arithmetic, launch choices and optional RMS statistics.
+_ACTIVATION_SWISH = 0
+_ACTIVATION_SIGMOID = 1
+
+
+def _activation_id(activation: str) -> int:
+    if activation in ("swish", "silu"):
+        return _ACTIVATION_SWISH
+    if activation == "sigmoid":
+        return _ACTIVATION_SIGMOID
+    raise ValueError(f"Unsupported activation: {activation}")
+
+
+@triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
+@triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
+@triton.heuristics({"HAS_ROW_MASK": lambda args: args["RowMask"] is not None})
+@triton.heuristics({"HAS_INVERSE": lambda args: args["Inverse"] is not None})
+@triton.jit(do_not_specialize=["stride_x_row", "stride_y_row", "stride_z_row", "M", "N", "eps"])
+def _layer_norm_fwd_1pass_kernel_npu(
+    X,  # pointer to the input
+    Y,  # pointer to the output
+    W,  # pointer to the weights
+    B,  # pointer to the biases
+    Z,  # pointer to the other branch
+    Mean,  # pointer to the mean
+    Rstd,  # pointer to the 1/std
+    stride_x_row,  # how much to increase the pointer when moving by 1 row
+    stride_y_row,
+    stride_z_row,
+    M,  # number of rows in X
+    N,  # number of columns in X
+    eps,  # epsilon to avoid division by zero
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    HAS_Z: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
+    IS_RMS_NORM: tl.constexpr,
+    ACTIVATION: tl.constexpr,
+    RowMask=None,
+    Inverse=None,
+    GROUPS: tl.constexpr = 1,
+    HAS_ROW_MASK: tl.constexpr = False,
+    HAS_INVERSE: tl.constexpr = False,
+    RSTD_MODE: tl.constexpr = 0,
+    RMS_WIDTH: tl.constexpr = 0,
+):
+    # Map the program id to the row of X and Y it should compute.
+    pid_m = tl.program_id(0)
+    group = tl.program_id(1)
+    if not IS_RMS_NORM:
+        Mean += group * M
+    if Rstd is not None:
+        Rstd += group * M
+    W += group * N
+    if HAS_BIAS:
+        B += group * N
+
+    # Compute row indices for this program
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.arange(0, BLOCK_N)
+
+    # Mask for valid rows and cols
+    row_mask = rows < M
+    col_mask = cols < N
+
+    # Load weight once (broadcasted over rows)
+    w = tl.load(W + cols, mask=col_mask).to(tl.float32)
+    if HAS_BIAS:
+        b = tl.load(B + cols, mask=col_mask).to(tl.float32)
+
+    # Load X: shape [BLOCK_M, BLOCK_N]
+    x_ptrs = X + rows[:, None] * stride_x_row + cols[None, :] + group * N
+    x = tl.load(x_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
+    if HAS_ROW_MASK:
+        live = tl.load(RowMask + rows * GROUPS + group, row_mask, other=-1) >= 0
+        x = tl.where(live[:, None], x, 0.0)
+
+    # Load Z if needed
+    if HAS_Z:
+        z_ptrs = Z + rows[:, None] * stride_z_row + cols[None, :] + group * N
+        z = tl.load(z_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
+        if not NORM_BEFORE_GATE:
+            if ACTIVATION == 0:
+                x *= z * tl.sigmoid(z)
+            else:
+                x *= tl.sigmoid(z)
+
+    # Compute statistics per row
+    if not IS_RMS_NORM:
+        mean = tl.sum(x, axis=1) / N  # [BLOCK_M]
+        xbar = tl.where(col_mask[None, :], x - mean[:, None], 0.0)
+        var = tl.sum(xbar * xbar, axis=1) / N
+        tl.store(Mean + rows, mean, mask=row_mask)
+    else:
+        xbar = tl.where(col_mask[None, :], x, 0.0)
+        if RMS_WIDTH:
+            var = tl.sum(xbar * xbar, axis=1) * (1.0 / RMS_WIDTH)
+        else:
+            var = tl.sum(xbar * xbar, axis=1) / N
+
+    if HAS_INVERSE:
+        rstd = tl.load(Inverse + rows * GROUPS + group, row_mask, other=0)
+    elif RSTD_MODE == 1:
+        rstd = tl.rsqrt(var + eps)
+    else:
+        root = tl.sqrt(var + eps)
+        rstd = 1.0 / root  # [BLOCK_M]
+        if RSTD_MODE == 2:
+            rstd = tl.fma(rstd, tl.fma(-root, rstd, 1.0), rstd)
+    if Rstd is not None:
+        tl.store(Rstd + rows, rstd, mask=row_mask)
+
+    # Normalize
+    if not IS_RMS_NORM:
+        x_hat = (x - mean[:, None]) * rstd[:, None]
+    else:
+        x_hat = x * rstd[:, None]
+
+    y = x_hat * w[None, :]
+    if HAS_BIAS:
+        y += b[None, :]
+
+    # Post-gate
+    if HAS_Z and NORM_BEFORE_GATE:
+        if ACTIVATION == 0:
+            y *= z * tl.sigmoid(z)
+        else:
+            y *= tl.sigmoid(z)
+
+    # Store output
+    y_ptrs = Y + rows[:, None] * stride_y_row + cols[None, :] + group * N
+    tl.store(y_ptrs, y, mask=row_mask[:, None] & col_mask[None, :])
+
+
+def layer_norm_fwd_npu(
+    x,
+    weight,
+    bias,
+    eps,
+    z=None,
+    out=None,
+    group_size=None,
+    norm_before_gate=True,
+    is_rms_norm=False,
+    activation: str = "swish",
+    *,
+    row_mask=None,
+    inverse=None,
+    rstd_mode: str = "reciprocal",
+    return_rstd: bool = True,
+):
+    M, N = x.shape
+    if group_size is None:
+        group_size = N
+    assert N % group_size == 0
+    ngroups = N // group_size
+    modes = {"reciprocal": 0, "rsqrt": 1, "corrected_reciprocal": 2}
+    if rstd_mode not in modes:
+        raise ValueError(f"Unsupported reciprocal standard deviation: {rstd_mode}")
+    if row_mask is not None or inverse is not None:
+        assert is_rms_norm
+        for tensor in (row_mask, inverse):
+            if tensor is not None:
+                assert tensor.shape == (M, ngroups) and tensor.is_contiguous()
+
+    assert x.stride(-1) == 1
+    if z is not None:
+        assert z.stride(-1) == 1
+        assert z.shape == (M, N)
+    assert weight.shape == (N,)
+    assert weight.stride(-1) == 1
+    if bias is not None:
+        assert bias.stride(-1) == 1
+        assert bias.shape == (N,)
+    # allocate output
+    if out is not None:
+        assert out.shape == x.shape
+    else:
+        out = torch.empty_like(x)
+    assert out.stride(-1) == 1
+    mean = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device) if not is_rms_norm else None
+    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device) if return_rstd else None
+
+    MAX_FUSED_SIZE = 65536 // x.element_size()
+    BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
+    if group_size > BLOCK_N:
+        raise RuntimeError(f"layer_norm_fwd_npu: Feature dim too large, got {group_size}, max supported is {BLOCK_N}.")
+
+    # Choose BLOCK_M: e.g., 16, 32, 64 — depends on NPU vector core capacity
+    BLOCK_M = 64  # Tune this based on your NPU's register/shared memory
+    strict_rms = rstd_mode != "reciprocal" or inverse is not None or row_mask is not None
+    if strict_rms:
+        BLOCK_M = min(BLOCK_M, triton.next_power_of_2(max(M, 1)))
+
+    # Now grid is (num blocks over M, num groups)
+    grid = (triton.cdiv(M, BLOCK_M), ngroups)
+    _layer_norm_fwd_1pass_kernel_npu[grid](
+        x,
+        out,
+        weight,
+        bias,
+        z,
+        mean,
+        rstd,
+        x.stride(0),
+        out.stride(0),
+        z.stride(0) if z is not None else 0,
+        M,
+        group_size,
+        eps,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        NORM_BEFORE_GATE=norm_before_gate,
+        IS_RMS_NORM=is_rms_norm,
+        ACTIVATION=_activation_id(activation),
+        RowMask=row_mask,
+        Inverse=inverse,
+        GROUPS=ngroups,
+        RSTD_MODE=modes[rstd_mode],
+        RMS_WIDTH=group_size if strict_rms else 0,
+        **({"enable_fp_fusion": False, "enable_graph_optimize": False} if strict_rms else {}),
+        # Remove multibuffer if not needed
+    )
+    return out, mean, rstd

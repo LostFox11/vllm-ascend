@@ -10,8 +10,16 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 
 @pytest.mark.parametrize("row_offset", [0, 3])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int8, torch.float8_e4m3fn])
-def test_engram_chunk_offset(row_offset, dtype):
+@pytest.mark.parametrize(
+    "dtype,output_dtype",
+    [
+        (torch.bfloat16, torch.bfloat16),
+        (torch.int8, torch.bfloat16),
+        (torch.float8_e4m3fn, torch.bfloat16),
+        (torch.int8, torch.float32),
+    ],
+)
+def test_engram_chunk_offset(row_offset, dtype, output_dtype):
     quantized = dtype != torch.bfloat16
     mxfp8 = dtype == torch.float8_e4m3fn
     # Four-row chunks make an unaligned slice cross several chunk boundaries.
@@ -38,7 +46,7 @@ def test_engram_chunk_offset(row_offset, dtype):
         scales = [torch.full_like(x, 128, dtype=torch.uint8) for x in scales]
     scale_ptrs = torch.tensor([x.data_ptr() for x in scales], dtype=torch.int64, device="npu")
     ids = torch.tensor([[9, 10, 11, 13, 14, 16, 17]], dtype=torch.int64, device="npu")
-    out = torch.empty((ids.numel(), width), dtype=torch.bfloat16, device="npu")
+    out = torch.empty((ids.numel(), width), dtype=output_dtype, device="npu")
     init_device_properties_triton()
     _engram_host_uva_gather_dequant_kernel[(ids.numel(),)](
         ptrs,
@@ -73,4 +81,4 @@ def test_engram_chunk_offset(row_offset, dtype):
         expected.append(value.bfloat16().cpu())
     zero = torch.zeros(width, dtype=torch.bfloat16)
     expected = torch.stack([zero, *expected, zero])
-    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(out.cpu(), expected.to(output_dtype), rtol=0, atol=0)
