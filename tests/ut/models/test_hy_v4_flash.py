@@ -46,10 +46,11 @@ from vllm_ascend.models.hy_v4_flash.model import (
 )
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
-from vllm_ascend.ops.triton.hy_v4_flash import cache as cache_ops
+from vllm_ascend.ops.triton.hy_v4_flash import gather_compact_c8 as gather_compact_c8_ops
+from vllm_ascend.ops.triton.hy_v4_flash import write_c8_rows as write_c8_rows_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import mla_context
-from vllm_ascend.ops.triton.hy_v4_flash.cache import PackedC8KV, compact_kv_rows
-from vllm_ascend.ops.triton.hy_v4_flash.rope import pack_rope_inputs
+from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV, compact_kv_rows
+from vllm_ascend.ops.triton.hy_v4_flash.pack_rope_inputs import pack_rope_inputs
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.registry import get_scheme_class
 
@@ -514,7 +515,7 @@ def test_packed_c8_fallback_gathers_strided_rows_and_zeroes_padding():
     cache = torch.zeros(4, payload.shape[1] * 2, dtype=torch.uint8)[:, ::2]
     cache.copy_(payload)
     selected = torch.tensor([[-1, 3, 3, 0], [-1, -1, -1, -1]])
-    rows = cache_ops.gather_compact_c8_packed_rows(cache, torch.tensor([1, 0]), 2, selected)
+    rows = gather_compact_c8_ops.gather_compact_c8_packed_rows(cache, torch.tensor([1, 0]), 2, selected)
     expected = torch.zeros_like(rows.values)
     expected[0, :3] = torch.cat((latent * 0.5, rope.float()), dim=1)[[1, 1, 2]].bfloat16()
     torch.testing.assert_close(rows.values, expected, rtol=0, atol=0)
@@ -527,7 +528,7 @@ def test_packed_c8_rejects_invalid_output_without_launching():
     selected = torch.zeros(1, 8, dtype=torch.int32)
     output = (torch.empty(1, 8, 576, dtype=torch.float64), torch.empty(1, 1, 1, 8, dtype=torch.bool))
     with pytest.raises(ValueError, match="contiguous BF16 KV"):
-        cache_ops.gather_compact_c8_packed_rows(cache, table, 64, selected, output=output)
+        gather_compact_c8_ops.gather_compact_c8_packed_rows(cache, table, 64, selected, output=output)
 
 
 def test_rope_cpu_inputs_select_original_cat_path():
@@ -575,7 +576,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
 @pytest.mark.parametrize("quantized,ratio,budget", [(False, 4, 511), (True, 4, 511), (True, 8, 255)])
 def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, batch, quantized, ratio, budget):
     """Keep batched selection at validated sizes and preserve every request's output order."""
-    from vllm_ascend.ops.triton.hy_v4_flash import indexpool_ops
+    from vllm_ascend.ops.triton.hy_v4_flash import select_indexpool as select_indexpool_ops
 
     queries = 6
     rows = torch.arange(batch * queries).view(-1, 1)
@@ -670,9 +671,9 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
     monkeypatch.setattr(attention_backend, "_update_decode_pool_batched", update_pool)
     monkeypatch.setattr(attention_backend, "_update_decode_pool", update_one)
     monkeypatch.setattr(attention_backend, "_compact_c8_context", compact)
-    monkeypatch.setattr(indexpool_ops, "select_pages", select)
+    monkeypatch.setattr(select_indexpool_ops, "select_pages", select)
     monkeypatch.setattr(attention_backend, "sparse_candidates", select_generic)
-    monkeypatch.setattr(indexpool_ops, "prepare_paged_indexpool_selection", lambda *a, **kw: paged_state)
+    monkeypatch.setattr(select_indexpool_ops, "prepare_paged_indexpool_selection", lambda *a, **kw: paged_state)
     monkeypatch.setattr(attention_backend, "_read_decode_pool", lambda layer, cache, table, *args: table)
     monkeypatch.setattr(attention_backend, "prepare_indexpool_selection", lambda *args: None)
     monkeypatch.setattr(attention_backend, "native_indexpool_select", select_one)
@@ -734,7 +735,7 @@ def test_batched_indexpool_encoding_preserves_scalar_page_write_order(monkeypatc
 def test_paged_selection_metadata_preserves_padded_query_window(monkeypatch, batch, quantized):
     ops = SimpleNamespace()
 
-    from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import prepare_paged_indexpool_selection
+    from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import prepare_paged_indexpool_selection
 
     visible = torch.arange(4090, 4096).expand(batch, -1).clone()
     visible[-1, -2:] = -1
@@ -845,7 +846,7 @@ def test_packed_cache_writes_preserve_index_state_and_reserved_row(dtype, axes):
         row = torch.cat(parts)
         expected[slot].zero_()
         expected[slot].view(torch.uint8)[: row.numel()] = row
-    cache_ops.write_packed_cache_rows(cache, slots, payload, keys, positions)
+    write_c8_rows_ops.write_packed_cache_rows(cache, slots, payload, keys, positions)
     assert torch.equal(cache.view(torch.uint8), expected.view(torch.uint8))
 
 

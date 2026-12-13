@@ -46,14 +46,21 @@ from vllm_ascend.models.hy_v4_flash.config import (
     uses_prefill_ops,
 )
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
-from vllm_ascend.ops.triton.hy_v4_flash import indexpool_ops
-from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
+from vllm_ascend.ops.triton.hy_v4_flash import build_indexpool_candidates as build_indexpool_candidates_ops
+from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as encode_indexpool_fp8_ops
+from vllm_ascend.ops.triton.hy_v4_flash import indexpool_geometry as indexpool_geometry_ops
+from vllm_ascend.ops.triton.hy_v4_flash import pool_norm as pool_norm_ops
+from vllm_ascend.ops.triton.hy_v4_flash import pool_with_inverse_norm as pool_with_inverse_norm_ops
+from vllm_ascend.ops.triton.hy_v4_flash import round_prefill_fp8_rows as round_prefill_fp8_rows_ops
+from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     ACL_FORMAT_ND,
     BF16_QUERY_PROJECTION_LAYER,
     MAX_FUSED_C8_READ_ROWS,
     MAX_FUSED_C8_WRITE_TOKENS,
     MAX_FUSED_INDEXPOOL_ROWS,
     POSITION_LANES,
+)
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     _head_bmm,
     is_decode_batch,
     is_prefill_batch,
@@ -63,16 +70,12 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     native_rms_norm,
     reuse_prefill_metadata,
 )
-from vllm_ascend.ops.triton.hy_v4_flash.cache import (
-    PackedC8KV,
-    cache_slots,
-    dequantize_c8_rows,
-    gather_paged_field,
-    supports_paged_cache_copy,
-    write_packed_cache_rows,
-)
-from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import BUDGET, INDEX_DIM, RATIO
-from vllm_ascend.ops.triton.hy_v4_flash.rope import apply_indexpool_rope_factors, make_indexpool_rope_factors
+from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV, cache_slots, dequantize_c8_rows
+from vllm_ascend.ops.triton.hy_v4_flash.copy_paged_cache_lanes import supports_paged_cache_copy
+from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_paged_field
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import BUDGET, INDEX_DIM, RATIO
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_rope import apply_indexpool_rope_factors, make_indexpool_rope_factors
+from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_packed_cache_rows
 from vllm_ascend.quantization.methods.base import PreparedLinearInput as _PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
@@ -101,7 +104,7 @@ def _encode_prefill_indexpool_fp8(vectors, *, output_dtype=torch.float32):
     stream = torch.npu.current_stream(vectors.device)
     basis = _indexpool_hadamard_basis(vectors.device, stream.npu_stream)
     transformed = torch.mm(vectors.view(-1, INDEX_DIM), basis, out_dtype=torch.float32)
-    return indexpool_ops.round_prefill_fp8_rows(transformed, output_dtype=output_dtype).view_as(vectors)
+    return round_prefill_fp8_rows_ops.round_prefill_fp8_rows(transformed, output_dtype=output_dtype).view_as(vectors)
 
 
 class FlashIndexPool(nn.Module):
@@ -299,7 +302,7 @@ class FlashIndexPool(nn.Module):
 
     def _encode_fp8(self, vectors, *, full_graph, output_dtype=torch.float32):
         if is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name)):
-            return indexpool_ops.encode_indexpool_fp8_fused(vectors)
+            return encode_indexpool_fp8_ops.encode_indexpool_fp8_fused(vectors)
         if (
             self.use_eager_fp8_encoding
             and not full_graph
@@ -319,7 +322,7 @@ class FlashIndexPool(nn.Module):
             and 0 < vectors.numel() <= MAX_FUSED_INDEXPOOL_ROWS * INDEX_DIM
         ):
             return self.fp8_encoder(vectors)
-        return indexpool_ops.indexpool_fp8(vectors)
+        return encode_indexpool_fp8_ops.indexpool_fp8(vectors)
 
     def project_queries(self, hidden, q_c):
         query = self.query_projection(q_c)[0].reshape(-1, self.num_heads, INDEX_DIM)
@@ -361,7 +364,7 @@ class FlashIndexPool(nn.Module):
             return raw.new_empty((0, INDEX_DIM), dtype=torch.float32)
         decode_pool = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
         if decode_pool:
-            pooled = indexpool_ops.pool_norm(
+            pooled = pool_norm_ops.pool_norm(
                 raw,
                 self.key_projection.weight,
                 self.intra_group_ape,
@@ -390,11 +393,13 @@ class FlashIndexPool(nn.Module):
             values = F.linear(raw_fp32, value_weight)
             probabilities = (F.linear(raw_fp32, gate_weight) + self.intra_group_ape).softmax(dim=1)
             if values.is_contiguous() and probabilities.is_contiguous():
-                pooled, inverse_norm = indexpool_ops.pool_with_inverse_norm(values, probabilities, self.eps)
+                pooled, inverse_norm = pool_with_inverse_norm_ops.pool_with_inverse_norm(
+                    values, probabilities, self.eps
+                )
                 normalization = (self.key_norm.weight, inverse_norm)
         if not decode_pool and normalization is None:
             # Both projections consume the same FP32 input. Materialize it once in prefill.
-            pooled = indexpool_ops.pooled_keys(
+            pooled = pool_norm_ops.pooled_keys(
                 raw.float() if eager_prefill else raw,
                 value_weight,
                 gate_weight,
@@ -455,7 +460,7 @@ def merge_group_rows(groups, sentinel, offsets, tail, ratio, *, consume_groups=F
     if use_float_sort:
         # Legal LI group IDs are below sentinel and remain exact in FP32.
         if HAS_TRITON and groups.is_contiguous():
-            sortable = indexpool_ops.mask_group_ids(groups, sentinel, torch.float32)
+            sortable = build_indexpool_candidates_ops.mask_group_ids(groups, sentinel, torch.float32)
         else:
             sortable = groups.masked_fill(groups < 0, sentinel).float()
         ordered = sortable.sort(dim=-1).values
@@ -465,7 +470,7 @@ def merge_group_rows(groups, sentinel, offsets, tail, ratio, *, consume_groups=F
     else:
         ordered = groups.masked_fill(groups < 0, sentinel).sort(dim=-1).values
     if use_fused:
-        return indexpool_ops.expand_sorted_group_ids(ordered, sentinel, tail)
+        return build_indexpool_candidates_ops.expand_sorted_group_ids(ordered, sentinel, tail)
     history = expand_blocks(ordered.to(groups.dtype), offsets, ratio)
     history.masked_fill_(ordered[..., None] == sentinel, -1)
     return torch.cat((history.flatten(1), tail), dim=-1)
@@ -542,7 +547,7 @@ def prepare_tail(positions, ratio=RATIO):
         and positions.is_contiguous()
         and positions.dtype in (torch.int32, torch.int64)
     ):
-        return indexpool_ops.build_li_tail(positions)
+        return build_indexpool_candidates_ops.build_li_tail(positions)
     stream = torch.npu.current_stream(positions.device)
     offsets = offsets_for_stream(positions.device, stream.npu_stream, ratio)
     return current_tail(positions, offsets, ratio)
@@ -631,8 +636,8 @@ def select_many(query, weights, pool_bf16, first_visible, *, tail, tp_shard=Fals
 
 def pack_c8_li_rows(rows):
     """Recover E4M3 payload and per-row power-of-two scales from the HY4 IndexPool rows."""
-    maxima = rows.abs().amax(dim=-1).float().clamp_min(indexpool_ops._MIN_AMAX)
-    scales = torch.exp2(torch.ceil(torch.log2(maxima / indexpool_ops.FP8_MAX)))
+    maxima = rows.abs().amax(dim=-1).float().clamp_min(indexpool_geometry_ops._MIN_AMAX)
+    scales = torch.exp2(torch.ceil(torch.log2(maxima / indexpool_geometry_ops.FP8_MAX)))
     encoded = (rows.float() / scales.unsqueeze(-1)).to(torch.float8_e4m3fn)
     return encoded, scales
 
@@ -932,7 +937,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         )
         self._mrope_channel_bits = None
         if self.use_eager_prefill_rotary and HAS_TRITON and getattr(self.rotary_emb, "mrope_interleaved", False):
-            from vllm_ascend.ops.triton.hy_v4_flash.rope import mrope_channel_bits
+            from vllm_ascend.ops.triton.hy_v4_flash.mrope_factors import mrope_channel_bits
 
             self._mrope_channel_bits = mrope_channel_bits(self.rotary_emb.mrope_section)
         self.indexer = (
@@ -1117,7 +1122,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                         and rotary_cache.shape[-1] == 64
                         and positions.dtype == torch.int64
                     ):
-                        from vllm_ascend.ops.triton.hy_v4_flash.rope import gather_mrope_factors
+                        from vllm_ascend.ops.triton.hy_v4_flash.mrope_factors import gather_mrope_factors
 
                         cos, sin = gather_mrope_factors(rotary_cache, positions, self._mrope_channel_bits)
                     else:
@@ -1180,7 +1185,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
             q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
         kv_c = self.kv_a_layernorm(kv_c)
-        from vllm_ascend.ops.triton.hy_v4_flash.rope import pack_decode_rotary_inputs
+        from vllm_ascend.ops.triton.hy_v4_flash.pack_decode_rotary_inputs import pack_decode_rotary_inputs
 
         rotary_inputs = (
             pack_decode_rotary_inputs(q_pe, k_pe)
@@ -1308,7 +1313,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 and keys.shape == (num_tokens, INDEX_DIM)
                 and 512 <= num_tokens <= 4096
             ):
-                from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import token_key_norm_inverse
+                from vllm_ascend.ops.triton.hy_v4_flash.pool_norm import token_key_norm_inverse
 
                 index_norm = (norm.weight, token_key_norm_inverse(keys, norm.eps))
             else:
@@ -1399,7 +1404,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             and self.use_fp8_cache
             and 0 <= first_token < end_token <= table.numel() * block_size
         ):
-            from vllm_ascend.ops.triton.hy_v4_flash.cache import read_index_history
+            from vllm_ascend.ops.triton.hy_v4_flash.read_index_history import read_index_history
 
             if supports_paged_cache_copy(cache, table, block_size):
                 return read_index_history(
@@ -1467,7 +1472,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             assemble = False
 
         if assemble:
-            from vllm_ascend.ops.triton.hy_v4_flash.cache import assemble_index_pool_groups
+            from vllm_ascend.ops.triton.hy_v4_flash.assemble_index_pool_groups import assemble_index_pool_groups
 
             raw, group_map, history_positions = assemble_index_pool_groups(
                 cache,
@@ -1712,7 +1717,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             return
         attention_query = query if query_fp32 is None else query_fp32
         if fuse_prefill_logits:
-            from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import build_mla_logits
+            from vllm_ascend.ops.triton.hy_v4_flash.build_mla_logits import build_mla_logits
 
             scores = torch.bmm(attention_query.float(), kv_selected.float().transpose(1, 2))
             if torch_npu.get_npu_format(scores) != ACL_FORMAT_ND:

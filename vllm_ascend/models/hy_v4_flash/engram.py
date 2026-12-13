@@ -32,12 +32,11 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
-from vllm_ascend.ops.triton.hy_v4_flash import engram_kernels
-from vllm_ascend.ops.triton.hy_v4_flash.prepare import (
-    MAX_FUSED_QUERY_LEN,
-    fused_engram_hashes,
-    gather_engram_lookback,
-)
+from vllm_ascend.ops.triton.hy_v4_flash import engram_lookup as engram_lookup_ops
+from vllm_ascend.ops.triton.hy_v4_flash import pack_engram_hashes as pack_engram_hashes_ops
+from vllm_ascend.ops.triton.hy_v4_flash import scatter_engram_rows as scatter_engram_rows_ops
+from vllm_ascend.ops.triton.hy_v4_flash.engram_hash import MAX_FUSED_QUERY_LEN, fused_engram_hashes
+from vllm_ascend.ops.triton.hy_v4_flash.gather_engram_lookback import gather_engram_lookback
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 from .attention_backend import flash_metadata_batch
@@ -372,7 +371,7 @@ class FlashNgramHashState(UpstreamFlashNgramHashState):
             and self.primes.shape[-1] == 8
             and all(t.is_contiguous() for t in (input_ids, lookback, output))
         ):
-            from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import flash_prefill_hash
+            from vllm_ascend.ops.triton.hy_v4_flash.engram_hash import flash_prefill_hash
 
             flash_prefill_hash(
                 input_ids,
@@ -741,7 +740,7 @@ class FlashEmbedding(nn.Module):
             and getattr(weight, "ptrs", None) is not None
             and getattr(scale, "ptrs", None) is not None
         ):
-            from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import gather_flash_engram_rows
+            from vllm_ascend.ops.triton.hy_v4_flash.engram_lookup import gather_flash_engram_rows
 
             logger.info_once(
                 "HYV4 Flash INT8 Engram UVA: read-only weight/scale, group=%d local_heads=%d",
@@ -793,7 +792,7 @@ class FlashEmbedding(nn.Module):
         if self.int8:
             return self._prefetch_int8(hashes, out=out)
 
-        from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import gather_flash_engram_rows
+        from vllm_ascend.ops.triton.hy_v4_flash.engram_lookup import gather_flash_engram_rows
 
         weight = self._host_buffers["weight"]
         scale = self._host_buffers.get("weight_scale_inv") if self.fp8 else None
@@ -1032,7 +1031,7 @@ class FlashEngram(nn.Module):
             or projections[0].stride() != ((self.hc_mult + 1) * self.hidden_size, 1)
         ):
             return None
-        from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import fused_norm_dot_gates
+        from vllm_ascend.ops.triton.hy_v4_flash.engram_norm_dot_gate import fused_norm_dot_gates
 
         return fused_norm_dot_gates(
             projections[0], hidden, self._decode_gate_key_gamma, self._decode_gate_query_gamma, *self._decode_gate_eps
@@ -1089,7 +1088,12 @@ class FlashEngram(nn.Module):
             and self._lookup_gamma.device == hidden.device
         )
         if use_fused:
-            from vllm_ascend.ops.triton.hy_v4_flash import engram_kernels
+            from vllm_ascend.ops.triton.hy_v4_flash import engram_gate as engram_gate_ops
+            from vllm_ascend.ops.triton.hy_v4_flash import engram_gate_dot as engram_gate_dot_ops
+            from vllm_ascend.ops.triton.hy_v4_flash import engram_gate_residual as engram_gate_residual_ops
+            from vllm_ascend.ops.triton.hy_v4_flash import engram_normalized_dot as engram_normalized_dot_ops
+            from vllm_ascend.ops.triton.hy_v4_flash import engram_residual as engram_residual_ops
+            from vllm_ascend.ops.triton.hy_v4_flash import engram_value_inverse as engram_value_inverse_ops
 
         gamma = (
             self._lookup_gamma
@@ -1120,7 +1124,7 @@ class FlashEngram(nn.Module):
             else _engram_inverse_rms(x, gamma[0], eps, self.use_cann_inverse_rms, layer_name=self.metadata_layer_name)
         )
         if use_lookup_kernel and (inverse is None or (inverse.dtype == torch.float32 and inverse.is_contiguous())):
-            from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import apply_lookup_norm
+            from vllm_ascend.ops.triton.hy_v4_flash.engram_lookup_norm import apply_lookup_norm
 
             x = apply_lookup_norm(x, gamma, hidden.dtype, eps, inverse=inverse)
         else:
@@ -1149,7 +1153,7 @@ class FlashEngram(nn.Module):
         # Match CANN reductions for the two full Prefill scheduling buckets.
         if use_fused and x.shape[0] in (2048, 4096) and self._key_gamma is not None:
             dots = tuple(
-                engram_kernels.gate_dot(
+                engram_gate_dot_ops.gate_dot(
                     self._project(projection, x),
                     hidden,
                     self._key_gamma[channel],
@@ -1160,8 +1164,8 @@ class FlashEngram(nn.Module):
                 for channel, projection in enumerate(self.key_projs)
             )
             value = self._project(self.value_proj, x)
-            inverse = engram_kernels.gate_value_inverse(value, eps)
-            return engram_kernels.engram_gate_residual(
+            inverse = engram_value_inverse_ops.gate_value_inverse(value, eps)
+            return engram_gate_residual_ops.engram_gate_residual(
                 hidden,
                 hashes,
                 dots,
@@ -1178,7 +1182,7 @@ class FlashEngram(nn.Module):
                 if packed_projection
                 else tuple(self._project(projection, x) for projection in self.key_projs)
             )
-            dots = engram_kernels.engram_batched_dots(keys, hidden, self._key_gamma, self._query_gamma)
+            dots = engram_normalized_dot_ops.engram_batched_dots(keys, hidden, self._key_gamma, self._query_gamma)
         else:
             dots = []
             for channel, projection in enumerate(self.key_projs):
@@ -1197,7 +1201,9 @@ class FlashEngram(nn.Module):
                     and key_norm.weight.is_contiguous()
                     and query_norm.weight.is_contiguous()
                 ):
-                    dot = engram_kernels.engram_normalized_dot(key, query, key_norm.weight, query_norm.weight)
+                    dot = engram_normalized_dot_ops.engram_normalized_dot(
+                        key, query, key_norm.weight, query_norm.weight
+                    )
                 else:
                     dot = (key_norm(key) * query_norm(query)).sum(-1)
                 dots.append(dot)
@@ -1209,8 +1215,8 @@ class FlashEngram(nn.Module):
             use_fused and value.dtype == torch.bfloat16 and value.is_contiguous() and 512 <= value.shape[0] <= 4096
         )
         if contiguous_value_norm and simple_dots:
-            inverse = engram_kernels.engram_value_inverse(value, eps)
-            return engram_kernels.engram_gate_residual(
+            inverse = engram_value_inverse_ops.engram_value_inverse(value, eps)
+            return engram_gate_residual_ops.engram_gate_residual(
                 hidden,
                 hashes,
                 dots,
@@ -1223,17 +1229,17 @@ class FlashEngram(nn.Module):
 
         if use_fused:
             if simple_dots:
-                gate = engram_kernels.engram_gates(dots, gate_scale)
+                gate = engram_gate_ops.engram_gates(dots, gate_scale)
             else:
                 gate = hidden.new_empty((hidden.shape[0], self.hc_mult))
                 for channel, dot in enumerate(dots):
-                    engram_kernels.engram_gate_epilogue(dot, gate, channel, gate_scale)
+                    engram_gate_ops.engram_gate_epilogue(dot, gate, channel, gate_scale)
         else:
             scaled = [dot * gate_scale for dot in dots]
             gate = torch.stack([(g.abs().clamp_min(1e-6).sqrt() * g.sign()).sigmoid() for g in scaled], dim=1)
         if contiguous_value_norm:
-            inverse = engram_kernels.engram_value_inverse(value, eps)
-            return engram_kernels.engram_residual(
+            inverse = engram_value_inverse_ops.engram_value_inverse(value, eps)
+            return engram_residual_ops.engram_residual(
                 hidden,
                 hashes,
                 gate,
@@ -1245,7 +1251,7 @@ class FlashEngram(nn.Module):
         value = value.float()
         if use_fused:
             signal = self._pre_gamma * value * (value.square().mean(-1, keepdim=True) + eps).rsqrt()
-            return engram_kernels.engram_residual(hidden, hashes, gate, self._residual_scales, signal)
+            return engram_residual_ops.engram_residual(hidden, hashes, gate, self._residual_scales, signal)
         gamma = self.unified_pre_gamma.float()
         inverse = _engram_inverse_rms(value, gamma, eps, self.use_cann_inverse_rms, layer_name=self.metadata_layer_name)
         signal = gamma * value * inverse
@@ -1254,11 +1260,9 @@ class FlashEngram(nn.Module):
         return hidden + result.masked_fill((hashes < 0).all(-1)[:, None, None], 0)
 
     def _forward_decode(self, hidden, hashes, embedding_rows=None):
-        from vllm_ascend.ops.triton.hy_v4_flash.engram_kernels import (
-            fused_lookup_norm,
-            fused_norm_dot_gate,
-            fused_residual,
-        )
+        from vllm_ascend.ops.triton.hy_v4_flash.engram_lookup_norm import fused_lookup_norm
+        from vllm_ascend.ops.triton.hy_v4_flash.engram_norm_dot_gate import fused_norm_dot_gate
+        from vllm_ascend.ops.triton.hy_v4_flash.engram_residual import fused_residual
 
         rows = self.multi_head_embedding(hashes) if embedding_rows is None else embedding_rows
         eps = torch.finfo(torch.float32).eps
@@ -1292,9 +1296,9 @@ class FlashEngram(nn.Module):
 
 
 NUM_LAYERS = 4
-pack_engram_row_hashes = engram_kernels.pack_engram_row_hashes
-scatter_engram_rows = engram_kernels.scatter_engram_rows
-try_gather_decode_engram_rows = engram_kernels.try_gather_decode_engram_rows
+pack_engram_row_hashes = pack_engram_hashes_ops.pack_engram_row_hashes
+scatter_engram_rows = scatter_engram_rows_ops.scatter_engram_rows
+try_gather_decode_engram_rows = engram_lookup_ops.try_gather_decode_engram_rows
 
 
 def _supports_fused_query_lengths(input_batch):

@@ -232,8 +232,10 @@ the `ENGRAM_MXFP8` hardware capability. This test does not exercise RDMA or URMA
 
 ## HY4 Flash adapter
 
-The HY4 kernels are in [engram_kernels.py](../hy_v4_flash/engram_kernels.py),
-reused from PR #24524. The model owns TP-partitioned table storage, same-node
+The HY4 operators are organized by operation under [hy_v4_flash/](../hy_v4_flash/),
+with lookup, hash, normalization, gates and residuals in separate modules.
+The [inventory](../README.md#hy4-flash-operators) links every implementation.
+They are reused from PR #24524. The model owns TP-partitioned table storage, same-node
 DP sharing, checkpoint loading, host registration and mapping lifetimes.
 
 ### Description and parameters
@@ -272,8 +274,9 @@ The four-layer Decode gather and row-scatter wrappers write the model's
 persistent graph inputs for compatible callers. Capture and replay are owned
 by the common graph manager.
 
-`prepare.py` owns the public `fused_engram_hashes` and
-`gather_engram_lookback` wrappers. The former writes request-local hashes and
+[engram_hash.py](../hy_v4_flash/engram_hash.py) owns `fused_engram_hashes`;
+[gather_engram_lookback.py](../hy_v4_flash/gather_engram_lookback.py) owns
+`gather_engram_lookback`. The former writes request-local hashes and
 optional RoPE positions, including padding and an optional compact hash copy;
 the latter reuses the common Engram lookback kernel. Inputs and histories have
 contiguous rows, INT32 hash outputs may be capacity slices, and the optional
@@ -291,7 +294,7 @@ keys or add a JIT warmup registry. Lookup wrappers retain eligibility checks
 and tensor fallbacks. Imported CPU regression
 coverage checks hash boundaries, projection packing, shared storage, reload
 and read-only registration. BF16/INT8 NPU cases live in the corresponding
-`test_hy4_flash_*_engram.py` files. End-to-end performance remains unqualified.
+`test_hy4_engram_*.py` files. End-to-end performance remains unqualified.
 
 ### Origin, constraints and tests
 
@@ -309,6 +312,5 @@ remain distinct formats. Wrapper guards retain safe tensor lookup for
 unsupported layouts. Model Runner graph capture is outside this PR's scope.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_bf16_engram.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_int8_engram.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_*.py
 ```

@@ -2,8 +2,9 @@
 
 ## Description
 
-The operators in `hy_v4_flash/{cache,indexpool_ops,attention_ops,rope,prepare,window_flash256}.py`
-are reused from PR #25730 at `3ee7a064`. The kernel arithmetic is retained.
+The HY4 operators under [hy_v4_flash/](../hy_v4_flash/) are organized by
+operation; the [inventory](../README.md#hy4-flash-operators) lists their modules.
+They are reused from PR #25730 at `3ee7a064`. The kernel arithmetic is retained.
 This migration uses the CANN attention paths; CATLASS remains separate.
 Production callers are the HY4 attention backend and ModelState. These are
 model-specific operations. The exercised hardware is Ascend 950DT; support
@@ -85,28 +86,54 @@ lengths and hash contents are runtime values; data pointers must remain
 alive through outstanding NPU reads. These are model-specific operators,
 not replacements for upstream kernels. Existing eager/JIT/capture startup
 warms the variants used by the selected backend; there is no new registry.
-`fused_engram_hashes` and `gather_engram_lookback` in `prepare.py` are the
-public preparation entries. Model code does not launch their kernels directly.
+`engram_hash.py:fused_engram_hashes` and
+`gather_engram_lookback.py:gather_engram_lookback` are the public preparation entries. Model code does not launch their kernels directly.
 ModelState owns their preallocated buffers and fixed metadata layouts; the
 wrapper does not recheck those setup invariants on every decode step.
 
 CPU regression lives in the existing `test_hy_v4_flash.py` and
-`test_hy_v4_flash_engram.py` files. Ascend 950 cache/UVA cases are in
-`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_ops.py`
-and `test_hy4_flash_int8_engram.py`.
-The operator cases include B1/B8/B16/B32 compact reads, request-local page
-tables, strided position writes, persistent-output sentinels and fused hash
-preparation with optional RoPE. Integer hashes, masks and copied bytes must
-match the independent tensor reference exactly. C8 compaction rounds the FP32
-reference once to BF16, then requires exact equality. Shape rejection and CPU
-fallback behavior remain covered by the CPU suite.
+`test_hy_v4_flash_engram.py` files. Single-card tests live in
+`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/`, with one file per
+operation. The existing A5 `singlecard-ops-a5` nightly entry collects this
+directory recursively. Device marks use `get_ascend_device_type()` and
+`AscendDeviceType.A5`, matching other operator tests.
 
-Run on real hardware:
+### Representative accuracy cases
+
+The suite uses explicit parameter rows instead of multiplying independent
+parameter lists. It has **60 cases**, down from 95. The selection retains
+each implementation category and the regression boundaries below; it is not
+a line/branch coverage percentage.
+
+| Test file | Cases | Retained behavior |
+| --- | --- | --- |
+| `test_hy4_engram_lookup.py` | 20 | BF16/FP8/INT8; empty/small/prefill sizes; four-layer strides; row-reuse eligibility and collisions; all four mapping states; group sizes 5/12/16; TP offsets above 2^31; noncontiguous hashes; pointer chunks; in-place outputs and sentinels |
+| `test_hy4_gather_c8_rows.py` | 2 | 64/128-token pages, scales, rotary lanes, padding |
+| `test_hy4_gather_compact_c8.py` | 13 | Empty queries/candidates; B1/B8/B16/B32; 2049/4096/8192/8193 candidates; request-local strided tables; no fused-path fallback; persistent masks and outputs; three graph replays with changed data |
+| `test_hy4_write_c8_rows.py` | 3 | Singleton/non-unit strides; one/three coordinate axes; invalid slots; byte-exact writes |
+| `test_hy4_engram_hash.py` | 4 | Mixed empty/partial requests; B8/B16/B32; RoPE on/off; eager and graph replay; padding and persistent buffer identity |
+| `test_hy4_select_indexpool.py` | 6 | BF16/FP8 B1/B16/B32; independent TopK reference; partial-group tails; per-request policy |
+| `test_hy4_c8_sparse_attention.py` | 3 | B1/B16/B32, learned sink, fully masked rows, FP32 softmax reference |
+| `test_hy4_engram_lookup_norm.py` | 3 | Normalization, invalid hashes, BF16 rounding at T1/T32/T512 |
+| `test_hy4_engram_norm_dot_gate.py` | 3 | Independent normalized-dot and gate reference at T1/T32/T512 |
+| `test_hy4_engram_residual.py` | 3 | Independent residual reference, per-channel scales and inactive rows at T1/T32/T512 |
+
+Index/hash/mask and copied-byte results require exact equality. Compact C8
+values round the FP32 reference once to BF16 and then require exact equality.
+Floating-point gates and attention retain the existing tolerances. The
+mapping-complete INT8 cases prohibit CPU gather/dequantization. Shape rejection
+and CPU fallback behavior remain covered by the CPU suite.
+
+Run on real A5 hardware:
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_ops.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_flash_int8_engram.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_*.py
 ```
+
+The reorganized 60-case selection requires its own NPU run. The earlier
+95-case result belongs to `cc6b405e`, before this organization/test reduction.
+Kernel arithmetic, launch grids, compile options and eligibility conditions
+are unchanged by the file split; this alone is not new hardware validation.
 
 Prior Ascend 950DT operator regression passed 36 cases, including exact INT8
 lookup equivalence and C8 page/scale/padding checks. Real W4A4 P DP2 +

@@ -36,8 +36,6 @@ examples and links together.
 | Module | Runner ownership | Documentation |
 | --- | --- | --- |
 | [engram_lookback.py](engram_lookback.py) | `models/deepseek_v41/engram/model_state.py` | [engram.md](docs/engram.md) |
-| [hy_v4_flash/engram_kernels.py](hy_v4_flash/engram_kernels.py) | `models/hy_v4_flash/engram.py` | [engram.md](docs/engram.md#hy4-flash-adapter) |
-| [hy_v4_flash/prepare.py](hy_v4_flash/prepare.py) | `models/hy_v4_flash/engram.py` ModelState | [hy4_flash_cache.md](docs/hy4_flash_cache.md) |
 | [apply_grammar_bitmask.py](apply_grammar_bitmask.py) | `triton_kernel_overrides.py` | [apply_grammar_bitmask.md](docs/apply_grammar_bitmask.md) |
 | [block_table/compute_slot_mappings.py](block_table/compute_slot_mappings.py) | `worker/v2/block_table.py` | [compute_slot_mappings.md](docs/compute_slot_mappings.md) |
 | [mamba/precopy.py](mamba/precopy.py) | `triton_kernel_overrides.py` | [mamba_precopy.md](docs/mamba_precopy.md) |
@@ -137,11 +135,6 @@ configuration rather than the runner input or sampling interface.
 | [kda/solve_tril.py](kda/solve_tril.py) | KDA computation |
 | [kda/utils.py](kda/utils.py) | KDA computation |
 | [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, Resident gather, KV packing and invalidation; see [operator documentation](docs/hisparse.md). |
-| [hy_v4_flash/attention_ops.py](hy_v4_flash/attention_ops.py) | HY4 attention launch wrappers and metadata; [operator documentation](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/cache.py](hy_v4_flash/cache.py) | HY4 packed-cache reads, writes and stable compaction; [operator documentation](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/indexpool_ops.py](hy_v4_flash/indexpool_ops.py) | HY4 paged IndexPool scoring and selection; [operator documentation](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/rope.py](hy_v4_flash/rope.py) | HY4 rotary-layout packing; [operator documentation](docs/hy4_flash_cache.md). |
-| [hy_v4_flash/window_flash256.py](hy_v4_flash/window_flash256.py) | HY4 expanded Prefill window attention; [operator documentation](docs/hy4_flash_cache.md). |
 | [layernorm_gated.py](layernorm_gated.py) | Model/attention primitive or shared utility |
 | [linearnorm/fused_eh_norm.py](linearnorm/fused_eh_norm.py) | Normalization/rotary fusion |
 | [linearnorm/qsa_rmsnorm_mrope.py](linearnorm/qsa_rmsnorm_mrope.py) | Model/attention primitive or shared utility |
@@ -190,3 +183,62 @@ configuration rather than the runner input or sampling interface.
 | [turboquant_finalize.py](turboquant_finalize.py) | Model/attention primitive or shared utility |
 
 HY4 paged cache and graph input contracts: [HY4 Flash cache](docs/hy4_flash_cache.md).
+
+## HY4 Flash operators
+
+Each numerical operation keeps its Triton kernels and public launch wrappers in
+one module. Dtype/layout variants of the same operation share that module.
+`attention_ops.py` composes attention and exposes the backend's existing operator
+selection namespace. The geometry/layout modules contain shared constants and
+formats; they do not introduce dispatch or numerical alternatives.
+
+| Module | Functional area |
+| --- | --- |
+| [hy_v4_flash/assemble_index_pool_groups.py](hy_v4_flash/assemble_index_pool_groups.py) | HY4 assemble index pool groups; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/attention_geometry.py](hy_v4_flash/attention_geometry.py) | HY4 attention geometry; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/attention_ops.py](hy_v4_flash/attention_ops.py) | HY4 attention ops; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/build_indexpool_candidates.py](hy_v4_flash/build_indexpool_candidates.py) | HY4 build indexpool candidates; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/build_mla_logits.py](hy_v4_flash/build_mla_logits.py) | HY4 build mla logits; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/c8_layout.py](hy_v4_flash/c8_layout.py) | HY4 c8 layout; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/compact_c8_metadata.py](hy_v4_flash/compact_c8_metadata.py) | HY4 compact c8 metadata; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/copy_paged_cache_lanes.py](hy_v4_flash/copy_paged_cache_lanes.py) | HY4 copy paged cache lanes; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/copy_pool_keys.py](hy_v4_flash/copy_pool_keys.py) | HY4 copy pool keys; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/encode_indexpool_fp8.py](hy_v4_flash/encode_indexpool_fp8.py) | HY4 encode indexpool fp8; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/engram_gate.py](hy_v4_flash/engram_gate.py) | HY4 engram gate; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/engram_gate_dot.py](hy_v4_flash/engram_gate_dot.py) | HY4 engram gate dot; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/engram_gate_residual.py](hy_v4_flash/engram_gate_residual.py) | HY4 engram gate residual; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/engram_hash.py](hy_v4_flash/engram_hash.py) | HY4 engram hash; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/engram_lookup.py](hy_v4_flash/engram_lookup.py) | HY4 engram lookup; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/engram_lookup_norm.py](hy_v4_flash/engram_lookup_norm.py) | HY4 engram lookup norm; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/engram_norm_dot_gate.py](hy_v4_flash/engram_norm_dot_gate.py) | HY4 engram norm dot gate; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/engram_normalized_dot.py](hy_v4_flash/engram_normalized_dot.py) | HY4 engram normalized dot; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/engram_residual.py](hy_v4_flash/engram_residual.py) | HY4 engram residual; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/engram_value_inverse.py](hy_v4_flash/engram_value_inverse.py) | HY4 engram value inverse; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/gate_dynamic_mx_quant.py](hy_v4_flash/gate_dynamic_mx_quant.py) | HY4 gate dynamic mx quant; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/gather_c8_qk.py](hy_v4_flash/gather_c8_qk.py) | HY4 gather c8 qk; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/gather_c8_rows.py](hy_v4_flash/gather_c8_rows.py) | HY4 gather c8 rows; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/gather_compact_c8.py](hy_v4_flash/gather_compact_c8.py) | HY4 gather compact c8; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/gather_engram_lookback.py](hy_v4_flash/gather_engram_lookback.py) | HY4 gather engram lookback; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/gather_packed_c8_rows.py](hy_v4_flash/gather_packed_c8_rows.py) | HY4 gather packed c8 rows; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/gather_paged_field.py](hy_v4_flash/gather_paged_field.py) | HY4 gather paged field; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/indexpool_geometry.py](hy_v4_flash/indexpool_geometry.py) | HY4 indexpool geometry; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/indexpool_rope.py](hy_v4_flash/indexpool_rope.py) | HY4 indexpool rope; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/indexpool_scores.py](hy_v4_flash/indexpool_scores.py) | HY4 indexpool scores; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/mrope_factors.py](hy_v4_flash/mrope_factors.py) | HY4 mrope factors; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/pack_attention_projections.py](hy_v4_flash/pack_attention_projections.py) | HY4 pack attention projections; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/pack_c8_queries.py](hy_v4_flash/pack_c8_queries.py) | HY4 pack c8 queries; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/pack_decode_rotary_inputs.py](hy_v4_flash/pack_decode_rotary_inputs.py) | HY4 pack decode rotary inputs; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/pack_engram_hashes.py](hy_v4_flash/pack_engram_hashes.py) | HY4 pack engram hashes; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/pack_rope_inputs.py](hy_v4_flash/pack_rope_inputs.py) | HY4 pack rope inputs; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/pool_key_addresses.py](hy_v4_flash/pool_key_addresses.py) | HY4 pool key addresses; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/pool_norm.py](hy_v4_flash/pool_norm.py) | HY4 pool norm; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/pool_with_inverse_norm.py](hy_v4_flash/pool_with_inverse_norm.py) | HY4 pool with inverse norm; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/read_c8_banded.py](hy_v4_flash/read_c8_banded.py) | HY4 read c8 banded; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/read_index_history.py](hy_v4_flash/read_index_history.py) | HY4 read index history; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/round_prefill_fp8_rows.py](hy_v4_flash/round_prefill_fp8_rows.py) | HY4 round prefill fp8 rows; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/scatter_engram_rows.py](hy_v4_flash/scatter_engram_rows.py) | HY4 scatter engram rows; [operator contract](docs/engram.md#hy4-flash-adapter). |
+| [hy_v4_flash/select_indexpool.py](hy_v4_flash/select_indexpool.py) | HY4 select indexpool; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/window_c8_selection.py](hy_v4_flash/window_c8_selection.py) | HY4 window c8 selection; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/window_flash256.py](hy_v4_flash/window_flash256.py) | HY4 window flash256; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/write_c8_rows.py](hy_v4_flash/write_c8_rows.py) | HY4 write c8 rows; [operator contract](docs/hy4_flash_cache.md). |
+| [hy_v4_flash/write_indexpool_pages.py](hy_v4_flash/write_indexpool_pages.py) | HY4 write indexpool pages; [operator contract](docs/hy4_flash_cache.md). |

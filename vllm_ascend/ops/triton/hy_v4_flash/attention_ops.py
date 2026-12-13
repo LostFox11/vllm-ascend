@@ -15,39 +15,43 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.ops.triton.hy_v4_flash import cache, indexpool_ops
-from vllm_ascend.ops.triton.hy_v4_flash.cache import PackedC8KV, dequantize_c8_rows
+from vllm_ascend.ops.triton.hy_v4_flash import copy_pool_keys as copy_pool_keys_ops
+from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as encode_indexpool_fp8_ops
+from vllm_ascend.ops.triton.hy_v4_flash import gather_c8_qk as gather_c8_qk_ops
+from vllm_ascend.ops.triton.hy_v4_flash import gather_c8_rows as gather_c8_rows_ops
+from vllm_ascend.ops.triton.hy_v4_flash import write_c8_rows as write_c8_rows_ops
+from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV, dequantize_c8_rows
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 if TYPE_CHECKING:
     from vllm_ascend.models.hy_v4_flash.attention_backend import FlashAttentionMetadata
+# Backend implementations are selected once and consumed through this namespace.
+from vllm_ascend.ops.triton.hy_v4_flash import gate_dynamic_mx_quant as mx_quant_ops
+from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import _SELECTION_BUDGET, _SELECTION_RATIO
+from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import expand_decode_candidates
+from vllm_ascend.ops.triton.hy_v4_flash.build_mla_logits import build_mla_logits
+from vllm_ascend.ops.triton.hy_v4_flash.compact_c8_metadata import compact_c8_metadata
+from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import (
+    pack_attention_projections as pack_attention_projections,
+)
+from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import _indexpool_selection_geometry
+from vllm_ascend.ops.triton.hy_v4_flash.window_c8_selection import window_c8_selection as window_c8_selection
 
+gate_dynamic_mx_quant = mx_quant_ops.gate_dynamic_mx_quant
 
-gather_c8_qk = cache.gather_c8_qk
-gather_c8_rows = cache.gather_c8_rows
-write_c8_rows = cache.write_c8_rows
-copy_pool_keys = indexpool_ops.copy_pool_keys
-encode_indexpool_fp8 = indexpool_ops.encode_indexpool_fp8
+gather_c8_qk = gather_c8_qk_ops.gather_c8_qk
 
-ACL_FORMAT_ND = 2
-BF16_QUERY_PROJECTION_LAYER = 1
-QUERY_CHUNK = 16
+gather_c8_rows = gather_c8_rows_ops.gather_c8_rows
+
+write_c8_rows = write_c8_rows_ops.write_c8_rows
+
+copy_pool_keys = copy_pool_keys_ops.copy_pool_keys
+
+encode_indexpool_fp8 = encode_indexpool_fp8_ops.encode_indexpool_fp8
+
 C8_PREFILL_MAX_HEADS = 16
+
 TRANSPOSE_BMM_MAX_TOKENS = 65536
-# Larger gathers benefit from the bulk CANN copy/cast path.
-MAX_FUSED_C8_READ_ROWS = 4096
-# The bulk CANN writer has lower latency for large sparse prefill batches.
-MAX_FUSED_C8_WRITE_TOKENS = 4096
-# 512 captured decode tokens with 16 index heads fit in this bound.
-MAX_FUSED_INDEXPOOL_ROWS = 8192
-# Equal-width CANN shapes verified on 950DT at TP8.
-BATCH_VERIFY_MAX_QUERIES = 6
-BATCH_VERIFY_SWA_SHAPE = (8, 512)
-BATCH_VERIFY_SPARSE_SHAPE = (4, 2048)
-# Queries, index heads, compression ratio, and complete groups recalled.
-PAGED_POOL_DECODE_SHAPE = (6, 16, 4, 511)
-# Store three int64 MRoPE coordinates in the BF16 sidecar by bit reinterpretation.
-POSITION_LANES = 3 * torch.int64.itemsize // torch.bfloat16.itemsize
 
 
 def c8_sparse_attention(query, kv, indices, sink, scale, **layout):
@@ -114,192 +118,6 @@ def _head_bmm(tokens: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return torch.bmm(tokens.transpose(0, 1).contiguous(), weight).transpose(0, 1)
 
 
-_LOGIT_TILE = 512
-
-
-@triton.jit(do_not_specialize=["rows", "width", "candidate_row_stride"])
-def _build_mla_logits(
-    scores,
-    candidates,
-    sink,
-    logits,
-    rows,
-    width,
-    candidate_row_stride,
-    CANDIDATE_COL_STRIDE: tl.constexpr,
-    SINK_STRIDE: tl.constexpr,
-    HEADS: tl.constexpr,
-    SCALE: tl.constexpr,
-    TILE: tl.constexpr,
-    SHORT_ROW: tl.constexpr,
-):
-    start = tl.program_id(0) * TILE
-    offsets = start + tl.arange(0, TILE)
-    row_width = width + 1
-    if SHORT_ROW:
-        row = offsets // row_width
-        column = offsets % row_width
-    else:
-        # A tile spans at most two rows. Divide once per program.
-        column = start % row_width + tl.arange(0, TILE)
-        crosses_row = column >= row_width
-        row = start // row_width + crosses_row.to(tl.int32)
-        column = tl.where(crosses_row, column - row_width, column)
-    live = row < rows
-    is_sink = column == width
-    is_candidate = live & ~is_sink
-
-    candidate_offset = row // HEADS * candidate_row_stride + column * CANDIDATE_COL_STRIDE
-    candidate = tl.load(candidates + candidate_offset, is_candidate, -1)
-    score = tl.load(scores + offsets - row, is_candidate, 0.0)
-    sink_score = tl.load(sink + row % HEADS * SINK_STRIDE, live & is_sink, 0.0)
-
-    logit = tl.where(candidate >= 0, score * SCALE, float("-inf"))
-    tl.store(logits + offsets, tl.where(is_sink, sink_score, logit), live)
-
-
-def build_mla_logits(scores, candidates, sink, scale):
-    """Build contiguous FP32 logits with the learned sink in the final column."""
-    queries, heads, width = scores.shape
-    logits = torch.empty((queries, heads, width + 1), dtype=torch.float32, device=scores.device)
-    _build_mla_logits[(triton.cdiv(logits.numel(), _LOGIT_TILE),)](
-        scores,
-        candidates,
-        sink,
-        logits,
-        queries * heads,
-        width,
-        *candidates.stride(),
-        sink.stride(0),
-        heads,
-        scale,
-        _LOGIT_TILE,
-        width + 1 < _LOGIT_TILE,
-        num_warps=1,
-        multibuffer=False,
-    )
-    return logits
-
-
-_MX_GROUP_SIZE = 32
-_MX_SCALE_PAIR = 2
-_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
-_E4M3_MAX_EXPONENT = 8
-
-
-@triton.jit(do_not_specialize=["num_groups"])
-def _gate_dynamic_mx_quant(
-    value,
-    gate_logits,
-    quantized,
-    scales,
-    num_groups,
-    GROUP_SIZE: tl.constexpr,
-    GROUPS_PER_PROGRAM: tl.constexpr,
-    E4M3_MAX: tl.constexpr,
-    E4M3_MAX_EXPONENT: tl.constexpr,
-):
-    group = tl.program_id(0) * GROUPS_PER_PROGRAM + tl.arange(0, GROUPS_PER_PROGRAM)
-    valid = group < num_groups
-    offset = group[:, None] * GROUP_SIZE + tl.arange(0, GROUP_SIZE)[None, :]
-    value_f32 = tl.load(value + offset, valid[:, None], 0).to(tl.float32)
-    logits = tl.load(gate_logits + offset, valid[:, None], 0).to(tl.float32)
-    # Preserve the two BF16 outputs of the unfused sigmoid and multiplication.
-    gate = (1.0 / (1.0 + tl.exp(-logits))).to(tl.bfloat16)
-    product = (value_f32 * gate.to(tl.float32)).to(tl.bfloat16)
-
-    bits = product.to(tl.int16, bitcast=True).to(tl.int32)
-    exponent = (bits & 0x7F80) >> 7
-    group_exponent = tl.max(exponent, axis=1)
-    nonfinite = group_exponent == 255
-    scale = tl.maximum(group_exponent - E4M3_MAX_EXPONENT, 0)
-    reciprocal = ((254 - scale) << 23).to(tl.float32, bitcast=True)
-    scaled = product.to(tl.float32) * reciprocal[:, None]
-    clipped = tl.minimum(tl.maximum(scaled, -E4M3_MAX), E4M3_MAX)
-    fp8 = tl.cast(clipped, tl.float8e4nv, fp_downcast_rounding="rtne")
-    # CANN preserves signed zero for tiny groups, and emits all-zero payload
-    # with an E8M0 NaN scale when a group contains any nonfinite value.
-    signed_zero = (bits >> 8) & 0x80
-    codes = tl.where(scale[:, None] == 0, signed_zero, fp8.to(tl.uint8, bitcast=True))
-    tl.store(quantized + offset, tl.where(nonfinite[:, None], 0, codes), valid[:, None])
-    tl.store(scales + group, tl.where(nonfinite, 255, scale), valid)
-
-
-def gate_dynamic_mx_quant(value: torch.Tensor, gate_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return OCP MXFP8 activation bytes for contiguous BF16 attention outputs."""
-    rows, width = value.shape
-    num_groups = rows * width // _MX_GROUP_SIZE
-    groups_per_program = 16 if num_groups <= 512 else 32
-    quantized = torch.empty_like(value, dtype=torch.uint8)
-    scales = torch.empty(
-        (rows, width // (_MX_GROUP_SIZE * _MX_SCALE_PAIR), _MX_SCALE_PAIR), dtype=torch.uint8, device=value.device
-    )
-    _gate_dynamic_mx_quant[(triton.cdiv(num_groups, groups_per_program),)](
-        value,
-        gate_logits,
-        quantized,
-        scales,
-        num_groups,
-        _MX_GROUP_SIZE,
-        groups_per_program,
-        _E4M3_MAX,
-        _E4M3_MAX_EXPONENT,
-        num_warps=1,
-        enable_fp_fusion=False,
-    )
-    return quantized.view(torch.float8_e4m3fn), scales
-
-
-_POOL_RATIO = 4
-_POOL_BUDGET = 511
-_CANDIDATES = (_POOL_BUDGET + 1) * _POOL_RATIO
-_EXPAND_TILE = 512
-
-
-@triton.jit(do_not_specialize=["rows"])
-def _expand_decode_candidates(
-    groups,
-    visible,
-    output,
-    rows,
-    TILE: tl.constexpr,
-    RATIO: tl.constexpr,
-    BUDGET: tl.constexpr,
-    CANDIDATES: tl.constexpr,
-):
-    index = tl.program_id(0) * TILE + tl.arange(0, TILE)
-    row = index // CANDIDATES
-    column = index % CANDIDATES
-    group = column // RATIO
-    lane = column % RATIO
-    live = row < rows
-    position = tl.load(visible + row, live, other=-1).to(tl.int64)
-    cutoff = position >> 2
-    selected = tl.load(groups + row * BUDGET + group, live & (group < BUDGET), other=-1).to(tl.int64)
-    history = tl.where((selected >= 0) & (selected < cutoff), selected * RATIO + lane, -1)
-    tail = cutoff * RATIO + lane
-    candidate = tl.where(group < BUDGET, history, tl.where(tail <= position, tail, -1))
-    tl.store(output + index, candidate, live)
-
-
-def expand_decode_candidates(groups, visible):
-    """Keep the sorted LI order and return the original INT64 candidate contract."""
-    rows = groups.shape[0]
-    output = torch.empty((rows, _CANDIDATES), dtype=torch.int64, device=groups.device)
-    if rows:
-        _expand_decode_candidates[(triton.cdiv(rows * _CANDIDATES, _EXPAND_TILE),)](
-            groups.contiguous(),
-            visible.contiguous(),
-            output,
-            rows,
-            _EXPAND_TILE,
-            _POOL_RATIO,
-            _POOL_BUDGET,
-            _CANDIDATES,
-        )
-    return output
-
-
 def is_prefill_batch(batch: FlashAttentionMetadata | None) -> TypeGuard[FlashAttentionMetadata]:
     """Pure prefill requires a known flag for every request in this batch."""
     return batch is not None and bool(batch.prefill_reqs) and all(batch.prefill_reqs)
@@ -354,7 +172,7 @@ def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
     """Map HY4's even/odd input to CANN half layout and retain its output order."""
     layout = None
     if fuse_layout:
-        from vllm_ascend.ops.triton.hy_v4_flash.rope import pack_rope_inputs
+        from vllm_ascend.ops.triton.hy_v4_flash.pack_rope_inputs import pack_rope_inputs
 
         layout = pack_rope_inputs(even, odd, cos, sin)
     if layout is None:
@@ -374,7 +192,7 @@ def native_indexpool_rope(nope, even, odd, cos, sin, dtype, *, fuse_layout=True)
         rotary_mode="half",
     ).reshape_as(packed)
     if fuse_layout and torch.npu.is_current_stream_capturing():
-        from vllm_ascend.ops.triton.hy_v4_flash.rope import pack_indexpool_rope_output
+        from vllm_ascend.ops.triton.hy_v4_flash.pack_decode_rotary_inputs import pack_indexpool_rope_output
 
         return pack_indexpool_rope_output(nope, rotated)
     return torch.cat((nope, rotated.to(dtype)), -1)
@@ -503,77 +321,9 @@ def sparse_lengths(num_pages, queries, length, device):
     )
 
 
-@triton.jit
-def _split_rope_projection(
-    projection, main, rotary, rows, program, MAIN: tl.constexpr, ROPE: tl.constexpr, BLOCK: tl.constexpr
-):
-    row = program * BLOCK + tl.arange(0, BLOCK)
-    a = tl.arange(0, triton.next_power_of_2(MAIN))
-    b = tl.arange(0, ROPE)
-    base = row[:, None] * (MAIN + ROPE)
-    first = tl.load(projection + base + a[None, :], (row[:, None] < rows) & (a[None, :] < MAIN), other=0)
-    second = tl.load(projection + base + MAIN + b[None, :], row[:, None] < rows, other=0)
-    tl.store(main + row[:, None] * MAIN + a[None, :], first, (row[:, None] < rows) & (a[None, :] < MAIN))
-    tl.store(rotary + row[:, None] * ROPE + b[None, :], second, row[:, None] < rows)
-
-
-@triton.jit(do_not_specialize=["rows", "q_programs"])
-def _pack_attention_projections(
-    q,
-    kv,
-    q_nope,
-    q_pe,
-    kv_latent,
-    k_pe,
-    rows,
-    q_programs,
-    HEADS: tl.constexpr,
-    NOPE: tl.constexpr,
-    LATENT: tl.constexpr,
-    ROPE: tl.constexpr,
-    Q_TILE: tl.constexpr,
-    KV_TILE: tl.constexpr,
-):
-    program = tl.program_id(0)
-    if program < q_programs:
-        _split_rope_projection(q, q_nope, q_pe, rows * HEADS, program, NOPE, ROPE, Q_TILE)
-    else:
-        _split_rope_projection(kv, kv_latent, k_pe, rows, program - q_programs, LATENT, ROPE, KV_TILE)
-
-
-def pack_attention_projections(query, kv, rope_dim):
-    rows, heads, q_width = query.shape
-    nope_dim = q_width - rope_dim
-    latent_dim = kv.shape[-1] - rope_dim
-    q_nope = query.new_empty((rows, heads, nope_dim))
-    q_pe = query.new_empty((rows, heads * rope_dim))
-    latent = kv.new_empty((rows, latent_dim))
-    k_pe = kv.new_empty((rows, rope_dim))
-    kv_tile = 8
-    # Keep each Q tile at most as large as the 16-head path.
-    q_tile = min(triton.next_power_of_2(heads), 16) * kv_tile
-    q_programs = triton.cdiv(rows * heads, q_tile)
-    _pack_attention_projections[(q_programs + triton.cdiv(rows, kv_tile),)](
-        query,
-        kv,
-        q_nope,
-        q_pe,
-        latent,
-        k_pe,
-        rows,
-        q_programs,
-        heads,
-        nope_dim,
-        latent_dim,
-        rope_dim,
-        q_tile,
-        kv_tile,
-    )
-    return q_nope, q_pe, latent, k_pe
-
-
 # Bound the live QK/PV intermediates to four existing attention chunks.
 _SOFTMAX_BATCH_CHUNKS = 4
+
 _MAX_GATHER_BYTES = 72 * 1024 * 1024
 
 
@@ -697,17 +447,26 @@ def _write_window_output(context, row_max, row_sum, sink, output, first_head):
 
 
 BANDED_HEADS = 16
+
 BANDED_FUSED_HEADS = 4 * BANDED_HEADS
+
 BANDED_MIN_QUERIES = 512
+
 BANDED_MAX_QUERIES = 4096
+
 BANDED_FULL_HEAD_MAX_QUERIES = 8192
+
 C8_DENSE_NATIVE_HEAD_GROUPS = (64, 32)
+
 C8_DENSE_MAX_QUERIES = 8192
 
 
 def _pack_c8_pages(cache, block_table, block_size, num_pages):
     if HAS_TRITON and 0 < num_pages <= block_table.numel():
-        from vllm_ascend.ops.triton.hy_v4_flash.cache import copy_paged_cache_lanes, supports_paged_cache_copy
+        from vllm_ascend.ops.triton.hy_v4_flash.copy_paged_cache_lanes import (
+            copy_paged_cache_lanes,
+            supports_paged_cache_copy,
+        )
 
         if supports_paged_cache_copy(cache, block_table, block_size):
             packed = copy_paged_cache_lanes(cache, block_table, num_pages * block_size, 0, C8_ROW_BYTES)
@@ -858,7 +617,7 @@ def _prepare_banded_c8(cache, block_table, block_size, seq_len):
         and block_table.dtype in (torch.int32, torch.int64)
         and 0 < num_pages <= block_table.numel()
     ):
-        from vllm_ascend.ops.triton.hy_v4_flash.cache import read_c8_banded
+        from vllm_ascend.ops.triton.hy_v4_flash.read_c8_banded import read_c8_banded
 
         return read_c8_banded(cache, block_table, block_size, seq_len)
 
@@ -997,12 +756,12 @@ def _attend_c8_window_chunk(query, cache, block_table, block_size, seq_len, sink
 class PrefillAttentionOps:
     """Operator implementations selected once for a dedicated Prefill attention layer."""
 
-    copy_pool_keys = staticmethod(cache.copy_prefill_pool_keys)
-    encode_indexpool_fp8 = staticmethod(indexpool_ops.encode_prefill_pool_fp8)
-    gather_c8_qk = staticmethod(cache.gather_prefill_c8_qk)
-    gather_c8_rows = staticmethod(cache.gather_c8_rows_torch)
-    read_prefill_pool = staticmethod(cache.read_prefill_pool)
-    write_c8_rows = staticmethod(cache.write_prefill_c8_rows)
+    copy_pool_keys = staticmethod(copy_pool_keys_ops.copy_prefill_pool_keys)
+    encode_indexpool_fp8 = staticmethod(encode_indexpool_fp8_ops.encode_prefill_pool_fp8)
+    gather_c8_qk = staticmethod(gather_c8_rows_ops.gather_prefill_c8_qk)
+    gather_c8_rows = staticmethod(gather_c8_rows_ops.gather_c8_rows_torch)
+    read_prefill_pool = staticmethod(copy_pool_keys_ops.read_prefill_pool)
+    write_c8_rows = staticmethod(write_c8_rows_ops.write_prefill_c8_rows)
 
     @staticmethod
     def build_mla_logits(scores, candidates, sink, scale):
@@ -1021,161 +780,12 @@ class PrefillAttentionOps:
         return quantized, scale.view(torch.uint8)
 
 
-@triton.jit
-def _prepare_indexpool_geometry(
-    visible,
-    used,
-    residual,
-    cutoff,
-    offsets,
-    ROWS: tl.constexpr,
-    STRIDE: tl.constexpr,
-    BLOCK: tl.constexpr,
-    LOG2_RATIO: tl.constexpr,
-    RATIO: tl.constexpr,
-    MIN_USED: tl.constexpr,
-):
-    lane = tl.arange(0, BLOCK)
-    index = tl.program_id(0) * BLOCK + lane
-    position = tl.load(visible + index * STRIDE, index < ROWS, other=0)
-    # Arithmetic shift is floor division for signed integers, including -1
-    # padding. Keep the original int32 cast BEFORE the used-length clamp.
-    quotient = position >> LOG2_RATIO
-    tl.store(cutoff + index, quotient, index < ROWS)
-    if tl.program_id(0) == 0:
-        last_position = tl.load(visible + (ROWS - 1) * STRIDE)
-        last_cutoff = (last_position >> LOG2_RATIO).to(tl.int32)
-        tl.store(used, tl.maximum(last_cutoff, MIN_USED))
-        tl.store(residual, (last_position & (RATIO - 1)).to(tl.int32))
-        tl.store(offsets + lane, lane.to(tl.int64), lane < RATIO)
-
-
-def _indexpool_selection_geometry(visible):
-    if (
-        visible.device.type == "npu"
-        and is_950()
-        and visible.ndim == 1
-        and 0 < visible.numel() <= _SELECTION_BLOCK
-        and visible.dtype in (torch.int32, torch.int64)
-    ):
-        cutoff = torch.empty_like(visible)
-        used = torch.empty(1, dtype=torch.int32, device=visible.device)
-        residual = torch.empty_like(used)
-        offsets = torch.empty(_SELECTION_RATIO, dtype=torch.int64, device=visible.device)
-        _prepare_indexpool_geometry[(1,)](
-            visible,
-            used,
-            residual,
-            cutoff,
-            offsets,
-            visible.numel(),
-            visible.stride(0),
-            _SELECTION_BLOCK,
-            _SELECTION_LOG2_RATIO,
-            _SELECTION_RATIO,
-            _SELECTION_BUDGET + 1,
-            num_warps=1,
-        )
-        return used, residual, cutoff, offsets
-    cutoff = visible // _SELECTION_RATIO
-    used = cutoff[-1:].to(torch.int32).clamp_min(_SELECTION_BUDGET + 1)
-    residual = (visible[-1:] % _SELECTION_RATIO).to(torch.int32)
-    offsets = torch.arange(_SELECTION_RATIO, device=visible.device)
-    return used, residual, cutoff, offsets
-
-
-@triton.jit
-def _compact_c8_metadata(
-    selected,
-    lengths,
-    used_lengths,
-    indices,
-    WIDTH: tl.constexpr,
-    ROW_STRIDE: tl.constexpr,
-    COLUMN_STRIDE: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0)
-    lane = tl.arange(0, BLOCK)
-    position = tl.load(selected + row * ROW_STRIDE + lane * COLUMN_STRIDE, lane < WIDTH, other=-1)
-    length = tl.sum((position >= 0).to(tl.int32), 0)
-    tl.store(lengths + row, length)
-    tl.store(used_lengths + row, tl.maximum(length, 1))
-    tl.store(indices + row * WIDTH + lane, lane, lane < WIDTH)
-
-
-def compact_c8_metadata(selected):
-    queries, width = selected.shape
-    lengths = torch.empty((queries,), dtype=torch.int32, device=selected.device)
-    used_lengths = torch.empty_like(lengths)
-    indices = torch.empty((queries, 1, 1, width), dtype=torch.int32, device=selected.device)
-    _compact_c8_metadata[(queries,)](
-        selected,
-        lengths,
-        used_lengths,
-        indices,
-        width,
-        *selected.stride(),
-        triton.next_power_of_2(width),
-        num_warps=4,
-    )
-    return lengths, used_lengths, indices
-
-
-@triton.jit
-def _window_c8_selection(
-    logical,
-    selected,
-    lengths,
-    used_lengths,
-    indices,
-    QUERIES: tl.constexpr,
-    ROW_STRIDE: tl.constexpr,
-    COLUMN_STRIDE: tl.constexpr,
-    WINDOW: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0)
-    lane = tl.arange(0, BLOCK)
-    position = tl.load(logical + row // QUERIES * ROW_STRIDE + row % QUERIES * COLUMN_STRIDE).to(tl.int64)
-    length = tl.minimum(tl.maximum(position + 1, 0), WINDOW).to(tl.int32)
-    start = tl.maximum(position + 1 - WINDOW, 0)
-    value = tl.where(lane < length, start + lane, -1)
-    tl.store(selected + row * WINDOW + lane, value, lane < WINDOW)
-    tl.store(indices + row * WINDOW + lane, lane, lane < WINDOW)
-    tl.store(lengths + row, length)
-    tl.store(used_lengths + row, tl.maximum(length, 1))
-
-
-def window_c8_selection(logical, window):
-    batch, queries = logical.shape
-    selected = torch.empty((batch, queries, window), dtype=torch.int64, device=logical.device)
-    lengths = torch.empty((batch * queries,), dtype=torch.int32, device=logical.device)
-    used_lengths = torch.empty_like(lengths)
-    indices = torch.empty((batch * queries, 1, 1, window), dtype=torch.int32, device=logical.device)
-    _window_c8_selection[(batch * queries,)](
-        logical,
-        selected,
-        lengths,
-        used_lengths,
-        indices,
-        queries,
-        *logical.stride(),
-        window,
-        triton.next_power_of_2(window),
-        num_warps=4,
-    )
-    return selected, (lengths, used_lengths, indices)
-
-
 BANDED_HEADS = 16
-BANDED_FUSED_HEADS = 4 * BANDED_HEADS
-BANDED_MIN_QUERIES = 512
-BANDED_MAX_QUERIES = 4096
-C8_DENSE_NATIVE_HEAD_GROUPS = (64, 32)
 
-GATE_BLOCK_SIZE = 1024
-_SELECTION_RATIO = 4
-_SELECTION_LOG2_RATIO = 2
-_SELECTION_BUDGET = 511
-_SELECTION_BLOCK = 128
+BANDED_FUSED_HEADS = 4 * BANDED_HEADS
+
+BANDED_MIN_QUERIES = 512
+
+BANDED_MAX_QUERIES = 4096
+
+C8_DENSE_NATIVE_HEAD_GROUPS = (64, 32)

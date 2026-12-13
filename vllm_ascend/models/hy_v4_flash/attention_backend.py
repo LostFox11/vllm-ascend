@@ -23,13 +23,15 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
-from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
+from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     BATCH_VERIFY_MAX_QUERIES,
     BATCH_VERIFY_SPARSE_SHAPE,
     BATCH_VERIFY_SWA_SHAPE,
     MAX_FUSED_C8_READ_ROWS,
     PAGED_POOL_DECODE_SHAPE,
     QUERY_CHUNK,
+)
+from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     _head_bmm,
     is_prefill_batch,
     logical_positions,
@@ -39,20 +41,13 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     reuse_prefill_metadata,
     window_candidates,
 )
-from vllm_ascend.ops.triton.hy_v4_flash.cache import (
-    copy_paged_cache_lanes,
-    empty_packed_c8_rows,
-    gather_compact_c8_packed_rows,
-    supports_c8_qk_heads,
-    supports_paged_cache_copy,
-)
-from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import (
-    INDEX_DIM,
-    select_pool_candidates,
-    sparse_candidates,
-    supports_c8_page_layout,
-    write_pool_scores,
-)
+from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import sparse_candidates
+from vllm_ascend.ops.triton.hy_v4_flash.copy_paged_cache_lanes import copy_paged_cache_lanes, supports_paged_cache_copy
+from vllm_ascend.ops.triton.hy_v4_flash.gather_c8_qk import supports_c8_qk_heads
+from vllm_ascend.ops.triton.hy_v4_flash.gather_compact_c8 import empty_packed_c8_rows, gather_compact_c8_packed_rows
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_geometry import INDEX_DIM
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_candidates, write_pool_scores
+from vllm_ascend.ops.triton.hy_v4_flash.write_indexpool_pages import supports_c8_page_layout
 from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
 
@@ -298,7 +293,7 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
         if keys is not None and layer.incremental_index_pool:
             layer._update_index_pool(cache, block_size, meta, keys, positions)
         if layer.decode_index_pages is not None:
-            from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import refresh_pages
+            from vllm_ascend.ops.triton.hy_v4_flash.write_indexpool_pages import refresh_pages
 
             scales = layer.decode_index_scales
             for request, length in enumerate(meta.seq_lens):
@@ -358,7 +353,7 @@ def _select_sparse_prefill_fallback(
         score_pool = fallback_pool[:groups]
     select_candidates = sparse_candidates
     if use_cann_sparse:
-        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import select_partial_prefill_pool
+        from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import select_partial_prefill_pool
 
         select_candidates = select_partial_prefill_pool
     if use_cann_sparse or can_store_bf16:
@@ -489,7 +484,7 @@ class _SparsePrefillAttention:
         self.packed_pages = None
 
     def collect_full_recall(self, available_rows, chunk):
-        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import build_full_recall_rows
+        from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import build_full_recall_rows
 
         full_recall_end = (self.budget + 1) * self.ratio
         rows = max(0, min(available_rows, full_recall_end - self.first_position))
@@ -985,7 +980,7 @@ def _compact_c8_context(layer, query, cache, table, block_size, selected, prepar
         slots = slice(requests.start * queries, requests.stop * queries)
         ids = selected[requests].reshape(size, queries * width)
         if getattr(layer, "decode_data_fusions", False):
-            from vllm_ascend.ops.triton.hy_v4_flash.cache import gather_packed_c8_rows
+            from vllm_ascend.ops.triton.hy_v4_flash.gather_packed_c8_rows import gather_packed_c8_rows
 
             packed = gather_packed_c8_rows(cache, table[requests], block_size, ids)
         else:
@@ -1032,7 +1027,7 @@ def _attend_decode_request(
         and index_query.is_contiguous()
         and index_weight.is_contiguous()
     ):
-        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import select_pages
+        from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import select_pages
 
         selected = select_pages(
             index_query[start:stop],
@@ -1125,7 +1120,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and query.device.type == "npu"
     ):
         if getattr(layer, "decode_data_fusions", False):
-            from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import window_c8_selection
+            from vllm_ascend.ops.triton.hy_v4_flash.window_c8_selection import window_c8_selection
 
             selected, metadata = window_c8_selection(logical, window)
         else:
@@ -1168,7 +1163,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         direct_rows = _can_gather_decode_rows(layer, cache, query.dtype)
         if direct_rows:
             rows = empty_packed_c8_rows(num_tokens, window, query.device)
-            from vllm_ascend.ops.triton.hy_v4_flash.cache import gather_compact_c8_batch
+            from vllm_ascend.ops.triton.hy_v4_flash.gather_compact_c8 import gather_compact_c8_batch
 
             rows = gather_compact_c8_batch(
                 cache, meta.block_table[:batch_size], block_size, selected, num_queries, output=rows
@@ -1244,7 +1239,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     batched_selected = None
     # Keep paged selection within request counts with validated model accuracy.
     if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and batch_size in (2, 4, 8):
-        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import prepare_paged_indexpool_selection, select_pages
+        from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import prepare_paged_indexpool_selection, select_pages
 
         logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")
         if batch_size == 8:
@@ -1445,7 +1440,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8
 
             if getattr(layer, "decode_data_fusions", False):
-                from vllm_ascend.ops.triton.hy_v4_flash.cache import gather_packed_c8_rows
+                from vllm_ascend.ops.triton.hy_v4_flash.gather_packed_c8_rows import gather_packed_c8_rows
 
                 packed = gather_packed_c8_rows(cache, table, block_size, selected)
             else:
@@ -1528,7 +1523,7 @@ def _write_decode_pool(layer, cache, table, keys, first, end, block_size):
     sidecar = {"c8_pages": (layer.decode_index_pages, scales)} if scales is not None else {}
     layer.ops.copy_pool_keys(cache, table, keys, first, block_size, ratio, write=True, end_group=end, **sidecar)
     if layer.decode_index_pages is not None and scales is None:
-        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import write_pages
+        from vllm_ascend.ops.triton.hy_v4_flash.write_indexpool_pages import write_pages
 
         write_pages(keys, layer.decode_index_pages, table, first, end, block_size)
 
