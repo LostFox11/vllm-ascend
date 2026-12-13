@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Draft attention must replace target-cache queries without mutating history."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -128,6 +130,20 @@ def test_draft_c8_codec_uses_shared_packer_without_changing_bytes(monkeypatch):
     expected = payload.float().reshape(2, 4, 128) * scales.reshape(2, 4, 1)
     torch.testing.assert_close(restored[:, :512], expected.flatten(1), rtol=0, atol=0)
     torch.testing.assert_close(restored[:, 512:], rope.float(), rtol=0, atol=0)
+
+
+def test_process_weights_caches_projections_for_standard_decode(monkeypatch):
+    layer = DFlyAttention.__new__(DFlyAttention)
+    torch.nn.Module.__init__(layer)
+    layer.register_buffer("_decode_key_projection", None, persistent=False)
+    layer.register_buffer("_decode_value_projection", None, persistent=False)
+    layer.kv_b_proj = SimpleNamespace(weight=SimpleNamespace(device=SimpleNamespace(type="npu")))
+    wk, wv = torch.randn(2, 3, 4), torch.randn(2, 5, 4)
+    monkeypatch.setattr(layer, "_kv_b_weights", lambda: (wk, wv))
+    layer.process_weights_after_loading()
+    assert layer._decode_key_projection is not None and layer._decode_value_projection is not None
+    torch.testing.assert_close(layer._decode_key_projection, wk)
+    torch.testing.assert_close(layer._decode_value_projection, wv.transpose(1, 2))
 
 
 def test_residual_fallback_preserves_inputs_and_rounding():
