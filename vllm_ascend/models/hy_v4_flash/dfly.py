@@ -20,24 +20,31 @@ from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_default_torch_dtype
 
-from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
-from vllm_ascend.device.device_config import get_ascend_device_type, is_950
-from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
+from vllm_ascend.device.device_config import is_950
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.models.hy_v4_flash.dfly_attention import (
-    ATTENTION_BATCH_CHUNK,
+from vllm_ascend.models.hy_v4_flash.attention_utils import (
     FP8,
-    cache_slots,
+    MLA_KV_LORA_RANK,
+    MLA_ROPE_HEAD_DIM,
+    MXFP8_GROUP_SIZE,
+    MXFP8_HIDDEN_ALIGNMENT,
+    absorb_mla_query,
     dequantize_c8_rows,
-    draft_c8_attention,
-    draft_paged_c8_attention,
+    gather_paged_kv,
     head_bmm,
     mla_attention_probs,
+    pack_mla_kv,
+    quantize_c8_latent,
+    split_kv_b_weights,
+)
+from vllm_ascend.models.hy_v4_flash.dfly_attention import (
+    ATTENTION_BATCH_CHUNK,
+    draft_c8_attention,
+    draft_paged_c8_attention,
 )
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.hy_v4_flash.gated_residual import gated_residual
-from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_paged_field
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.ops.triton.step5.fused_add_rms_norm import rounded_add_rms_norm
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
@@ -47,8 +54,26 @@ logger = init_logger_ascend(__name__)
 
 CHECKPOINT_PREFIX = HYV4DFlyForCausalLM.checkpoint_prefix
 MODEL_PREFIX = "dfly"
-ACL_FORMAT_ND = 2
-# Bound the temporary gathered KV and FP32 value tensors for wide draft graphs.
+
+
+def _supports_a5_draft_fusions() -> bool:
+    return is_950()
+
+
+def _mxfp8_fusion_scheme(x: torch.Tensor, linear: nn.Module) -> AscendFp8BlockLinearMethod | None:
+    scheme = getattr(getattr(linear, "quant_method", None), "quant_method", None)
+    if (
+        isinstance(scheme, AscendFp8BlockLinearMethod)
+        and scheme.use_mxfp8
+        and scheme.mxfp8_method.group_size == MXFP8_GROUP_SIZE
+        and not any(getattr(linear, "mxfp8_tp_padding", (0, 0)))
+        and x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and x.shape[-1] % MXFP8_HIDDEN_ALIGNMENT == 0
+    ):
+        return scheme
+    return None
 
 
 def _dual_rms_concat(a: torch.Tensor, b: torch.Tensor, norm_a, norm_b) -> torch.Tensor:
@@ -72,7 +97,7 @@ def _dual_rms_concat(a: torch.Tensor, b: torch.Tensor, norm_a, norm_b) -> torch.
 def _draft_add_rms_norm(hidden: torch.Tensor, residual: torch.Tensor, norm) -> tuple[torch.Tensor, torch.Tensor]:
     """Keep the residual out of place while fusing its addition and norm."""
     if (
-        get_ascend_device_type() != AscendDeviceType.A5
+        not _supports_a5_draft_fusions()
         or hidden.device.type != "npu"
         or hidden.dtype != torch.bfloat16
         or hidden.shape != residual.shape
@@ -131,7 +156,7 @@ class DFlyAttention(nn.Module):
 
     def __init__(self, vllm_config, config, layer_idx, prefix):
         super().__init__()
-        if config.kv_lora_rank != 512 or config.qk_rope_head_dim != 64:
+        if config.kv_lora_rank != MLA_KV_LORA_RANK or config.qk_rope_head_dim != MLA_ROPE_HEAD_DIM:
             raise ValueError("HY4 DFly requires a 512-wide MLA latent and 64 rotary dimensions")
         self.layer_name = f"{prefix}.attn"
         self.latent_dim, self.rope_dim = config.kv_lora_rank, config.qk_rope_head_dim
@@ -140,7 +165,6 @@ class DFlyAttention(nn.Module):
         self.local_heads = config.num_attention_heads // get_tensor_model_parallel_world_size()
         self.scale = (self.nope_dim + self.rope_dim) ** -0.5
         self.use_fp8_cache = vllm_config.cache_config.cache_dtype == "fp8"
-        self.use_pd_decode = is_decode_consumer(vllm_config)
         quant, hidden = vllm_config.quant_config, config.hidden_size
         self.q_a_proj = ReplicatedLinear(
             hidden, config.q_lora_rank, bias=False, quant_config=quant, prefix=f"{prefix}.q_a_proj"
@@ -184,8 +208,9 @@ class DFlyAttention(nn.Module):
         self.learnable_sink_param = make_attention_sink(self.local_heads, torch.float32)
         self.register_buffer("_decode_key_projection", None, persistent=False)
         self.register_buffer("_decode_value_projection", None, persistent=False)
-        self.fuse_swa_q_norm = is_950() and hasattr(torch.ops.npu, "npu_rms_norm_dynamic_mx_quant")
-        self.fuse_output_gate = is_950() and HAS_TRITON and vllm_config.model_config.dtype == torch.bfloat16
+        a5_fusions = _supports_a5_draft_fusions()
+        self.fuse_swa_q_norm = a5_fusions and hasattr(torch.ops.npu, "npu_rms_norm_dynamic_mx_quant")
+        self.fuse_output_gate = a5_fusions and HAS_TRITON and vllm_config.model_config.dtype == torch.bfloat16
         if self.fuse_output_gate:
             register_flash_attention_gate_warmup(vllm_config.model_config.dtype, self.local_heads * self.v_dim)
         self.target_attention = cast(ref[DFlyTargetAttention], None)
@@ -195,27 +220,20 @@ class DFlyAttention(nn.Module):
 
     def _project_query(self, hidden):
         query = self.q_a_proj(hidden)[0]
-        scheme = getattr(self.q_b_proj.quant_method, "quant_method", None)
         norm = self.q_a_layernorm
+        scheme = _mxfp8_fusion_scheme(query, self.q_b_proj) if self.fuse_swa_q_norm else None
         if (
-            self.fuse_swa_q_norm
-            and isinstance(scheme, AscendFp8BlockLinearMethod)
-            and scheme.use_mxfp8
-            and scheme.mxfp8_method.group_size == 32
-            and not any(getattr(self.q_b_proj, "mxfp8_tp_padding", (0, 0)))
-            and query.device.type == "npu"
-            and query.dtype == norm.weight.dtype == torch.bfloat16
-            and query.ndim == 2
+            scheme is not None
+            and norm.weight.dtype == torch.bfloat16
             and query.numel() > 0
             and query.is_contiguous()
-            and query.shape[-1] % 64 == 0
             and (getattr(norm, "bias", None) is None or not getattr(norm, "bias_loaded", True))
         ):
             quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
                 query,
                 norm.weight,
                 epsilon=norm.variance_epsilon,
-                dst_type=torch.float8_e4m3fn,
+                dst_type=FP8,
                 scale_alg=scheme.mxfp8_method.dynamic_mx_quant_scale_alg,
             )
             return self.q_b_proj(PreparedLinearInput(quantized, scale, query.dtype))[0]
@@ -241,7 +259,7 @@ class DFlyAttention(nn.Module):
         return self.post_proj_norm(output) if self.post_proj_norm is not None else output
 
     def process_weights_after_loading(self):
-        if not self.use_pd_decode or self.kv_b_proj.weight.device.type != "npu":
+        if self.kv_b_proj.weight.device.type != "npu":
             return
         wk, wv = self._kv_b_weights()
         wv = wv.transpose(1, 2)
@@ -260,66 +278,29 @@ class DFlyAttention(nn.Module):
         out.copy_(head_bmm(context, wv).reshape_as(out))
 
     def _pack_kv(self, latent, rope):
-        if not self.use_fp8_cache:
-            return torch.cat((latent, rope), dim=-1)
-        payload, scales = self._quantize_c8(latent)
-        return pack_c8_components(payload, rope.contiguous(), scales)
+        return pack_mla_kv(latent, rope, use_fp8_cache=self.use_fp8_cache, quantize_fn=self._quantize_c8)
 
     @staticmethod
     def _quantize_c8(latent):
-        return torch_npu.npu_dynamic_block_quant(
-            latent.contiguous().unsqueeze(1),
-            dst_type=torch.float8_e4m3fn,
-            row_block_size=1,
-            col_block_size=SFA_QSFA_TILE_SIZE,
-        )
+        return quantize_c8_latent(latent)
 
     def _kv_b_weights(self):
-        weight = self.kv_b_proj.weight.data
-        if torch_npu.get_npu_format(weight) != ACL_FORMAT_ND:
-            weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_ND)
-        return weight.reshape(self.local_heads, self.nope_dim + self.v_dim, self.latent_dim).split(
-            (self.nope_dim, self.v_dim), dim=1
+        return split_kv_b_weights(
+            self.kv_b_proj.weight.data, self.local_heads, self.nope_dim, self.v_dim, self.latent_dim
         )
 
     def _absorb_query(self, q_nope, q_pe):
-        wk = self._decode_key_projection
-        wv = self._decode_value_projection
-        if wk is None:
-            wk, wv = self._kv_b_weights()
-            wk = wk.contiguous()
-            wv = wv.transpose(1, 2).contiguous()
-        q_latent = head_bmm(q_nope, wk)
-        return torch.cat((q_latent, q_pe), dim=-1), wv
+        return absorb_mla_query(
+            q_nope,
+            q_pe,
+            self._decode_key_projection,
+            self._decode_value_projection,
+            self._kv_b_weights,
+        )
 
     @staticmethod
     def _gather(cache, block_table, block_size, positions, columns: slice):
-        start, end, step = columns.indices(cache.shape[-1])
-        if (
-            HAS_TRITON
-            and cache.device.type == "npu"
-            and cache.dtype == torch.uint8
-            and cache.ndim == 2
-            and cache.is_contiguous()
-            and cache.storage_offset() % 4 == 0
-            and cache.shape[-1] % 4 == 0
-            and step == 1
-            and 0 < end - start <= 1024
-            and start % 4 == end % 4 == 0
-            and positions.device == block_table.device == cache.device
-            and positions.dtype in (torch.int32, torch.int64)
-            and block_table.dtype in (torch.int32, torch.int64)
-            and positions.is_contiguous()
-            and block_table.ndim in (1, 2)
-            and block_table.stride(-1) == 1
-            and (block_table.ndim == 1 or (positions.ndim == 2 and positions.shape[0] <= block_table.shape[0]))
-        ):
-            return gather_paged_field(cache, block_table, positions, block_size, start, end)
-        # Gather from dense rows before slicing fields. A column slice of the
-        # full cache can cause torch-npu to materialize every page for each read.
-        slots = cache_slots(block_table, block_size, positions)
-        rows = cache.index_select(0, slots.flatten())[:, columns].contiguous()
-        return rows.view(*positions.shape, rows.shape[-1])
+        return gather_paged_kv(cache, block_table, block_size, positions, columns)
 
     def bind_target(self, source):
         # Weak ownership: registering the target as a submodule would make it
@@ -366,7 +347,7 @@ class DFlyAttention(nn.Module):
         query_kv = self._pack_kv(kv_c, k_pe).reshape(batch, width, -1)
         flat_query_kv = query_kv.flatten(0, 1)
         share_history = (
-            is_950()
+            _supports_a5_draft_fusions()
             and query.device.type == "npu"
             and self.use_fp8_cache
             and cache.dtype == torch.uint8
@@ -415,24 +396,14 @@ class DFlyFeedForward(HYV4FeedForward):
 
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
-        scheme = getattr(self.down_proj.quant_method, "quant_method", None)
-        if not (
-            is_950()
-            and gate_up.device.type == "npu"
-            and gate_up.dtype == torch.bfloat16
-            and gate_up.ndim == 2
-            and gate_up.shape[-1] % 64 == 0
-            and isinstance(scheme, AscendFp8BlockLinearMethod)
-            and scheme.use_mxfp8
-            and scheme.mxfp8_method.group_size == 32
-            and not any(getattr(self.down_proj, "mxfp8_tp_padding", (0, 0)))
-        ):
+        scheme = _mxfp8_fusion_scheme(gate_up, self.down_proj) if _supports_a5_draft_fusions() else None
+        if scheme is None:
             return self.down_proj(self.act_fn(gate_up))[0]
         quantized, scale = torch_npu.npu_swiglu_mx_quant(
             gate_up,
             activate_left=True,
             swiglu_mode=0,
-            dst_type=torch.float8_e4m3fn,
+            dst_type=FP8,
             scale_alg=scheme.mxfp8_method.dynamic_mx_quant_scale_alg,
         )
         return self.down_proj(PreparedLinearInput(quantized, scale, gate_up.dtype))[0]
@@ -500,7 +471,7 @@ class FlashDFlyDraft(nn.Module):
         self._lm_head = None
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.logits_processor.use_all_gather = True
-        self.logits_processor.use_npu_fp32_head = is_decode_consumer(vllm_config) and is_950()
+        self.logits_processor.use_npu_fp32_head = is_decode_consumer(vllm_config) and _supports_a5_draft_fusions()
         self.ffn_width = None
 
     def bind_lm_head(self, head: nn.Module) -> None:
