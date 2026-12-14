@@ -1,0 +1,16 @@
+pr: 62
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash on Ascend 950DT reuses sliding-window KV rows and batches
+      INT8 group-16 Engram lookups during Decode. In the initial disaggregated 2P2D
+      test at concurrency 16 with 131072 input tokens and 1024 output tokens,
+      mean steady TPOT fell from 10.83 to 10.13 ms and AISBench steady
+      output throughput rose 7.18%. In a separate 4P4D test at concurrency 32
+      with the same input and output lengths, further Decode optimizations
+      raised mean AISBench steady output throughput from 3332 to 3950 tokens/s
+      and reduced mean TPOT from 8.97 to 7.63 ms relative to the initial revision.
+      The CPU lookup can use four OpenMP threads per Decode worker.
+    model: hy4-flash
+    hardware:
+      - 950DT

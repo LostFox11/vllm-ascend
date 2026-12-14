@@ -211,3 +211,24 @@ def test_decode_policy_distinguishes_mixed_service_from_kv_consumer(monkeypatch,
     monkeypatch.setattr(flash_config, "is_950", lambda: ascend_950)
     assert flash_config.is_decode_consumer(config) == (role == "kv_consumer")
     assert flash_config.uses_decode_fusions(config) == (ascend_950 and role != "kv_producer")
+
+
+@pytest.mark.parametrize("rank,g16,expected", [(None, True, 0), (0, True, 0), (1, False, 0), (2, True, 2)])
+def test_shared_engram_read_prefault(rank, g16, expected, monkeypatch):
+    monkeypatch.setattr(runtime.sys, "platform", "linux")
+    advise = Mock()
+    buf = NS(shm=NS(buf=NS(obj=NS(madvise=advise))))
+    e = NS(
+        _shared_group=None if rank is None else NS(rank_in_group=rank),
+        int8=g16,
+        scale_group=16,
+        dim=96,
+        _host_buffers={"weight": buf, "scale": buf},
+    )
+    runtime._prefault_g16_tables(e)
+    assert advise.call_count == expected
+    if expected:
+        advise.assert_called_with(22)
+        advise.side_effect = OSError("old kernel")
+        runtime._prefault_g16_tables(e)
+        assert advise.call_count == expected + 1

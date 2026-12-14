@@ -110,6 +110,9 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         self._short_indexpool_capture = False
         self.native_decode_attention = not reuse_target and uses_decode_fusions(vllm_config)
         self.decode_data_fusions = self.native_decode_attention and HAS_TRITON
+        self.parallel_decode_projections = (
+            self.decode_data_fusions and self.use_pd_decode and vllm_config.parallel_config.tensor_parallel_size == 1
+        )
         self.decode_index_pages = None
         self.decode_index_scales = None
         self.ops = cast(Any, triton_ops.PrefillAttentionOps if self.use_cann_prefill else triton_ops)
@@ -422,8 +425,50 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         logits = self.linear_gate(hidden_states)[0]
         return logits if fuse_gate else logits.sigmoid()
 
+    @staticmethod
+    def _decode_rotary_factors(cache, table, positions, stream):
+        # One forward only. Retain owners so Python cannot recycle their identities.
+        key = (id(table), id(positions), stream)
+        if key not in cache:
+            cos, sin = table[positions].chunk(2, dim=-1)
+            cache[key] = (table, positions, cos.contiguous(), sin.contiguous())
+        else:
+            logger.info_once("HYV4 Decode reuses gathered MRoPE tables.")
+        return cache[key][2:]
+
     def _rotate_qk(self, positions, q_pe, k_pe):
         rope = self.rotary_emb
+        if (
+            getattr(self, "decode_data_fusions", False)
+            and self.use_pd_decode
+            and q_pe.device.type == "npu"
+            and q_pe.dtype == k_pe.dtype == torch.bfloat16
+            and positions.ndim == 2
+            and positions.shape == (3, q_pe.shape[0])
+            and getattr(rope, "mrope_interleaved", False)
+            and rope.head_size == rope.rotary_dim == self.rope_dim == 64
+            and torch.npu.is_current_stream_capturing()
+        ):
+            from vllm_ascend.ops.rotary_embedding import AscendMRotaryEmbedding
+
+            if type(rope) is AscendMRotaryEmbedding:
+                from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
+
+                table = rope._match_cos_sin_cache_dtype(q_pe)
+                stream = torch.npu.current_stream(q_pe.device).npu_stream
+                cache = get_forward_context().additional_kwargs.setdefault("hy4_decode_mrope", {})
+                cos, sin = self._decode_rotary_factors(cache, table, positions, stream)
+                return triton_mrope(
+                    q_pe,
+                    k_pe,
+                    cos,
+                    sin,
+                    rope.mrope_section,
+                    rope.head_size,
+                    rope.rotary_dim,
+                    rope.mrope_interleaved,
+                    rope.is_neox_style,
+                )
         if (
             self.use_eager_prefill_rotary
             and positions.ndim == 2
@@ -479,6 +524,26 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 return q.reshape_as(q_pe), k.reshape_as(k_pe)
         return rope(positions, q_pe, k_pe)
 
+    def _decode_input_scheme(self):
+        # The original linear wrappers retain their own weight, matmul and TP semantics.
+        query, kv, gate = self.q_a_proj, self.kv_a_proj_with_mqa, self.linear_gate
+        scheme = getattr(query.quant_method, "quant_method", None)
+        if not isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod) or scheme.group_size != 32:
+            return None, False
+
+        def compatible(layer):
+            other = getattr(layer.quant_method, "quant_method", None)
+            return (
+                type(other) is type(scheme)
+                and other.group_size == scheme.group_size
+                and other.dynamic_mx_quant_scale_alg == scheme.dynamic_mx_quant_scale_alg
+                and getattr(layer, "mxfp8_tp_padding", (0, 0)) == getattr(query, "mxfp8_tp_padding", (0, 0))
+            )
+
+        if not compatible(kv):
+            return None, False
+        return scheme, compatible(gate) and getattr(gate, "custom_op", None) is None
+
     def forward(self, positions, hidden_states):
         needs_meta = self.use_cann_prefill or self.fuse_attn_output_gate or self.overlap_attn_output_gate
         meta = get_flash_attention_metadata(self.layer_name) if needs_meta else None
@@ -492,16 +557,76 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         )
         q_a = None
         kv = None
+        gate_input = hidden_states
+        kv_input = hidden_states
+        kv_stream = None
+        if (
+            graph_decode
+            and getattr(self, "decode_data_fusions", False)
+            and hidden_states.ndim == 2
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.device.type == "npu"
+            and torch.npu.is_current_stream_capturing()
+        ):
+            scheme, share_gate = self._decode_input_scheme()
+            if scheme is not None:
+                prepared = scheme.prepare_input_for_overlap(self.q_a_proj, hidden_states)
+                if prepared is not None:
+                    # Read the same MXFP8 input on two streams. Retain the
+                    # original GEMMs, including their tiling and output dtype.
+                    if (
+                        self.parallel_decode_projections
+                        and 6 <= hidden_states.shape[0] <= 48
+                        and prepared.scale is not None
+                    ):
+                        main = torch.npu.current_stream(hidden_states.device)
+                        kv_stream = _prefill_index_projection_stream(hidden_states.device)
+                        kv_stream.wait_stream(main)
+                        with npu_stream_switch(kv_stream, enabled=True):
+                            prepared.quantized.record_stream(kv_stream)
+                            prepared.scale.record_stream(kv_stream)
+                            kv = self.kv_a_proj_with_mqa(prepared)[0]
+                        logger.info_once("HYV4 Decode overlaps KV-A with query projection at TP1.")
+                    q_a = self.q_a_proj(prepared)[0]
+                    kv_input = prepared
+                    if share_gate:
+                        gate_input = prepared
+                    logger.info_once("HYV4 Decode reuses Q/KV MXFP8 input (gate=%s).", share_gate)
+            else:
+                logger.info_once(
+                    "HYV4 Decode uses separate input quantization for %s.", type(self.q_a_proj.quant_method)
+                )
         if full_prefill and hidden_states.ndim == 2 and hidden_states.dtype == torch.bfloat16:
             if self._prefill_input_projection is not None:
                 q_a, kv = self._project_prefill_input(hidden_states, self._prefill_input_projection)
             elif self._prefill_shared_input_schemes is not None:
                 q_a, kv = self._project_prefill_shared_input(hidden_states)
         q, q_c = self._project_query(hidden_states) if q_a is None else self._project_query(hidden_states, q_a=q_a)
-        if kv is None:
-            kv = self.kv_a_proj_with_mqa(hidden_states)[0]
+        if kv_stream is not None:
+            main.wait_stream(kv_stream)
+            assert kv is not None
+            kv.record_stream(main)
+        elif kv is None:
+            kv = self.kv_a_proj_with_mqa(kv_input)[0]
         q = q.reshape(-1, self.local_heads, self.nope_dim + self.rope_dim)
-        if (
+        pack_decode = (
+            graph_decode
+            and getattr(self, "decode_data_fusions", False)
+            and self.use_pd_decode
+            and q.device.type == "npu"
+            and q.dtype == kv.dtype == torch.bfloat16
+            and 0 < q.shape[0] <= 48
+            and q.is_contiguous()
+            and kv.is_contiguous()
+            and self.local_heads in (32, 64)
+            and (self.nope_dim, self.latent_dim, self.rope_dim) == (192, 512, 64)
+            and torch.npu.is_current_stream_capturing()
+        )
+        if pack_decode:
+            # Also materialize the two slices required by RMSNorm and BMM.
+            q_nope, q_pe, kv_c, k_pe = triton_ops.pack_attention_projections(q, kv, self.rope_dim, decode=True)
+            logger.info_once("HYV4 Decode packs all four projection fields together.")
+        elif (
             full_prefill
             and cast(FlashAttentionMetadata, meta).query_start_loc[-1] == q.shape[0] > 0
             and self.use_eager_prefill_rotary
@@ -530,7 +655,21 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         q_pe, k_pe = self._rotate_qk(positions, *rotary_inputs)
         q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
         out_shape = (q.shape[0], self.local_heads * self.v_dim)
-        out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)
+        # Graph window attention writes every live and padded output row.
+        full_window = (
+            graph_decode
+            and self.use_pd_decode
+            and self.native_decode_attention
+            and self.use_fp8_cache
+            and self.indexer is None
+            and self.local_heads == 64
+            and min(self.window, self.max_model_len) == 512
+            and q.shape[0] == meta.query_start_loc[-1] > 0
+            and q.shape[0] == 6 * meta.decode_seq_lens.shape[0]
+            and q.device.type == "npu"
+            and q.dtype == torch.bfloat16
+        )
+        out = hidden_states.new_empty(out_shape) if full_prefill or full_window else hidden_states.new_zeros(out_shape)
         fuse_gate = self.fuse_attn_output_gate and graph_decode and self._can_fuse_output_gate(out)
         prefill_overlap = self.use_cann_prefill and full_prefill and q.shape[0] >= 2048
         overlap_gate = (
@@ -547,8 +686,13 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             )
             gate_stream.wait_stream(main_stream)
             with npu_stream_switch(gate_stream, enabled=True):
-                hidden_states.record_stream(gate_stream)
-                gate = self._project_output_gate(hidden_states, fuse_gate)
+                if isinstance(gate_input, PreparedLinearInput):
+                    gate_input.quantized.record_stream(gate_stream)
+                    assert gate_input.scale is not None
+                    gate_input.scale.record_stream(gate_stream)
+                else:
+                    gate_input.record_stream(gate_stream)
+                gate = self._project_output_gate(gate_input, fuse_gate)
 
         out = self._forward_paged(
             hidden_states, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, reuse_prefill_output=full_prefill
@@ -557,7 +701,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             main_stream.wait_stream(gate_stream)
             gate.record_stream(main_stream)
         else:
-            gate = self._project_output_gate(hidden_states, fuse_gate)
+            gate = self._project_output_gate(gate_input, fuse_gate)
 
         if fuse_gate:
             native_decode = self.native_decode_attention and is_decode_batch(meta)

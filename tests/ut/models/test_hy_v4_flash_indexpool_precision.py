@@ -287,3 +287,22 @@ def test_ascend_checkpoint_mapper_keeps_separate_mla_projections(projection):
     assert mapped[0][0] == name
     assert mapped[0][1] is weight
     assert not hasattr(weight, "shard_id")
+
+
+def test_query_rope_reuses_only_matching_positions(monkeypatch):
+    monkeypatch.setattr(compressed_indexer, "get_flash_attention_metadata", lambda name: None)
+    monkeypatch.setattr(compressed_indexer, "is_decode_batch", lambda meta: True)
+    pool = compressed_indexer.FlashIndexPool.__new__(compressed_indexer.FlashIndexPool)
+    torch.nn.Module.__init__(pool)
+    pool.theta, pool.rope_dim = 10000.0, 64
+    pool.sections, pool.interleaved = (12, 10, 10), True
+    pool._decode_inverse_frequency = pool._decode_rope_axis = None
+    root = torch.arange(18).view(3, 6)
+    query = torch.randn(4, 16, 128, dtype=torch.bfloat16)
+    cache = {}
+    for start, stream, count in [(0, 1, 1), (0, 1, 1), (1, 1, 2), (1, 2, 3)]:
+        positions = root[:, start : start + 4]
+        expected = pool.rotate(query, positions)
+        actual = pool.rotate(query, positions, decode_rope_cache=(cache, root, stream))
+        assert torch.equal(actual, expected)
+        assert len(cache) == count

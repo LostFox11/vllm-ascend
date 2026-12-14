@@ -53,6 +53,7 @@ def test_native_gate_dispatch_uses_own_layer(layer_context, monkeypatch, own_dec
     torch.nn.Module.__init__(layer)
     layer.layer_name = "layers.8.attn"
     layer.native_decode_attention = layer.fuse_attn_output_gate = True
+    layer.use_pd_decode = False
     layer.use_cann_prefill = layer.overlap_attn_output_gate = layer.sequence_parallel_output = False
     layer.local_heads = 1
     layer.latent_dim = layer.nope_dim = layer.rope_dim = layer.v_dim = 2
