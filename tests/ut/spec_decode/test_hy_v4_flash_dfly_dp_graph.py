@@ -285,49 +285,41 @@ def test_replay_refreshes_captured_metadata_as_batch_changes():
     assert spec.cudagraph_manager.run_fullgraph.call_count == 3
 
 
-def test_set_attn_derives_draft_block_table_width_after_kv_auto_fit():
-    spec = make_speculator(3)
-    # Simulate draft loading at 128K context before KV auto-fit reduces to 32K.
-    spec.vllm_config.model_config.max_model_len = 131072
+def test_set_attn_binds_target_block_table_width_after_kv_auto_fit():
+    spec = make_speculator()
     source = spec.target.model.layers[0].self_attn
     source.kv_cache = torch.zeros(1, 1, 128, 576)
+    spec.vllm_config.model_config.max_model_len = 131072
     spec.reuse = target_reuse.AscendDFlyTargetReuse(
         spec.target, spec.model, spec.vllm_config, spec.max_num_tokens, spec.query_capacity, spec.device
     )
+    source.topk_snapshot.fill_(-1)
+
     spec.vllm_config.model_config.max_model_len = 32768
-    spec.max_model_len_gpu = torch.tensor(32768, dtype=torch.int32)
-    kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["target.0"])])
-    block_tables = SimpleNamespace(
-        block_tables=[SimpleNamespace(gpu=torch.zeros((spec.max_num_reqs, 256), dtype=torch.int32))]
+    spec.max_model_len_gpu.fill_(32768)
+    target_table = torch.full((spec.max_num_reqs, 256), 7, dtype=torch.int32)
+    other_table = torch.zeros((spec.max_num_reqs, 64), dtype=torch.int32)
+    block_tables = SimpleNamespace(input_block_tables=[other_table, target_table])
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(layer_names=["target.other"]),
+            SimpleNamespace(layer_names=[source.layer_name]),
+        ]
     )
     spec.set_attn(spec.model_state, kv_cache_config, block_tables, None, [])
-    spec._prepare_query(None, 0, spec.query_capacity)
-    captured = spec.reuse.metadata["draft.0"]
-    assert captured.block_table.shape == (spec.query_capacity, 256)
 
-    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 18, 3)
-    spec.cudagraph_manager = SimpleNamespace(dispatch=lambda *args, **kwargs: desc, run_fullgraph=Mock())
-    inputs = target_inputs(spec, 2)
-    input_batch = SimpleNamespace(
-        num_reqs=2,
-        query_start_loc=inputs.query_start_loc,
-        positions=inputs.positions,
-        idx_mapping=inputs.idx_mapping,
-        seq_lens_cpu_upper_bound=torch.zeros(2, dtype=torch.int32),
-    )
-    target_table = torch.full((2, 256), 7, dtype=torch.int32)
-    run_propose(
-        spec,
-        input_batch,
-        attn_metadata={"target.0": SimpleNamespace(block_table_tensor=target_table)},
-        last_hidden_states=inputs.last_hidden_states,
-        num_sampled=inputs.num_sampled,
-        num_rejected=inputs.num_rejected,
-        last_sampled=inputs.last_sampled,
-        temperature=inputs.temperature,
-        seeds=inputs.seeds,
-    )
-    assert captured.block_table[:2].eq(7).all() and captured.block_table[2:].eq(0).all()
+    spec._prepare_query(None, 0, spec.query_capacity)
+    captured = spec.reuse.metadata["draft.0"].block_table
+    assert captured.shape == target_table.shape
+    captured[2:].fill_(99)
+
+    with spec.reuse.use_target_metadata({source.layer_name: SimpleNamespace(block_table_tensor=target_table)}):
+        spec._prepare_query(target_inputs(spec, 2), 2, spec.query_capacity)
+
+    updated = spec.reuse.metadata["draft.0"].block_table
+    assert updated.data_ptr() == captured.data_ptr()
+    torch.testing.assert_close(updated[:2], target_table[:2])
+    assert updated[2:].eq(0).all()
 
 
 def test_query_failure_restores_attention_and_temporary_state(monkeypatch):

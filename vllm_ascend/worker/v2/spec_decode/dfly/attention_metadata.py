@@ -5,11 +5,11 @@
 from typing import NamedTuple
 
 import torch
-from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.hy_v4_flash.dfly_attention import ATTENTION_BATCH_CHUNK
+from vllm_ascend.ops.triton.hy_v4_flash.prepare_draft_c8_metadata import try_prepare_draft_c8_metadata
 
 from .cache_config import mirror_specs, uses_c8_mirror
 
@@ -41,104 +41,45 @@ def build_reuse_indices(target_rows, anchor, width, window, active):
         ),
         dim=-1,
     )
-    return result.masked_fill(~active[:, None, None], -1).to(torch.int32)
-
-
-def _extract_group_table_widths(block_tables) -> list[int]:
-    if block_tables is None:
-        return []
-    tables = getattr(block_tables, "block_tables", None)
-    if tables is not None:
-        return [int(getattr(table, "gpu", table).shape[1]) for table in tables]
-    input_tables = getattr(block_tables, "input_block_tables", None)
-    if input_tables is not None:
-        return [int(table.shape[1]) for table in input_tables]
-    return []
+    return result.masked_fill(~active[:, None, None], -1)
 
 
 class DFlyAttentionMetadataBuilder:
-    def __init__(self, draft, kv_layers, capacity, model_config, device):
+    def __init__(self, draft, kv_layers, capacity, max_model_len, device):
         self.config = draft.config
         self.layer_names = tuple(layer.self_attn.layer_name for layer in draft.layers)
         self.kv_layers = kv_layers
         self.query_capacity = capacity
-        self.model_config = model_config
+        self.max_model_len = max_model_len
         self.num_query_per_req = draft.query_width
         self.device = device
-        self.target_block_table_widths: dict[str, int] = {}
-        self._default_block_table_width: int | None = None
         self.query_block_tables: tuple[torch.Tensor, ...] | None = None
-        self.query_indices_buffer: torch.Tensor | None = None
         self.query_indices: tuple[torch.Tensor, ...] | None = None
 
-    def bind_target_block_tables(self, block_tables, kv_cache_config=None, target_attn_groups=None) -> None:
-        widths = _extract_group_table_widths(block_tables)
-        if not widths:
-            return
-        self.target_block_table_widths.clear()
-        for gid, group in enumerate(getattr(kv_cache_config, "kv_cache_groups", None) or ()):
-            if gid < len(widths):
-                for name in getattr(group, "layer_names", ()):
-                    self.target_block_table_widths[name] = widths[gid]
-        for gid, entry in enumerate(target_attn_groups or ()):
-            if gid < len(widths):
-                groups = (entry,) if hasattr(entry, "layer_names") else entry
-                for group in groups:
-                    for name in getattr(group, "layer_names", ()):
-                        self.target_block_table_widths.setdefault(name, widths[gid])
-        self._default_block_table_width = widths[0] if len(widths) == 1 else None
-        self.query_block_tables = None
+    def init_block_tables(self, widths: tuple[int, ...]) -> None:
+        self.query_block_tables = tuple(
+            torch.zeros((self.query_capacity, width), dtype=torch.int32, device=self.device) for width in widths
+        )
 
-    def _resolve_table_width(self, source, target_metadata=None) -> int:
-        width = self.target_block_table_widths.get(source.layer_name, self._default_block_table_width)
-        if width is not None:
-            return width
-        if target_metadata is not None and source.layer_name in target_metadata:
-            target = target_metadata[source.layer_name]
-            current = getattr(target, "block_table_tensor", None)
-            if current is None:
-                current = getattr(target, "block_table", None)
-            if current is not None:
-                return int(current.shape[1])
-        max_len = self.model_config if isinstance(self.model_config, int) else self.model_config.max_model_len
-        return cdiv(max_len, source.kv_cache.shape[2])
-
-    def init_attention_buffers(self, target_metadata=None) -> None:
+    def _init_attention_buffers(self):
         if self.query_block_tables is None:
-            self.query_block_tables = tuple(
-                torch.zeros(
-                    (self.query_capacity, self._resolve_table_width(source, target_metadata)),
-                    dtype=torch.int32,
-                    device=self.device,
-                )
-                for source in self.kv_layers
+            self.init_block_tables(
+                tuple(cdiv(self.max_model_len, source.kv_cache.shape[2]) for source in self.kv_layers)
             )
-        if self.query_indices_buffer is None:
-            candidates = self.config.target_index_topk + (self.config.context_local_window or 0)
-            out_width = candidates + self.num_query_per_req
-            self.query_indices_buffer = torch.full(
-                (len(self.kv_layers), self.query_capacity * self.num_query_per_req, out_width),
+        if self.query_indices is not None:
+            return
+        candidates = self.config.target_index_topk + (self.config.context_local_window or 0)
+        self.query_indices = tuple(
+            torch.full(
+                (self.query_capacity, self.num_query_per_req, candidates + self.num_query_per_req),
                 -1,
-                dtype=torch.int32,
+                dtype=torch.int64,
                 device=self.device,
             )
-            self.query_indices = tuple(
-                layer_buf.view(self.query_capacity, self.num_query_per_req, out_width)
-                for layer_buf in self.query_indices_buffer
-            )
+            for _ in self.kv_layers
+        )
 
-    def build(
-        self,
-        positions,
-        snapshots,
-        layer_snapshot_slots,
-        target_metadata,
-        active,
-        source_rows,
-        anchors,
-        num_reqs,
-        batch,
-    ):
+    def build(self, positions, snapshots, target_metadata, active, source_rows, anchors, num_reqs, batch):
         """Update persistent C8 metadata before either eager execution or replay.
 
         Unlike upstream MLA, DFlyAttention gathers history and concatenates
@@ -146,17 +87,13 @@ class DFlyAttentionMetadataBuilder:
         Native attention lengths are bounded by the fixed candidate width and
         are computed from these indices, not by a captured host max_seq_len.
         """
-        self.init_attention_buffers(target_metadata)
-        assert (
-            self.query_block_tables is not None
-            and self.query_indices_buffer is not None
-            and self.query_indices is not None
-        )
-        self._prepare_reuse_indices(snapshots, layer_snapshot_slots, active, source_rows, anchors, num_reqs, batch)
-        query_positions = positions[: batch * self.num_query_per_req].view(batch, self.num_query_per_req)
+        self._init_attention_buffers()
+        assert self.query_block_tables is not None and self.query_indices is not None
+        positions = positions[: batch * self.num_query_per_req].view(batch, self.num_query_per_req)
         metadata = {}
-        for layer_name, source, table, indices in zip(
+        for layer_name, snapshot, source, table, indices in zip(
             self.layer_names,
+            snapshots,
             self.kv_layers,
             self.query_block_tables,
             self.query_indices,
@@ -168,66 +105,42 @@ class DFlyAttentionMetadataBuilder:
                 current = getattr(target, "block_table_tensor", None)
                 if current is None:
                     current = target.block_table
-            self._prepare_block_table(table, current, num_reqs, batch)
+            self._prepare_layer_metadata(
+                snapshot, current, table, indices, active, source_rows, anchors, num_reqs, batch
+            )
             metadata[layer_name] = DFlyAttentionMetadata(
-                source.kv_cache.shape[2], table[:batch], indices[:batch], query_positions
+                source.kv_cache.shape[2], table[:batch], indices[:batch], positions
             )
         return metadata
 
-    @staticmethod
-    def _prepare_block_table(table: torch.Tensor, current: torch.Tensor | None, num_reqs: int, batch: int) -> None:
+    def _prepare_layer_metadata(self, snapshot, current, table, indices, active, source_rows, anchors, num_reqs, batch):
+        window = self.config.context_local_window or 0
+        if num_reqs and self.device.type == "npu":
+            if try_prepare_draft_c8_metadata(
+                snapshot,
+                current,
+                table,
+                indices,
+                active,
+                source_rows,
+                anchors,
+                num_reqs,
+                batch,
+                window,
+            ):
+                return
+
         # Active request slots are overwritten below. Clear only replay padding
         # so stale rows from a larger preceding batch cannot enter the graph.
         if num_reqs < batch:
             table[num_reqs:batch].zero_()
+            indices[num_reqs:batch].fill_(-1)
         if num_reqs:
-            assert current is not None
-            columns = min(table.shape[1], current.shape[1])
-            table[:num_reqs, :columns].copy_(current[:num_reqs, :columns])
-            if columns < table.shape[1]:
-                table[:num_reqs, columns:].zero_()
-
-    def _prepare_reuse_indices(
-        self,
-        snapshots: torch.Tensor,
-        layer_snapshot_slots: torch.Tensor,
-        active: torch.Tensor,
-        source_rows: torch.Tensor,
-        anchors: torch.Tensor,
-        num_reqs: int,
-        batch: int,
-    ) -> None:
-        assert self.query_indices_buffer is not None and self.query_indices is not None
-        if not self.layer_names or batch <= 0:
-            return
-        window = self.config.context_local_window or 0
-        width = self.num_query_per_req
-        if num_reqs < batch:
-            self.query_indices_buffer[:, num_reqs * width : batch * width].fill_(-1)
-        if not num_reqs:
-            return
-        if HAS_TRITON and self.device.type == "npu":
-            from vllm.models.hy_v4.common.dfly_inputs import build_dfly_reuse_indices
-
-            build_dfly_reuse_indices(
-                self.query_indices_buffer,
-                snapshots,
-                layer_snapshot_slots,
-                active,
-                source_rows,
-                anchors,
-                self.config.target_index_topk,
-                window,
-                width,
-                num_reqs,
-            )
-            return
-        slots = layer_snapshot_slots.tolist()
-        for slot, indices in zip(slots, self.query_indices, strict=True):
+            table[:num_reqs].copy_(current[:num_reqs, : table.shape[1]])
             selected = build_reuse_indices(
-                snapshots[slot, source_rows[:num_reqs]],
+                snapshot[source_rows[:num_reqs]],
                 anchors[:num_reqs],
-                width,
+                self.num_query_per_req,
                 window,
                 active[:num_reqs],
             )

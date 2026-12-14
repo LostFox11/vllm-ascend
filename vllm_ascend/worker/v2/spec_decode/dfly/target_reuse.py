@@ -5,6 +5,8 @@
 from contextlib import contextmanager
 
 import torch
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.block_table import BlockTables
 
 from vllm_ascend.models.hy_v4_flash.dfly import target_attention_layers
 
@@ -14,31 +16,29 @@ from .attention_metadata import DFlyAttentionMetadataBuilder, prepare_scratch_st
 class AscendDFlyTargetReuse:
     def __init__(self, target_model, draft, config, max_num_tokens, capacity, device):
         self.target, self.index_layers, self.kv_layers = target_attention_layers(target_model, draft.config)
-        unique_index_layers = tuple(dict.fromkeys(self.index_layers))
-        self._unique_index_layers = unique_index_layers
-        self.snapshots = torch.empty(
-            (len(unique_index_layers), max_num_tokens, draft.config.target_index_topk),
-            dtype=torch.int64,
-            device=device,
-        )
-        slot_by_layer = {}
-        for slot, attn in enumerate(unique_index_layers):
-            attn.topk_snapshot = self.snapshots[slot]
-            slot_by_layer[attn] = slot
-        self.layer_snapshot_slots = torch.tensor(
-            [slot_by_layer[attn] for attn in self.index_layers], dtype=torch.int32, device=device
-        )
+        for attn in set(self.index_layers):
+            attn.topk_snapshot = torch.empty(
+                (max_num_tokens, draft.config.target_index_topk), dtype=torch.int64, device=device
+            )
         prepare_scratch_storage(config, self.kv_layers, device)
         for layer, source in zip(draft.layers, self.kv_layers, strict=True):
             layer.self_attn.bind_target(source)
-        self.builder = DFlyAttentionMetadataBuilder(draft, self.kv_layers, capacity, config.model_config, device)
+        self.builder = DFlyAttentionMetadataBuilder(
+            draft, self.kv_layers, capacity, config.model_config.max_model_len, device
+        )
         self.metadata = {}
         self.target_metadata = None
         self.num_reqs = 0
         self.positions = None
 
-    def bind_target_block_tables(self, block_tables, kv_cache_config=None, target_attn_groups=None) -> None:
-        self.builder.bind_target_block_tables(block_tables, kv_cache_config, target_attn_groups)
+    def bind_target_block_tables(self, block_tables: BlockTables, kv_cache_config: KVCacheConfig) -> None:
+        # The runner sizes the input tables after KV cache auto-fit, before graph capture.
+        widths = {
+            name: table.shape[1]
+            for group, table in zip(kv_cache_config.kv_cache_groups, block_tables.input_block_tables, strict=True)
+            for name in group.layer_names
+        }
+        self.builder.init_block_tables(tuple(widths[source.layer_name] for source in self.kv_layers))
 
     @contextmanager
     def use_target_metadata(self, metadata):
@@ -57,22 +57,12 @@ class AscendDFlyTargetReuse:
         for source in self.kv_layers:
             if source.kv_cache.numel() == 0 or source.kv_cache.ndim != 4:
                 raise ValueError("DFly requires allocated paged target KV storage")
-        self.builder.init_attention_buffers(self.target_metadata)
-
-    def _sync_snapshots(self) -> torch.Tensor:
-        for slot, attn in enumerate(self._unique_index_layers):
-            current = attn.topk_snapshot
-            assert current is not None
-            target_view = self.snapshots[slot]
-            if current.data_ptr() != target_view.data_ptr() or current.stride() != target_view.stride():
-                target_view.copy_(current)
-        return self.snapshots
+        self.builder._init_attention_buffers()
 
     def update_indices(self, active, source_rows, anchors, batch):
         self.metadata = self.builder.build(
             self.positions,
-            self._sync_snapshots(),
-            self.layer_snapshot_slots,
+            tuple(layer.topk_snapshot for layer in self.index_layers),
             self.target_metadata,
             active,
             source_rows,
