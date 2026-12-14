@@ -18,6 +18,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import (
     cache_slots,
     dequantize_c8_rows,
 )
+from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import c8_sparse_attention as c8_sparse_attention
 
 _MAX_COMPACT_CANDIDATES = 8192
 _QK_HEAD_TILE = 16
@@ -476,29 +477,6 @@ def gather_c8_qk(query, cache, block_table, block_size, positions):
         enable_fp_fusion=False,
     )
     return scores, values
-
-
-def c8_sparse_attention(query, kv, indices, sink, scale, **layout):
-    """Run CANN sparse MLA with one packed C8 tensor as both key and value."""
-    from cann_ops_transformer import kv_quant_sparse_flash_attention
-
-    context, _, _ = kv_quant_sparse_flash_attention(
-        query,
-        kv,
-        kv,
-        indices,
-        scale,
-        2,
-        2,
-        sparse_mode=0,
-        attention_mode=2,
-        quant_scale_repo_mode=1,
-        tile_size=128,
-        rope_head_dim=64,
-        sinks=sink,
-        **layout,
-    )
-    return context
 
 
 def attend_compact_c8(query, packed, selected, sink, scale, *, fuse_metadata=False, prepared_metadata=None):

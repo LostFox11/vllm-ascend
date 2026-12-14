@@ -29,13 +29,13 @@ from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
 
-from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
+from vllm_ascend.models.hy_v4_flash.attention_utils import HY4MLACacheMixin
 from vllm_ascend.models.hy_v4_flash.config import (
     PACKED_CACHE_FORMAT,
     PackedSlidingWindowSpec,
@@ -62,7 +62,6 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     RATIO,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
-    _head_bmm,
     is_decode_batch,
     is_prefill_batch,
     mla_attention_probs,
@@ -71,9 +70,10 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     native_rms_norm,
     reuse_prefill_metadata,
 )
-from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV, cache_slots, dequantize_c8_rows
-from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_paged_field, supports_paged_cache_copy
+from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV, dequantize_c8_rows
+from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import supports_paged_cache_copy
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_rope import apply_indexpool_rope_factors, make_indexpool_rope_factors
+from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import head_bmm as _head_bmm
 from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_packed_cache_rows
 from vllm_ascend.quantization.methods.base import PreparedLinearInput as _PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
@@ -741,7 +741,7 @@ def _prefill_output_gate_stream(device):
     return torch.npu.Stream(device=device)
 
 
-class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
+class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
     supports_dcp = False
     ops: Any
     _decode_key_projection: torch.Tensor | None
@@ -1546,29 +1546,6 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             )
             offset += count
 
-    def _pack_kv(self, latent, rope):
-        if not self.use_fp8_cache:
-            return torch.cat((latent, rope), dim=-1)
-        payload, scales = self._quantize_c8(latent)
-        return pack_c8_components(payload, rope.contiguous(), scales)
-
-    @staticmethod
-    def _quantize_c8(latent):
-        return torch_npu.npu_dynamic_block_quant(
-            latent.contiguous().unsqueeze(1),
-            dst_type=torch.float8_e4m3fn,
-            row_block_size=1,
-            col_block_size=SFA_QSFA_TILE_SIZE,
-        )
-
-    def _kv_b_weights(self):
-        weight = self.kv_b_proj.weight.data
-        if torch_npu.get_npu_format(weight) != ACL_FORMAT_ND:
-            weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_ND)
-        return weight.reshape(self.local_heads, self.nope_dim + self.v_dim, self.latent_dim).split(
-            (self.nope_dim, self.v_dim), dim=1
-        )
-
     def _prepare_prefill_input_projection(self):
         query, kv = self.q_a_proj, self.kv_a_proj_with_mqa
 
@@ -1666,18 +1643,9 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             logger.info_once("HYV4 Flash prepacked KV projection weights.")
         else:
             # Captured graphs retain these addresses across weight reloads.
+            assert self._decode_value_projection is not None
             self._decode_key_projection.copy_(wk)
             self._decode_value_projection.copy_(wv)
-
-    def _absorb_query(self, q_nope, q_pe):
-        wk = self._decode_key_projection
-        wv = self._decode_value_projection
-        if wk is None:
-            wk, wv = self._kv_b_weights()
-            wk = wk.contiguous()
-            wv = wv.transpose(1, 2).contiguous()
-        q_latent = _head_bmm(q_nope, wk)
-        return torch.cat((q_latent, q_pe), dim=-1), wv
 
     def _attend(self, query, selected, kv_selected, wv, out):
         if self.use_fp8_cache:
@@ -1745,35 +1713,6 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         if out is None:
             return value
         out.copy_(value.reshape_as(out))
-
-    @staticmethod
-    def _gather(cache, block_table, block_size, positions, columns: slice):
-        start, end, step = columns.indices(cache.shape[-1])
-        if (
-            HAS_TRITON
-            and cache.device.type == "npu"
-            and cache.dtype == torch.uint8
-            and cache.ndim == 2
-            and cache.is_contiguous()
-            and cache.storage_offset() % 4 == 0
-            and cache.shape[-1] % 4 == 0
-            and step == 1
-            and 0 < end - start <= 1024
-            and start % 4 == end % 4 == 0
-            and positions.device == block_table.device == cache.device
-            and positions.dtype in (torch.int32, torch.int64)
-            and block_table.dtype in (torch.int32, torch.int64)
-            and positions.is_contiguous()
-            and block_table.ndim in (1, 2)
-            and block_table.stride(-1) == 1
-            and (block_table.ndim == 1 or (positions.ndim == 2 and positions.shape[0] <= block_table.shape[0]))
-        ):
-            return gather_paged_field(cache, block_table, positions, block_size, start, end)
-        # Gather from dense rows before slicing fields. A column slice of the
-        # full cache can cause torch-npu to materialize every page for each read.
-        slots = cache_slots(block_table, block_size, positions)
-        rows = cache.index_select(0, slots.flatten())[:, columns].contiguous()
-        return rows.view(*positions.shape, rows.shape[-1])
 
 
 class PreparedLinearInput(_PreparedLinearInput):

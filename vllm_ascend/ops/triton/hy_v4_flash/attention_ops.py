@@ -60,18 +60,6 @@ C8_PREFILL_MAX_HEADS = 16
 TRANSPOSE_BMM_MAX_TOKENS = 65536
 
 
-def _head_bmm(tokens: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    # [tokens, heads, in] x [heads, in, out] -> [tokens, heads, out].
-    if (
-        tokens.device.type == "npu"
-        and tokens.dtype == weight.dtype == torch.bfloat16
-        and 0 < tokens.shape[0] < TRANSPOSE_BMM_MAX_TOKENS
-        and hasattr(torch_npu, "npu_transpose_batchmatmul")
-    ):
-        return torch_npu.npu_transpose_batchmatmul(tokens, weight, perm_x1=(1, 0, 2), perm_y=(1, 0, 2))
-    return torch.bmm(tokens.transpose(0, 1).contiguous(), weight).transpose(0, 1)
-
-
 def is_prefill_batch(batch: FlashAttentionMetadata | None) -> TypeGuard[FlashAttentionMetadata]:
     """Pure prefill requires a known flag for every request in this batch."""
     return batch is not None and bool(batch.prefill_reqs) and all(batch.prefill_reqs)

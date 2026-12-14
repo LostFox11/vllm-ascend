@@ -33,7 +33,6 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     QUERY_CHUNK,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
-    _head_bmm,
     is_prefill_batch,
     logical_positions,
     mla_context,
@@ -51,6 +50,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import (
 from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import copy_paged_cache_lanes, supports_paged_cache_copy
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import supports_c8_page_layout
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_candidates, write_pool_scores
+from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import head_bmm as _head_bmm
 from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
 

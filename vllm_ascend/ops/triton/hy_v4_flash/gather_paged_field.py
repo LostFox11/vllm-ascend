@@ -9,7 +9,8 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import _WORD_BYTES
+
+_WORD_BYTES = torch.int32.itemsize
 
 _PAGE_ROWS = 64
 _CACHE_ROW_BYTES = 1000
@@ -99,7 +100,7 @@ def _gather_fields(
             0 if table.ndim == 1 else table.stride(0),
             table.stride(-1),
             *cache.stride(),
-            *((0, 1) if flat else selected.stride()),
+            *((0, 1) if selected is None or flat else selected.stride()),
             page_size,
             first,
             width,
@@ -114,7 +115,29 @@ def _gather_fields(
 def gather_paged_field(cache, table, positions, page_size, start, end):
     width = (end - start) // _WORD_BYTES
     output = torch.empty((*positions.shape, width), dtype=torch.int32, device=cache.device)
-    _gather_fields(cache.view(torch.int32), table, positions, output, page_size, start // _WORD_BYTES, 16)
+    # This dense field entry is shared by target and draft. Launch directly
+    # to retain the draft's eager dispatch cost; other layouts use _gather_fields.
+    if positions.numel():
+        _gather_paged_field[(triton.cdiv(positions.numel(), 16),)](
+            cache.view(torch.int32),
+            table,
+            positions,
+            output,
+            positions.numel(),
+            positions.numel() if table.ndim == 1 else positions.shape[1],
+            0 if table.ndim == 1 else table.stride(0),
+            table.stride(-1),
+            cache.shape[-1] // _WORD_BYTES,
+            1,
+            0,
+            1,
+            page_size,
+            start // _WORD_BYTES,
+            width,
+            16,
+            triton.next_power_of_2(width),
+            num_warps=4,
+        )
     return output.view(torch.uint8)
 
 
