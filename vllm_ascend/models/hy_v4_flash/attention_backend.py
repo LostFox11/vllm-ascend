@@ -149,7 +149,9 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
     def forward_paged(
         layer, meta, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, *, reuse_prefill_output=False
     ):
-        cache = layer.kv_cache.view(-1, layer.cache_width)
+        cache = (
+            layer.swa_bf16_cache if getattr(layer, "d_swa_bf16", False) else layer.kv_cache.view(-1, layer.cache_width)
+        )
         block_size = layer.kv_cache.shape[2]
         num_tokens = meta.query_start_loc[-1]
         if not num_tokens:
