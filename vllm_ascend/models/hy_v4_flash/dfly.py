@@ -20,31 +20,23 @@ from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.models.hy_v4_flash.attention_utils import (
-    FP8,
-    MLA_KV_LORA_RANK,
-    MLA_ROPE_HEAD_DIM,
-    MXFP8_GROUP_SIZE,
-    MXFP8_HIDDEN_ALIGNMENT,
-    absorb_mla_query,
-    dequantize_c8_rows,
-    gather_paged_kv,
-    head_bmm,
-    mla_attention_probs,
-    pack_mla_kv,
-    quantize_c8_latent,
-    split_kv_b_weights,
-)
 from vllm_ascend.models.hy_v4_flash.dfly_attention import (
     ATTENTION_BATCH_CHUNK,
+    FP8,
+    cache_slots,
+    dequantize_c8_rows,
     draft_c8_attention,
     draft_paged_c8_attention,
+    head_bmm,
+    mla_attention_probs,
 )
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.hy_v4_flash.gated_residual import gated_residual
+from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_paged_field
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.ops.triton.step5.fused_add_rms_norm import rounded_add_rms_norm
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
@@ -54,6 +46,13 @@ logger = init_logger_ascend(__name__)
 
 CHECKPOINT_PREFIX = HYV4DFlyForCausalLM.checkpoint_prefix
 MODEL_PREFIX = "dfly"
+ACL_FORMAT_ND = 2
+MLA_KV_LORA_RANK = 512
+MLA_ROPE_HEAD_DIM = 64
+MXFP8_GROUP_SIZE = 32
+MXFP8_HIDDEN_ALIGNMENT = 64
+_GATHER_WORD_BYTES = 4
+_GATHER_MAX_BYTES = 1024
 
 
 def _supports_a5_draft_fusions() -> bool:
@@ -278,29 +277,66 @@ class DFlyAttention(nn.Module):
         out.copy_(head_bmm(context, wv).reshape_as(out))
 
     def _pack_kv(self, latent, rope):
-        return pack_mla_kv(latent, rope, use_fp8_cache=self.use_fp8_cache, quantize_fn=self._quantize_c8)
+        if not self.use_fp8_cache:
+            return torch.cat((latent, rope), dim=-1)
+        payload, scales = self._quantize_c8(latent)
+        return pack_c8_components(payload, rope.contiguous(), scales)
 
     @staticmethod
     def _quantize_c8(latent):
-        return quantize_c8_latent(latent)
+        return torch_npu.npu_dynamic_block_quant(
+            latent.contiguous().unsqueeze(1),
+            dst_type=FP8,
+            row_block_size=1,
+            col_block_size=SFA_QSFA_TILE_SIZE,
+        )
 
     def _kv_b_weights(self):
-        return split_kv_b_weights(
-            self.kv_b_proj.weight.data, self.local_heads, self.nope_dim, self.v_dim, self.latent_dim
+        weight = self.kv_b_proj.weight.data
+        if torch_npu.get_npu_format(weight) != ACL_FORMAT_ND:
+            weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_ND)
+        return weight.reshape(self.local_heads, self.nope_dim + self.v_dim, self.latent_dim).split(
+            (self.nope_dim, self.v_dim), dim=1
         )
 
     def _absorb_query(self, q_nope, q_pe):
-        return absorb_mla_query(
-            q_nope,
-            q_pe,
-            self._decode_key_projection,
-            self._decode_value_projection,
-            self._kv_b_weights,
-        )
+        wk = self._decode_key_projection
+        wv = self._decode_value_projection
+        if wk is None:
+            wk, wv = self._kv_b_weights()
+            wk = wk.contiguous()
+            wv = wv.transpose(1, 2).contiguous()
+        q_latent = head_bmm(q_nope, wk)
+        return torch.cat((q_latent, q_pe), dim=-1), wv
 
     @staticmethod
     def _gather(cache, block_table, block_size, positions, columns: slice):
-        return gather_paged_kv(cache, block_table, block_size, positions, columns)
+        start, end, step = columns.indices(cache.shape[-1])
+        if (
+            HAS_TRITON
+            and cache.device.type == "npu"
+            and cache.dtype == torch.uint8
+            and cache.ndim == 2
+            and cache.is_contiguous()
+            and cache.storage_offset() % _GATHER_WORD_BYTES == 0
+            and cache.shape[-1] % _GATHER_WORD_BYTES == 0
+            and step == 1
+            and 0 < end - start <= _GATHER_MAX_BYTES
+            and start % _GATHER_WORD_BYTES == end % _GATHER_WORD_BYTES == 0
+            and positions.device == block_table.device == cache.device
+            and positions.dtype in (torch.int32, torch.int64)
+            and block_table.dtype in (torch.int32, torch.int64)
+            and positions.is_contiguous()
+            and block_table.ndim in (1, 2)
+            and block_table.stride(-1) == 1
+            and (block_table.ndim == 1 or (positions.ndim == 2 and positions.shape[0] <= block_table.shape[0]))
+        ):
+            return gather_paged_field(cache, block_table, positions, block_size, start, end)
+        # Gather from dense rows before slicing fields. A column slice of the
+        # full cache can cause torch-npu to materialize every page for each read.
+        slots = cache_slots(block_table, block_size, positions)
+        rows = cache.index_select(0, slots.flatten())[:, columns].contiguous()
+        return rows.view(*positions.shape, rows.shape[-1])
 
     def bind_target(self, source):
         # Weak ownership: registering the target as a submodule would make it
