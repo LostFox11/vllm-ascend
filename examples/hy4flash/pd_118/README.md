@@ -19,3 +19,5 @@ it must route P port 8100 and D ports 8200-8203 before clients use port 19383.
 Starting P/D alone does not start that proxy. Check its `/healthcheck` endpoint.
 
 The D example enables DFly draft graphs. Supported batches select the C8 Decode kernels automatically.
+
+The decode example enables `hy4_d_swa_bf16` on the MooncakeConnectorV2 consumer. Reserve extra device memory for the BF16 sliding-window KV pool. The producer, transfer format and sparse layers use C8. Set the flag to false to disable the additional pool.

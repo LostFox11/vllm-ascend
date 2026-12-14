@@ -208,6 +208,25 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         self.cache_width = self.token_storage_width
         if self.incremental_index_pool:
             self.cache_width += INDEX_DIM // ratio * index_element_width
+        self.d_swa_bf16 = (
+            vllm_config.additional_config.get("hy4_d_swa_bf16", False)
+            and self.use_pd_decode
+            and self.is_window_layer
+            and not reuse_target
+            and use_a5_c8
+            and self.native_decode_attention
+            and HAS_TRITON
+            and self.local_heads == 64
+            and self.window == 512
+            and vllm_config.kv_transfer_config.kv_connector == "MooncakeConnectorV2"
+        )
+        self.swa_bf16_cache = None
+        if self.d_swa_bf16:
+            self.share_swa_c8_reads = False
+            self.use_fp8_cache = False
+            self.fuse_c8_write = False
+            self.fuse_c8_qk = False
+            self.kv_storage_width = self.kv_width
         self.kv_cache = torch.empty(0)
         self.topk_snapshot = None
         if not reuse_target:
@@ -329,7 +348,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.cache_width,
-            dtype=torch.uint8 if self.use_fp8_cache else torch.bfloat16,
+            dtype=torch.uint8 if self.use_fp8_cache or self.d_swa_bf16 else torch.bfloat16,
         )
         if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
             return HiddenStateCacheSpec(**geometry)
@@ -618,6 +637,11 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
 
     def _write_cache_rows(self, cache, meta, hidden, kv_c, k_pe, positions, num_tokens, *, full_graph):
         slots = meta.slot_mapping[:num_tokens]
+        if self.d_swa_bf16:
+            from vllm_ascend.ops.triton.hy_v4_flash.cache import write_bf16_rows
+
+            write_bf16_rows(cache, slots, kv_c[:num_tokens], k_pe[:num_tokens])
+            return None
         use_fused_write = (
             self.fuse_c8_write
             and cache.device.type == "npu"

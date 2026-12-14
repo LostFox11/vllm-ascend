@@ -149,7 +149,9 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
     def forward_paged(
         layer, meta, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, *, reuse_prefill_output=False
     ):
-        cache = layer.kv_cache.view(-1, layer.cache_width)
+        cache = (
+            layer.swa_bf16_cache if getattr(layer, "d_swa_bf16", False) else layer.kv_cache.view(-1, layer.cache_width)
+        )
         block_size = layer.kv_cache.shape[2]
         num_tokens = meta.query_start_loc[-1]
         if not num_tokens:
@@ -1060,6 +1062,37 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     live, seq_lens, offsets, logical = layout
     snapshot = layer.topk_snapshot
     window = min(layer.window, layer.max_model_len)
+    batch_size = seq_lens.shape[0]
+    # Read the persistent BF16 page pool directly for six-token verification.
+    if (
+        getattr(layer, "d_swa_bf16", False)
+        and query.device.type == "npu"
+        and layer.indexer is None
+        and layer.is_window_layer
+        and cache.dtype == torch.bfloat16
+        and layer.local_heads == 64
+        and window == 512
+        and num_queries == BATCH_VERIFY_MAX_QUERIES
+    ):
+        from .ring import attend
+
+        shared = context.additional_kwargs.setdefault(("swa_band", stream, num_tokens, query.device), {})
+        context_rows = attend(
+            query,
+            cache,
+            meta.block_table[:batch_size],
+            seq_lens,
+            block_size,
+            layer.learnable_sink_param,
+            layer.scale,
+            shared,
+        )
+        out[:num_tokens].copy_(_head_bmm(context_rows, wv).reshape_as(out[:num_tokens]))
+        out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
+        if snapshot is not None:
+            snapshot[:num_tokens, :window].copy_(window_candidates(logical.flatten(), window))
+        logger.info_once("Paged SWA FlashMLA active, page=%s, cache=%s", block_size, cache.shape)
+        return
     shared_positions = None
     if (
         layer.share_swa_c8_reads
@@ -1078,7 +1111,6 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             shared_positions.masked_fill_(shared_positions > logical.amax(dim=1, keepdim=True), -1)
             geometry[key] = shared_positions
 
-    batch_size = seq_lens.shape[0]
     if (
         layer.use_pd_decode
         and layer.native_decode_attention
