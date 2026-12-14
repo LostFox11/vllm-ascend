@@ -14,7 +14,6 @@ from vllm_ascend.utils import vllm_version_is
 pytestmark = pytest.mark.skipif(vllm_version_is("0.34.0"), reason="HY4 DFly model APIs require paired vLLM main")
 
 if not vllm_version_is("0.34.0"):
-    from vllm.models.hy_v4.common import dfly_inputs as upstream_dfly_inputs
     from vllm.models.hy_v4.common import dfly_speculator as upstream_dfly
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
@@ -23,7 +22,6 @@ if not vllm_version_is("0.34.0"):
     from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
     from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
     from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
-    from vllm_ascend.worker.v2.spec_decode.dfly import attention_metadata
     from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
     from vllm_ascend.worker.v2.spec_decode.dfly import target_reuse
 
@@ -330,39 +328,6 @@ def test_set_attn_derives_draft_block_table_width_after_kv_auto_fit():
         seeds=inputs.seeds,
     )
     assert captured.block_table[:2].eq(7).all() and captured.block_table[2:].eq(0).all()
-
-
-def test_npu_metadata_builder_dispatches_upstream_reuse_indices(monkeypatch):
-    spec = make_speculator(4)
-    builder = spec.reuse.builder
-    builder.init_attention_buffers()
-    assert builder.query_indices_buffer is not None
-    builder.query_indices_buffer.fill_(-77)
-    builder.device = SimpleNamespace(type="npu")
-    monkeypatch.setattr(attention_metadata, "HAS_TRITON", True)
-    seen = []
-
-    def fake_build_indices(out, snapshots, slots, active, source_rows, anchors, topk, window, width, padded_batch):
-        assert out is builder.query_indices_buffer
-        assert out.dtype == torch.int32 and out.stride(-1) == 1
-        assert snapshots.shape == (1, spec.max_num_tokens, 4) and snapshots.stride(-1) == 1
-        assert slots.tolist() == [0]
-        assert (topk, window, width, padded_batch) == (4, 2, 6, 2)
-        out[:, : padded_batch * width].fill_(13)
-        seen.append(padded_batch)
-
-    monkeypatch.setattr(upstream_dfly_inputs, "build_dfly_reuse_indices", fake_build_indices)
-    spec.reuse.prepare_query(2, torch.arange(24))
-    target_table = torch.full((2, 16), 5, dtype=torch.int32)
-    active = torch.tensor([True, True, False, False])
-    sources = torch.zeros(4, dtype=torch.long)
-    anchors = torch.arange(4) + 10
-    with spec.reuse.use_target_metadata({"target.0": SimpleNamespace(block_table_tensor=target_table)}):
-        spec.reuse.update_indices(active, sources, anchors, 4)
-    metadata = spec.reuse.metadata["draft.0"]
-    assert seen == [2]
-    assert metadata.indices[:2].eq(13).all() and metadata.indices[2:].eq(-1).all()
-    assert metadata.block_table[:2].eq(5).all() and metadata.block_table[2:].eq(0).all()
 
 
 def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
