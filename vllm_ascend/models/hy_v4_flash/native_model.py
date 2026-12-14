@@ -13,6 +13,7 @@ from vllm.distributed import get_pp_group
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.utils import WeightsMapper, copy_pp_buffers, is_pp_missing_parameter
 from vllm.models.hy_v4.nvidia.model import HYV4ForCausalLM, HYV4Model
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashDecoderLayer, HYV4FlashModel
@@ -595,6 +596,8 @@ class AscendHYV4FlashModel(HYV4FlashModel):
 class AscendHYV4FlashForCausalLM(TargetForCausalLM):
     supports_pp = True
     model_cls: Any = AscendHYV4FlashModel
+    # The vLLM base class creates the processor; name its type so the adapter below can wrap it.
+    logits_processor: LogitsProcessor
     # Ascend retains separate Q/KV projections; NVIDIA's stacked mapping
     # targets a fused module that does not exist in this implementation.
     hf_to_vllm_mapper = TargetForCausalLM.hf_to_vllm_mapper | WeightsMapper(

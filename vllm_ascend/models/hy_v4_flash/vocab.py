@@ -83,6 +83,8 @@ class PrefillVocabLookup:
             return self.embed_local_indices(layer, indices)
         indices, mask = vocab_indices(tokens, layer.shard_indices)
         output = layer.quant_method.embedding(layer, indices.long())
+        # vocab_indices omits the mask only when it writes into the padded zero row instead.
+        assert mask is not None
         output.masked_fill_(mask.unsqueeze(-1), 0)
         return layer._reduce_standard_embedding(output)
 
