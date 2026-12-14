@@ -181,6 +181,66 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                 q_c.record_stream(index_stream)
                 projected_index = layer.indexer.project_queries(hidden[:num_tokens], q_c[:num_tokens])
             logger.info_once("HYV4 Prefill overlaps index query projections with the cache update.")
+        # Query scoring does not depend on the newly written KV rows. Enqueue
+        # it on a separate stream and join before reading its encoded results.
+        encoded = None
+        if (
+            full_graph
+            and layer.use_pd_decode
+            and getattr(layer, "decode_data_fusions", False)
+            and layer.indexer is not None
+            and q_c is not None
+            and not layer._short_indexpool_capture
+            and layer.max_model_len > (layer.indexer.budget + 1) * layer.indexer.ratio
+            and hidden.device.type == "npu"
+            and torch.npu.is_current_stream_capturing()
+        ):
+            from .attention import _prefill_index_projection_stream
+
+            main_stream = torch.npu.current_stream(hidden.device)
+            index_stream = _prefill_index_projection_stream(hidden.device)
+            index_stream.wait_stream(main_stream)
+            with npu_stream_switch(index_stream, enabled=True):
+                hidden.record_stream(index_stream)
+                q_c.record_stream(index_stream)
+                positions.record_stream(index_stream)
+                stream = index_stream.npu_stream
+                key = (id(meta), num_tokens, hidden.device, stream)
+                kwargs = get_forward_context().additional_kwargs
+                rope = kwargs.setdefault("hy4_decode_index_query", {}).setdefault(key, {})
+                encoded = layer.indexer.encode_queries(
+                    hidden[:num_tokens],
+                    q_c[:num_tokens],
+                    positions[..., :num_tokens],
+                    full_graph=True,
+                    decode_rope_cache=(rope, positions, stream),
+                )
+            logger.info_once("HYV4 Decode overlaps IndexPool query encoding with KV writes.")
+        # The SWA query projection reads neither the current KV rows nor
+        # their scales. Join before the first attention read of the cache.
+        absorbed = None
+        if (
+            full_graph
+            and getattr(layer, "parallel_decode_projections", False)
+            and layer.indexer is None
+            and layer._decode_key_projection is not None
+            and layer._decode_value_projection is not None
+            and layer.use_fp8_cache
+            and layer.fuse_c8_write
+            and q_nope.device.type == "npu"
+            and 6 <= num_tokens <= 48
+            and torch.npu.is_current_stream_capturing()
+        ):
+            from .attention import _prefill_index_projection_stream
+
+            main_stream = torch.npu.current_stream(hidden.device)
+            query_stream = _prefill_index_projection_stream(hidden.device)
+            query_stream.wait_stream(main_stream)
+            with npu_stream_switch(query_stream, enabled=True):
+                q_nope.record_stream(query_stream)
+                q_pe.record_stream(query_stream)
+                absorbed = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
+            logger.info_once("HYV4 Decode overlaps SWA absorbed query with C8 writes.")
         keys = layer._write_cache_rows(
             cache,
             meta,
@@ -216,7 +276,12 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                     return value
                 out[:num_tokens].copy_(value)
                 return out
-        query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
+        if absorbed is None:
+            query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
+        else:
+            main_stream.wait_stream(query_stream)
+            query, wv = absorbed
+            query.record_stream(main_stream)
         use_c8_index_pages = layer.use_c8_decode_li and supports_c8_page_layout(block_size, layer.indexer.ratio)
         if layer.use_c8_decode_li and not use_c8_index_pages:
             logger.info_once(
@@ -246,8 +311,23 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
             if use_c8_index_pages:
                 layer.decode_index_scales = torch.ones(shape, dtype=torch.float32, device=cache.device)
         if full_graph:
+            if encoded is not None:
+                main_stream.wait_stream(index_stream)
+                for tensor in encoded:
+                    tensor.record_stream(main_stream)
             result = _forward_decode_graph(
-                layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out, reuse_output=True
+                layer,
+                meta,
+                cache,
+                block_size,
+                hidden,
+                q_c,
+                positions,
+                query,
+                wv,
+                out,
+                reuse_output=True,
+                encoded=encoded,
             )
             return out if result is None else result
 
@@ -937,14 +1017,26 @@ def _attend_eager(
     return out
 
 
-def _compact_c8_context(layer, query, cache, table, block_size, selected, prepared_metadata=None, seq_lens=None):
+def _compact_c8_context(
+    layer, query, cache, table, block_size, selected, prepared_metadata=None, seq_lens=None, geometry=None
+):
     from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8
 
     batch, queries, width = selected.shape
     if seq_lens is not None:
         from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass_decode import attend
 
-        context = attend(query, cache, table, block_size, selected, seq_lens, layer.learnable_sink_param, layer.scale)
+        context = attend(
+            query,
+            cache,
+            table,
+            block_size,
+            selected,
+            seq_lens,
+            layer.learnable_sink_param,
+            layer.scale,
+            geometry=geometry,
+        )
         if context is not None:
             return context
     contexts = []
@@ -1040,18 +1132,21 @@ def _attend_decode_request(
 
 
 def _forward_decode_graph(
-    layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out, *, reuse_output=False
+    layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out, *, reuse_output=False, encoded=None
 ):
     seq_lens = meta.decode_seq_lens
     num_tokens = query.shape[0]
     num_queries = num_tokens // seq_lens.shape[0]
     geometry = {}
+    decode_rope_cache = None
     if layer.use_pd_decode and query.device.type == "npu":
         # Cache only read-only tensors within this forward and stream.
         context = get_forward_context()
         stream = torch.npu.current_stream(query.device).npu_stream
         key: tuple[Any, ...] = (id(meta), num_tokens, query.device, stream)
         geometry = context.additional_kwargs.setdefault("hy4_decode_geometry", {}).setdefault(key, {})
+        if getattr(layer, "decode_data_fusions", False):
+            decode_rope_cache = (geometry, positions, stream)
     layout = geometry.get("logical")
     if layout is None:
         live = meta.slot_mapping[:num_tokens].view(-1, num_queries) >= 0
@@ -1083,7 +1178,9 @@ def _forward_decode_graph(
         pages = geometry.get("window_c8_pages")
         if pages is None:
             pages = geometry["window_c8_pages"] = prepare_window_c8_pages(logical, seq_lens)
-            geometry["window_c8_padding"] = ~live.reshape(-1, 1)
+            # logical has -1 for every inactive slot. The V projection is
+            # independent per row, so apply both masks once after it.
+            geometry["window_c8_padding"] = pages[-1].view(-1, 1)
         context = attend_window_c8_pages(
             query,
             cache,
@@ -1092,6 +1189,7 @@ def _forward_decode_graph(
             pages,
             layer.learnable_sink_param,
             layer.scale,
+            defer_mask=True,
         )
         value = _head_bmm(context, wv)
         value = value.reshape_as(out[:num_tokens]).masked_fill_(geometry["window_c8_padding"], 0)
@@ -1209,11 +1307,16 @@ def _forward_decode_graph(
     page_scales = layer.decode_index_scales
     use_c8_pages = page_scales is not None and num_queries <= PAGED_C8_MAX_QUERIES
     if score_groups:
-        index_query, index_weight = layer.indexer.encode_queries(
-            hidden[:num_tokens],
-            q_c[:num_tokens],
-            positions[..., :num_tokens],
-            full_graph=True,
+        index_query, index_weight = (
+            encoded
+            if encoded is not None
+            else layer.indexer.encode_queries(
+                hidden[:num_tokens],
+                q_c[:num_tokens],
+                positions[..., :num_tokens],
+                full_graph=True,
+                decode_rope_cache=decode_rope_cache,
+            )
         )
         use_paged_pool = (
             (use_c8_pages or (page_scales is None and layer.fuse_indexpool_select))
@@ -1269,6 +1372,7 @@ def _forward_decode_graph(
                     seq_lens[requests],
                     num_queries,
                     positions.ndim,
+                    geometry=geometry,
                 )
             logger.info_once("HYV4 Flash batches Decode IndexPool tail key encoding.")
             parts = []
@@ -1299,6 +1403,8 @@ def _forward_decode_graph(
                         )
                         geometry[state_key] = state
                     options = {"scales": page_scales, "selection_state": state}
+                    if batch_sparse and layer.max_model_len < 2**31 and layer.decode_data_fusions:
+                        options["output_dtype"] = torch.int32
                 parts.append(
                     select_pages(
                         index_query[slots],
@@ -1360,8 +1466,31 @@ def _forward_decode_graph(
             geometry[mask_key] = sparse_rows
         return torch.where(sparse_rows[request, :, None], selected, dense[request])
 
+    if (
+        batch_sparse
+        and batched_selected is None
+        and batch_size in (3, 5, 6, 7)
+        and use_c8_pages
+        and layer.decode_data_fusions
+        and (num_queries, layer.indexer.num_heads, layer.indexer.ratio, layer.indexer.budget) == PAGED_POOL_DECODE_SHAPE
+        # Bound the BF16 workspace to 112 MiB for seven requests.
+        and layer.max_model_len <= 262144
+    ):
+        # Keep the fallback's BF16 score path. Switching to paged QLI can change cutoff ties.
+        batched_selected = _select_contiguous_decode_pool(
+            layer,
+            cache,
+            meta.block_table[:batch_size],
+            block_size,
+            seq_lens,
+            logical,
+            positions.ndim,
+            index_query,
+            index_weight,
+            geometry,
+        )
+        logger.info_once("HYV4 Flash batches contiguous BF16 Decode IndexPool selection.")
     if batch_sparse and batched_selected is None:
-        logger.info_once("HY4_CHECK_ROUTE per-request IndexPool select for remaining sizes")
         per_request = []
         for request in range(batch_size):
             start = request * num_queries
@@ -1377,7 +1506,14 @@ def _forward_decode_graph(
         if snapshot is not None:
             snapshot[:num_tokens, : selected.shape[-1]].copy_(selected.flatten(0, 1))
         context = _compact_c8_context(
-            layer, query, cache, meta.block_table[:batch_size], block_size, selected, seq_lens=seq_lens
+            layer,
+            query,
+            cache,
+            meta.block_table[:batch_size],
+            block_size,
+            selected,
+            seq_lens=seq_lens,
+            geometry=geometry,
         )
         value = _head_bmm(context, wv).reshape_as(out[:num_tokens])
         logger.info_once("HYV4 Flash uses batched compact CANN C8 attention for sparse Decode verification.")
@@ -1517,20 +1653,90 @@ def _update_decode_pool(layer, cache, table, block_size, seq_len, num_queries, p
     _write_decode_pool(layer, cache, table, keys, first, end, block_size)
 
 
-def _update_decode_pool_batched(layer, cache, tables, block_size, seq_lens, num_queries, position_ndim):
-    ratio = layer.indexer.ratio
+def _pool_tail_layout(seq_lens, num_queries, ratio):
     first = (seq_lens - num_queries).clamp_min(0) // ratio
     end = seq_lens // ratio
     groups_per_request = (num_queries + ratio - 1) // ratio
     width = groups_per_request * ratio
     history = first[:, None] * ratio + torch.arange(width, device=seq_lens.device)
     history = history.masked_fill(history >= end[:, None] * ratio, 0)
+    return first, end, history, groups_per_request
+
+
+def _encode_decode_pool_batched(
+    layer, cache, tables, block_size, seq_lens, num_queries, position_ndim, *, geometry=None
+):
+    # All layers share the logical lengths, but read their own cache and block table.
+    ratio = layer.indexer.ratio
+    key = ("pool_tail", ratio, num_queries, seq_lens.storage_offset(), seq_lens.shape, seq_lens.stride())
+    layout = geometry.get(key) if geometry is not None else None
+    if layout is None:
+        layout = _pool_tail_layout(seq_lens, num_queries, ratio)
+        if geometry is not None:
+            geometry[key] = layout
+    first, end, history, groups_per_request = layout
     raw, key_pos = layer._read_index_rows(cache, tables, block_size, history, position_ndim)
     keys = layer.indexer.encode_keys(raw, key_pos, full_graph=True)
-    keys = keys.reshape(tables.shape[0], groups_per_request, -1)
+    return keys.reshape(tables.shape[0], groups_per_request, -1), first, end
+
+
+def _update_decode_pool_batched(
+    layer, cache, tables, block_size, seq_lens, num_queries, position_ndim, *, geometry=None
+):
+    keys, first, end = _encode_decode_pool_batched(
+        layer, cache, tables, block_size, seq_lens, num_queries, position_ndim, geometry=geometry
+    )
+    if (
+        tables.shape[0] == 8
+        and layer.indexer.ratio == 4
+        and num_queries == 6
+        and block_size in (64, 128)
+        and layer.decode_index_scales is not None
+        and layer.decode_data_fusions
+        and cache.dtype == torch.uint8
+        and cache.ndim == 2
+        and cache.is_contiguous()
+        and keys.shape == (8, 2, INDEX_DIM)
+        and keys.is_contiguous()
+    ):
+        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import write_eight_c8_tails
+
+        write_eight_c8_tails(
+            cache, tables, keys, layer.decode_index_pages, layer.decode_index_scales, first, end, block_size
+        )
+        logger.info_once("HYV4 Flash writes eight C8 IndexPool tails in one launch.")
+        return
     # Requests can share physical pages. Keep the original order of page writes.
     for request in range(tables.shape[0]):
         _write_decode_pool(layer, cache, tables[request], keys[request], first[request], end[request], block_size)
+
+
+def _select_contiguous_decode_pool(
+    layer, cache, tables, block_size, seq_lens, logical, position_ndim, query, weights, geometry
+):
+    batch, queries = logical.shape
+    ratio, budget = layer.indexer.ratio, layer.indexer.budget
+    groups = layer.max_model_len // ratio
+    keys, first, end = _encode_decode_pool_batched(
+        layer, cache, tables, block_size, seq_lens, queries, position_ndim, geometry=geometry
+    )
+    # Tail input lanes are disjoint from pool keys. Snapshot each request immediately
+    # after its write since later requests may overwrite a shared physical page.
+    pool = torch.empty((batch, groups, INDEX_DIM), dtype=torch.bfloat16, device=query.device)
+    for r in range(batch):
+        _write_decode_pool(layer, cache, tables[r], keys[r], first[r], end[r], block_size)
+        layer.ops.copy_pool_keys(cache, tables[r], pool[r], 0, block_size, ratio, write=False, end_group=end[r])
+
+    key = ("contiguous_bf16_pool", batch, queries, groups)
+    state = geometry.get(key)
+    if state is None:
+        selection = prepare_indexpool_selection(logical, queries, groups)
+        width = (budget + 1) * ratio
+        dense = _dense_decode_candidates(logical.flatten(), width).view(batch, queries, width)
+        state = geometry[key] = (selection, dense, (logical // ratio > budget).unsqueeze(-1))
+    selection, dense, sparse = state
+    selected = native_indexpool_select(query, weights, pool, logical, selection, fuse_postprocess=True)
+    return torch.where(sparse, selected, dense)
 
 
 def _write_decode_pool(layer, cache, table, keys, first, end, block_size):

@@ -8,7 +8,7 @@ from vllm.logger import logger
 from vllm_ascend.device.device_config import is_950
 
 
-def attend(query, cache, table, block_size, selected, seq_lens, sink, scale):
+def attend(query, cache, table, block_size, selected, seq_lens, sink, scale, *, geometry=None):
     if selected.ndim != 3:
         return None
     batch, queries, width = selected.shape
@@ -45,7 +45,17 @@ def attend(query, cache, table, block_size, selected, seq_lens, sink, scale):
 
     if block_size == 128:
         table = torch.stack((table * 2, table * 2 + 1), dim=-1).flatten(1)
-    lengths = seq_lens.to(torch.int32).contiguous()
+    # Geometry belongs to this forward, stream and metadata. Only the
+    # physical table and payload depend on the current attention layer.
+    key = ("catlass_lengths", batch, queries)
+    layout = geometry.get(key) if geometry is not None else None
+    if layout is None:
+        lengths = seq_lens.to(torch.int32).contiguous()
+        empty = (lengths <= 0).repeat_interleave(queries)[:, None, None]
+        if geometry is not None:
+            geometry[key] = lengths, empty
+    else:
+        lengths, empty = layout
     # Causal visibility advances separately for every speculative query.
     # Keep validity checks: short sequences and graph-padding requests may
     # have -1 indices anywhere, unlike the Prefill full-history guarantee.
@@ -62,4 +72,4 @@ def attend(query, cache, table, block_size, selected, seq_lens, sink, scale):
         full_history=False,
     )
     logger.info_once("HYV4 sparse Decode uses direct-paged CATLASS: B=%d Q=%d H=32 K=2048", batch, queries)
-    return result.masked_fill((lengths <= 0).repeat_interleave(queries)[:, None, None], 0)
+    return result.masked_fill_(empty, 0)

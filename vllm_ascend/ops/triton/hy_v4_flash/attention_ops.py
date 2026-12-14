@@ -90,7 +90,7 @@ def prepare_window_c8_pages(logical, seq_lens):
     return positions, lengths, indices, table, (logical.flatten() < 0)[:, None, None]
 
 
-def attend_window_c8_pages(query, source, table, block_size, metadata, sink, scale):
+def attend_window_c8_pages(query, source, table, block_size, metadata, sink, scale, *, defer_mask=False):
     """Gather one window union, but keep the original independent BSND queries."""
     positions, lengths, indices, pages, empty = metadata
     packed = cache.gather_packed_c8_rows(source, table, block_size, positions)
@@ -106,7 +106,7 @@ def attend_window_c8_pages(query, source, table, block_size, metadata, sink, sca
         layout_query="BSND",
         layout_kv="PA_BSND",
     )
-    return context[:, 0].masked_fill_(empty, 0)
+    return context[:, 0] if defer_mask else context[:, 0].masked_fill_(empty, 0)
 
 
 def attend_compact_c8(query, packed, selected, sink, scale, *, fuse_metadata=False, prepared_metadata=None):
@@ -421,7 +421,14 @@ def prepare_indexpool_selection(visible, query_rows, pool_rows):
     import cann_ops_transformer  # noqa: F401 - registers the CANN 9.3 operators
 
     ratio, budget = _SELECTION_RATIO, _SELECTION_BUDGET
-    used, residual, cutoff, offsets = _indexpool_selection_geometry(visible)
+    if visible.ndim == 2:
+        # The contiguous scorer uses the last slot even for a trailing padded query.
+        cutoff = visible // ratio
+        used = cutoff[:, -1].to(torch.int32).clamp_min(budget + 1)
+        residual = (visible[:, -1] % ratio).to(torch.int32)
+        offsets = torch.arange(ratio, device=visible.device)
+    else:
+        used, residual, cutoff, offsets = _indexpool_selection_geometry(visible)
     metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
         16,
         1,
@@ -429,7 +436,7 @@ def prepare_indexpool_selection(visible, query_rows, pool_rows):
         budget,
         seqused_k=used,
         cmp_residual_k=residual,
-        batch_size=1,
+        batch_size=visible.shape[0] if visible.ndim == 2 else 1,
         max_seqlen_q=query_rows,
         max_seqlen_k=pool_rows,
         layout_q="BSND",
@@ -443,18 +450,20 @@ def prepare_indexpool_selection(visible, query_rows, pool_rows):
 def native_indexpool_select(query, weights, pool, visible, selection_state=None, *, fuse_postprocess=False):
     """Score layer-specific keys using the shared selection geometry."""
     ratio, budget = 4, 511
+    batch = visible.shape[0] if visible.ndim == 2 else 1
+    queries = visible.shape[-1]
     if selection_state is None:
-        selection_state = prepare_indexpool_selection(visible, query.shape[0], pool.shape[0])
+        selection_state = prepare_indexpool_selection(visible, queries, pool.shape[-2])
     used, residual, metadata, cutoff, offsets = selection_state
     groups, _ = torch.ops.cann_ops_transformer.lightning_indexer(
-        query.to(torch.bfloat16).unsqueeze(0),
-        pool.to(torch.bfloat16).view(1, -1, 1, 128),
-        weights.unsqueeze(0),
+        query.to(torch.bfloat16).view(batch, queries, *query.shape[1:]),
+        pool.to(torch.bfloat16).view(batch, -1, 1, 128),
+        weights.view(batch, queries, *weights.shape[1:]),
         budget,
         seqused_k=used,
         cmp_residual_k=residual,
         metadata=metadata,
-        max_seqlen_q=query.shape[0],
+        max_seqlen_q=queries,
         layout_q="BSND",
         layout_k="BSND",
         mask_mode=3,
@@ -465,15 +474,15 @@ def native_indexpool_select(query, weights, pool, visible, selection_state=None,
     if fuse_postprocess:
         # Expansion casts each selected group to INT64 before arithmetic.
         # Keep the smaller native integer tensor through the value-only sort.
-        return expand_decode_candidates(groups.sort(-1).values, visible)
-    groups = groups.long().sort(-1).values
+        return expand_decode_candidates(groups.sort(-1).values, visible.flatten()).view(*visible.shape, -1)
+    groups = groups.long().view(*visible.shape, budget).sort(-1).values
     history = (
         (groups[..., None] * ratio + offsets)
-        .masked_fill(((groups < 0) | (groups >= cutoff[:, None]))[..., None], -1)
-        .flatten(1)
+        .masked_fill(((groups < 0) | (groups >= cutoff[..., None]))[..., None], -1)
+        .flatten(-2)
     )
-    tail = cutoff[:, None] * ratio + offsets
-    return torch.cat((history, tail.masked_fill(tail > visible[:, None], -1)), -1)
+    tail = cutoff[..., None] * ratio + offsets
+    return torch.cat((history, tail.masked_fill(tail > visible[..., None], -1)), -1)
 
 
 def reuse_prefill_metadata(device, key, create):
@@ -577,7 +586,7 @@ def _pack_attention_projections(
         _split_rope_projection(kv, kv_latent, k_pe, rows, program - q_programs, LATENT, ROPE, KV_TILE)
 
 
-def pack_attention_projections(query, kv, rope_dim):
+def pack_attention_projections(query, kv, rope_dim, *, decode=False):
     rows, heads, q_width = query.shape
     nope_dim = q_width - rope_dim
     latent_dim = kv.shape[-1] - rope_dim
@@ -587,7 +596,7 @@ def pack_attention_projections(query, kv, rope_dim):
     k_pe = kv.new_empty((rows, rope_dim))
     kv_tile = 8
     # Keep each Q tile at most as large as the 16-head path.
-    q_tile = min(triton.next_power_of_2(heads), 16) * kv_tile
+    q_tile = 32 if decode else min(triton.next_power_of_2(heads), 16) * kv_tile
     q_programs = triton.cdiv(rows * heads, q_tile)
     _pack_attention_projections[(q_programs + triton.cdiv(rows, kv_tile),)](
         query,

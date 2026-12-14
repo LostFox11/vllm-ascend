@@ -83,3 +83,40 @@ def test_native_rms_unsupported_device_uses_reference():
     value = torch.randn(6, 128, dtype=torch.bfloat16)
     norm = torch.nn.RMSNorm(128, eps=1e-6).to(torch.bfloat16)
     torch.testing.assert_close(native_rms_norm(value, norm), norm(value), rtol=0, atol=0)
+
+
+def test_decode_share_matching_mx_only():
+    def projection():
+        method = object.__new__(attention.AscendW8A8MXFP8DynamicLinearMethod)
+        method.group_size = 32
+        method.dynamic_mx_quant_scale_alg = 1
+        return SimpleNamespace(quant_method=SimpleNamespace(quant_method=method))
+
+    q, kv, gate = projection(), projection(), projection()
+    layer = SimpleNamespace(q_a_proj=q, kv_a_proj_with_mqa=kv, linear_gate=gate)
+    check = attention.AscendHYV4FlashAttention._decode_input_scheme
+    assert check(layer) == (q.quant_method.quant_method, True)
+    gate.custom_op = object()
+    assert check(layer) == (q.quant_method.quant_method, False)
+    gate.custom_op = None
+    gate.mxfp8_tp_padding = (4, 28)
+    assert check(layer) == (q.quant_method.quant_method, False)
+    kv.quant_method.quant_method.dynamic_mx_quant_scale_alg = 2
+    assert check(layer) == (None, False)
+
+
+def test_mrope_decode_reuses_only_identical_table_positions_and_stream():
+    cache = {}
+    a = torch.randn(131, 64, dtype=torch.bfloat16)
+    pos = torch.arange(144).reshape(3, 48) % 131
+    for table, ids, stream, count in [
+        (a, pos, 0, 1),
+        (a, pos, 0, 1),
+        (a, pos, 1, 2),
+        (a, pos + 0, 0, 3),
+        (a + 1, pos, 0, 4),
+    ]:
+        actual = attention.AscendHYV4FlashAttention._decode_rotary_factors(cache, table, ids, stream)
+        assert len(cache) == count
+        for x, y in zip(actual, table[ids].chunk(2, dim=-1)):
+            assert x.is_contiguous() and torch.equal(x, y)

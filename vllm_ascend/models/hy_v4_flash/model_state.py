@@ -3,6 +3,8 @@
 """HY4 Flash model state."""
 
 import ctypes
+import mmap
+import sys
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -335,6 +337,34 @@ NUM_LAYERS = 4
 METADATA_FIELDS = 4
 
 
+def _prefault_g16_tables(embedding):
+    """Install read PTEs for already populated DP tables before graph replay."""
+    group = getattr(embedding, "_shared_group", None)
+    if (
+        sys.platform != "linux"
+        or group is None
+        or group.rank_in_group == 0
+        or not embedding.int8
+        or embedding.scale_group != 16
+        or embedding.dim != 96
+    ):
+        return
+    # MADV_POPULATE_READ (Linux 5.14+, asm-generic ABI) is missing from
+    # Python 3.12. It neither copies nor locks pages. The writer has already
+    # populated both mappings during weight loading.
+    advice = getattr(mmap, "MADV_POPULATE_READ", 22)
+    for leaf in ("weight", "scale"):
+        buf = embedding._host_buffers.get(leaf)
+        if buf is None or getattr(buf, "shm", None) is None:
+            continue
+        try:
+            buf.shm.buf.obj.madvise(advice)
+        except (AttributeError, OSError, ValueError) as exc:
+            graph_logger.info_once("Engram read prefault unavailable, using demand paging: %s", exc)
+            return
+        graph_logger.info_once("HYV4 Decode prefaulted shared Engram G16 mappings on DP reader")
+
+
 class _RowWorkspace:
     def __init__(self, hashes, rows, embeddings, capacity, signature):
         self.signature = signature
@@ -581,6 +611,9 @@ class FlashModelState(AscendModelState):
                 self._flash_model.layers[layer - 1].engram_layer.multi_head_embedding
                 for layer in engram.layout.layer_ids
             )
+            if self._decode_optimizations:
+                for embedding in self._engram_embeddings:
+                    _prefault_g16_tables(embedding)
             self._graph_rows = tuple(
                 torch.zeros(
                     (capacity, embedding.head_end - embedding.head_start, embedding.dim),

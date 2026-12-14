@@ -173,7 +173,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
 @pytest.mark.parametrize("batch", [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32, 64, 128])
 @pytest.mark.parametrize("quantized,ratio,budget", [(False, 4, 511), (True, 4, 511), (True, 8, 255)])
 def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, batch, quantized, ratio, budget):
-    """Keep batched selection at validated sizes and preserve every request's output order."""
+    """Keep paged selection at validated sizes and preserve each request's snapshot order."""
     from vllm_ascend.ops.triton.hy_v4_flash import indexpool_ops
 
     queries = 6
@@ -185,6 +185,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
     update_tiles = []
     updated_requests: list[int] = []
     single_requests = []
+    snapshots = []
     page_scales = object() if quantized else None
     paged_state = object()
 
@@ -203,6 +204,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         fuse_postprocess,
         scales=None,
         selection_state=None,
+        output_dtype=torch.int64,
     ):
         assert scales is page_scales
         assert selection_state is (paged_state if quantized else None)
@@ -216,6 +218,13 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         return q.view(size, queries, 1)
 
     def select_one(q, weights, pool, visible, state, *, fuse_postprocess):
+        if visible.ndim == 2:
+            assert snapshots == list(range(batch))
+            assert pool.shape == (batch, 8192 // ratio, 128) and pool.dtype == torch.bfloat16
+            assert torch.equal(pool[:, 0, 0], table.flatten().bfloat16())
+            assert fuse_postprocess
+            return q.view(batch, queries, 1).expand(-1, -1, 2048)
+        assert updated_requests == list(range(len(single_requests) + 1))
         single_requests.append(pool.item())
         assert q.shape == (queries, 1)
         assert q[0, 0] == pool[0] * queries
@@ -227,9 +236,9 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         return select_one(q.long(), weights, pool, visible, None, fuse_postprocess=False)
 
     def compact(layer, q, kv, page_table, block_size, selected, prepared_metadata=None, **kwargs):
-        assert selected.shape == (batch, queries, 1)
-        torch.testing.assert_close(selected.view(-1, 1), rows)
-        return selected.view(-1, 1)
+        assert selected.shape == (batch, queries, 2048 if snapshots else 1)
+        torch.testing.assert_close(selected[..., 0].reshape(-1, 1), rows)
+        return selected[..., 0].reshape(-1, 1)
 
     layer = SimpleNamespace(
         use_pd_decode=True,
@@ -255,7 +264,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         _short_indexpool_capture=False,
     )
 
-    def update_pool(layer, cache, page_table, block_size, seq_lens, num_queries, position_ndim):
+    def update_pool(layer, cache, page_table, block_size, seq_lens, num_queries, position_ndim, *, geometry):
         assert (block_size, num_queries, position_ndim) == (64, queries, 2)
         assert torch.equal(seq_lens, meta.decode_seq_lens[page_table.flatten()])
         update_tiles.append(page_table.shape[0])
@@ -267,6 +276,27 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         assert seq_len == meta.decode_seq_lens[request]
         updated_requests.append(request)
 
+    def encode_tails(layer, cache, page_table, block_size, seq_lens, num_queries, position_ndim, *, geometry):
+        assert (block_size, num_queries, position_ndim) == (64, queries, 2)
+        assert not updated_requests
+        assert torch.equal(page_table, table)
+        update_tiles.append(page_table.shape[0])
+        return page_table.clone(), (seq_lens - num_queries) // ratio, seq_lens // ratio
+
+    def write_tail(layer, cache, page_table, keys, first, end, block_size):
+        assert torch.equal(page_table, keys)
+        assert (int(first), int(end)) == ((5120 - queries) // ratio, 5120 // ratio)
+        updated_requests.append(page_table.item())
+
+    def snapshot(cache, page_table, dst, first, block_size, ratio, *, write, end_group):
+        assert not write and first == 0 and int(end_group) == 5120 // ratio
+        assert updated_requests == [*snapshots, page_table.item()]
+        snapshots.append(page_table.item())
+        dst.fill_(page_table.item())
+
+    monkeypatch.setattr(attention_backend.triton_ops, "copy_pool_keys", snapshot)
+    monkeypatch.setattr(attention_backend, "_encode_decode_pool_batched", encode_tails)
+    monkeypatch.setattr(attention_backend, "_write_decode_pool", write_tail)
     monkeypatch.setattr(attention_backend, "_update_decode_pool_batched", update_pool)
     monkeypatch.setattr(attention_backend, "_update_decode_pool", update_one)
     monkeypatch.setattr(attention_backend, "_compact_c8_context", compact)
@@ -286,8 +316,10 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         assert not single_requests
     else:
         assert not request_tiles
-        assert not update_tiles
-        assert single_requests == list(range(batch))
+        batch_tails = quantized and ratio == 4 and batch in (3, 5, 6, 7)
+        assert update_tiles == ([batch] if batch_tails else [])
+        assert single_requests == ([] if batch_tails else list(range(batch)))
+        assert snapshots == (list(range(batch)) if batch_tails else [])
     assert updated_requests == list(range(batch))
     assert torch.equal(out, rows)
 
@@ -553,3 +585,14 @@ def test_fp32_attention_preserves_kv_and_sink(tuple_kv):
     expected = (denominator[..., :-1] @ kv[..., :512]).to(query.dtype)
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
     assert torch.count_nonzero(result[2]) == 0
+
+
+def test_pool_tail_layout_tracks_completed_groups_only():
+    lengths = torch.tensor([0, 1, 6, 7, 8, 9, 10, 11, 12, 131075])
+    first, end, history, groups = attention_backend._pool_tail_layout(lengths, 6, 4)
+    assert groups == 2
+    for i, length in enumerate(lengths.tolist()):
+        start, stop = max(0, length - 6) // 4, length // 4
+        assert (int(first[i]), int(end[i])) == (start, stop)
+        expected = list(range(start * 4, stop * 4))
+        assert history[i].tolist() == expected + [0] * (8 - len(expected))

@@ -21,6 +21,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import (  # noqa: E402
     select_pages,
     select_pool_candidates,
     supports_c8_page_layout,
+    write_eight_c8_tails,
     write_pages,
     write_pool_scores,
 )
@@ -420,12 +421,19 @@ def test_window_page_union_matches_independent_queries(batch, block_size):
         packed = gather_packed_c8_rows(source, table, block_size, ids.view(batch, -1))
         reference = attend_compact_c8(q, packed, ids.flatten(0, 1), sink, 0.0625, prepared_metadata=metadata)
         pages = prepare_window_c8_pages(logical, seq)
-        return reference, attend_window_c8_pages(q, source, table, block_size, pages, sink, 0.0625)
+        standard = attend_window_c8_pages(q, source, table, block_size, pages, sink, 0.0625)
+        deferred = attend_window_c8_pages(q, source, table, block_size, pages, sink, 0.0625, defer_mask=True)
+        from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import _head_bmm
 
+        before = _head_bmm(standard, wv).masked_fill(~live.reshape(-1, 1, 1), 0)
+        after = _head_bmm(deferred, wv).masked_fill(pages[-1], 0)
+        return reference, standard, before, after
+
+    wv = torch.randn(64, 512, 256, dtype=torch.bfloat16, device="npu")
     compare()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        before, after = compare()
+        before, after, old_value, new_value = compare()
     for lengths in (
         [1024, 913, 700, 655, 640, 622, 590, 540],
         [511, 512, 513, 514, 515, 516, 517, 518],
@@ -435,6 +443,7 @@ def test_window_page_union_matches_independent_queries(batch, block_size):
         seq.copy_(torch.tensor(lengths[:batch]))
         live[:, -2:] = lengths[0] != 919
         graph.replay()
+        assert torch.equal(old_value.view(torch.int16), new_value.view(torch.int16))
         assert torch.equal(before.view(torch.int16), after.view(torch.int16))
 
 
@@ -507,3 +516,128 @@ def test_hy4_w4a8_valid_span_matches_expert_counts(valid):
         for a, b in zip(before, after, strict=True):
             assert a.shape == b.shape and a.dtype == b.dtype
             assert torch.equal(a[:valid].view(torch.uint8), b[:valid].view(torch.uint8))
+
+
+@pytest.mark.parametrize("block_size", [64, 128])
+def test_eight_c8_tail_writes_preserve_last_live_group(block_size):
+    # A shared block, a cross-page group, and a trailing inactive writer.
+    tables = torch.tensor([[1, 2], [1, 3], [1, 2], [2, 3], [1, 3], [1, 2], [3, 1], [1, 2]], dtype=torch.int32).npu()
+    n = block_size // 4
+    first = torch.tensor([n - 1, 0, n - 1, 1, 0, n, 0, n]).npu()
+    end = first + torch.tensor([2, 2, 1, 2, 1, 2, 2, 0]).npu()
+    keys = torch.randn(8, 2, 128).npu()
+    cache = torch.zeros(4 * block_size, 1000, dtype=torch.uint8).npu()
+    pages = torch.zeros(4, n, 1, 128, dtype=torch.uint8).npu()
+    scales = torch.ones(4, n, 1).npu()
+    actual = cache.clone(), pages.clone(), scales.clone()
+    for r in range(8):
+        copy_pool_keys(
+            cache,
+            tables[r],
+            keys[r],
+            first[r],
+            block_size,
+            4,
+            write=True,
+            end_group=end[r],
+            c8_pages=(pages.view(torch.float8_e4m3fn), scales),
+        )
+    write_eight_c8_tails(
+        actual[0], tables, keys, actual[1].view(torch.float8_e4m3fn), actual[2], first, end, block_size
+    )
+    for got, expected in zip(actual, (cache, pages, scales), strict=True):
+        assert torch.equal(got, expected)
+
+
+@pytest.mark.parametrize("batch", [3, 5, 6, 7])
+def test_contiguous_bf16_decode_matches_individual_selection(batch):
+    from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import native_indexpool_select
+
+    query = torch.randn(batch, 6, 16, 128).bfloat16().npu()
+    weights = torch.randn(batch, 6, 16).npu()
+    pool = torch.randn(batch, 1024, 128).bfloat16().npu()
+    pool[:, 1::2] = pool[:, ::2].clone()
+    query[0].zero_()
+    visible = torch.arange(3100, 3106).expand(batch, -1).clone().npu()
+    visible[-1, -2:] = -1
+    expected = torch.stack(
+        [
+            native_indexpool_select(query[i], weights[i], pool[i], visible[i], fuse_postprocess=True)
+            for i in range(batch)
+        ]
+    )
+    result = native_indexpool_select(query.flatten(0, 1), weights.flatten(0, 1), pool, visible, fuse_postprocess=True)
+    assert torch.equal(result, expected)
+
+
+def test_i32_decode_indices_match_i64_across_cutoffs():
+    from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import _expand_paged_c8_candidates
+
+    visible = torch.tensor([[-1, 0, 2, 2047, 2048, 2049], [2050, 2067, 131071, 131072, 262141, 262143]], device="npu")
+    groups = torch.randint(-1, 65536, (12, 511), device="npu", dtype=torch.int32)
+    a = _expand_paged_c8_candidates(groups, visible, 65536, 4, 511)
+    b = _expand_paged_c8_candidates(groups, visible, 65536, 4, 511, torch.int32)
+    assert b.dtype == torch.int32 and torch.equal(a, b.long())
+
+
+@pytest.mark.parametrize("rows", [1, 6, 12, 18, 24, 30, 36, 42, 48])
+def test_decode_router_pad_and_cast(rows):
+    from vllm_ascend.ops.triton.hy_v4_flash.moe import pad_router_input
+
+    hidden = torch.randn((rows, 3072), dtype=torch.bfloat16, device="npu")
+    weight = torch.randn((512, 3072), dtype=torch.float32, device="npu")
+    expected = torch.nn.functional.pad(hidden, (0, 0, 0, 64 - rows)).float()
+    actual = pad_router_input(hidden)
+    assert torch.equal(expected.view(torch.int32), actual.view(torch.int32))
+    logits = torch.nn.functional.linear(actual, weight)
+    reference = torch.nn.functional.linear(expected, weight)
+    assert torch.equal(reference.view(torch.int32), logits.view(torch.int32))
+
+
+@pytest.mark.parametrize("rows,heads", [(6, 32), (18, 64), (48, 32), (48, 64)])
+def test_decode_projection_layout_preserves_bmm_and_norm(rows, heads):
+    import torch_npu
+
+    from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import _head_bmm, pack_attention_projections
+
+    def tensor(*shape):
+        return torch.randn(*shape, device="npu", dtype=torch.bfloat16)
+
+    q, kv = tensor(rows, heads, 256), tensor(rows, 576)
+    wk = tensor(heads, 192, 512)
+    gamma = tensor(512)
+    a, b, c, d = pack_attention_projections(q, kv, 64, decode=True)
+    assert torch.equal(b.reshape(rows, heads, 64), q[..., 192:])
+    assert torch.equal(d, kv[:, 512:])
+    assert torch.equal(a, q[..., :192]) and torch.equal(c, kv[:, :512])
+    assert torch.equal(_head_bmm(a, wk), _head_bmm(q[..., :192], wk))
+    assert torch.equal(torch_npu.npu_rms_norm(c, gamma)[0], torch_npu.npu_rms_norm(kv[:, :512], gamma)[0])
+
+
+@pytest.mark.parametrize("rows", [6, 18, 48])
+def test_swa_query_and_cache_quantization_on_independent_streams(rows):
+    from types import SimpleNamespace
+
+    from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention as Attention
+    from vllm_ascend.models.hy_v4_flash.attention import _prefill_index_projection_stream
+
+    def tensor(*shape):
+        return torch.randn(*shape, device="npu", dtype=torch.bfloat16)
+
+    layer = SimpleNamespace(_decode_key_projection=tensor(64, 192, 512), _decode_value_projection=tensor(64, 512, 256))
+    main = torch.npu.current_stream()
+    aux = _prefill_index_projection_stream(torch.device("npu", torch.npu.current_device()))
+    for _ in range(3):
+        q, pe, kv = tensor(rows, 64, 192), tensor(rows, 64, 64), tensor(rows, 512)
+        ref_k, ref_s = Attention._quantize_c8(kv)
+        expected, _ = Attention._absorb_query(layer, q, pe)
+        aux.wait_stream(main)
+        with torch.npu.stream(aux):
+            q.record_stream(aux)
+            pe.record_stream(aux)
+            result, _ = Attention._absorb_query(layer, q, pe)
+        k, s = Attention._quantize_c8(kv)
+        main.wait_stream(aux)
+        result.record_stream(main)
+        for x, y in [(k, ref_k), (s, ref_s), (result, expected)]:
+            assert torch.equal(x.view(torch.uint8), y.view(torch.uint8))

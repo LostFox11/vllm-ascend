@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -14,15 +15,24 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_decode_batch, is_prefill_batch
 from vllm_ascend.ops.triton.hy_v4_flash.moe import _mask_local_experts as _mask_local_experts
 from vllm_ascend.ops.triton.hy_v4_flash.moe import mask_local_experts as mask_local_experts
+from vllm_ascend.ops.triton.hy_v4_flash.moe import pad_router_input
+from vllm_ascend.utils import npu_stream_switch
 
 from .attention_metadata import get_flash_attention_metadata
-from .config import uses_eager_prefill_fusions, uses_prefill_ops
+from .config import is_decode_consumer, uses_eager_prefill_fusions, uses_prefill_ops
 
 ROUTER_TILE_ROWS = 64
+logger = init_logger_ascend(__name__)
+
+
+@lru_cache(maxsize=8)
+def _latent_projection_stream(device):
+    return torch.npu.Stream(device=device)
 
 
 class _RouterWeightPreparation(UnquantizedLinearMethod):
@@ -90,7 +100,22 @@ class FlashGateLinear(GateLinear):
         logits = []
         for tile in x.split(ROUTER_TILE_ROWS, dim=0):
             rows = tile.shape[0]
-            padded = torch.nn.functional.pad(tile, (0, 0, 0, ROUTER_TILE_ROWS - rows))
+            if (
+                getattr(self, "decode_router", False)
+                and HAS_TRITON
+                and tile.device.type == "npu"
+                and tile.dtype == torch.bfloat16
+                and self.is_unquantized
+                and self.out_dtype == self.weight.dtype == torch.float32
+                and tile.shape == (rows, 3072)
+                and 0 < rows < ROUTER_TILE_ROWS
+                and tile.is_contiguous()
+                and torch.npu.is_current_stream_capturing()
+            ):
+                padded = pad_router_input(tile)
+                logger.info_once("HYV4 Decode packs the unchanged FP32 router tile in one pass.")
+            else:
+                padded = torch.nn.functional.pad(tile, (0, 0, 0, ROUTER_TILE_ROWS - rows))
             scores, bias = super().forward(padded)
             logits.append(scores[:rows])
         return (logits[0] if len(logits) == 1 else torch.cat(logits, dim=0)), bias
@@ -117,6 +142,15 @@ class AscendFlashMoE(HYV4FlashMoE):
 
         runner = self.experts
         routed = runner.routed_experts
+        self.gate.decode_router = is_decode_consumer(vllm_config) and is_950()
+        self.overlap_latent = (
+            self.gate.decode_router
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+            and getattr(runner, "routed_input_transform", None) is not None
+            and runner.ascend_shared_experts is not None
+            and not runner.moe_config.is_sequence_parallel
+            and not get_ascend_config().enable_fused_mc2
+        )
         if HAS_TRITON and is_950() and uses_prefill_ops(vllm_config):
             routed.local_expert_weight_mask = _FlashLocalExpertWeightMask()
         if uses_eager_prefill_fusions(vllm_config):
@@ -148,10 +182,31 @@ class AscendFlashMoE(HYV4FlashMoE):
             return super().forward(hidden_states)
         original_shape = hidden_states.shape
         flat = hidden_states.reshape(-1, original_shape[-1])
-        router_logits, _ = self.gate(flat)
-        # The runner combines the expert branches and performs any required TP
-        # reduction before normalization. Keep the BF16 expert-sum boundary.
-        combined = self.experts(hidden_states=flat, router_logits=router_logits)
+        if (
+            getattr(self, "overlap_latent", False)
+            and flat.device.type == "npu"
+            and flat.dtype == torch.bfloat16
+            and 0 < flat.shape[0] <= 48
+            and torch.npu.is_current_stream_capturing()
+        ):
+            # The router and latent projection read the same original activation.
+            # The runner accepts an explicit shared input to skip its own projection.
+            main = torch.npu.current_stream(flat.device)
+            stream = _latent_projection_stream(flat.device)
+            stream.wait_stream(main)
+            with npu_stream_switch(stream, enabled=True):
+                flat.record_stream(stream)
+                latent, shared = self.experts.apply_routed_input_transform(flat)
+            router_logits, _ = self.gate(flat)
+            main.wait_stream(stream)
+            latent.record_stream(main)
+            assert shared is flat
+            combined = self.experts(hidden_states=latent, router_logits=router_logits, shared_experts_input=shared)
+            logger.info_once("HYV4 Decode overlaps the latent projection with FP32 routing.")
+        else:
+            router_logits, _ = self.gate(flat)
+            combined = self.experts(hidden_states=flat, router_logits=router_logits)
+        # Keep the BF16 expert-sum boundary before normalization.
         norm = self.combine_output_norm
         result = torch_npu.npu_rms_norm(combined, norm.weight, norm.variance_epsilon)[0]
         return result.view(original_shape)
