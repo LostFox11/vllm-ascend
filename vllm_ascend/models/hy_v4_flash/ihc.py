@@ -21,7 +21,6 @@ from vllm_ascend.ops.triton.hy_v4_flash.ihc import (
     decode_mean_workers,
     first_ihc_post,
     first_ihc_pre,
-    fused_ihc_post,
     fused_ihc_pre_tail,
     precise_row_mean,
 )
@@ -421,10 +420,8 @@ class FlashHCLayer(HYV4HCLayer):
                     and residual.device == post_gates.device == output_with_bias.device
                 ):
                     return self.cann_post_op(residual, None, output_with_bias, post_gates)
-            if self.use_cann_prefill:
-                scaled = output_with_bias.float().unsqueeze(1) * post_gates.unsqueeze(-1)
-                return (residual.float() + scaled).to(residual.dtype)
-            return fused_ihc_post(output_with_bias, residual, post_gates)
+            scaled = output_with_bias.float().unsqueeze(1) * post_gates.unsqueeze(-1)
+            return (residual.float() + scaled).to(residual.dtype)
         return super().post(output_with_bias, residual, post_gates)
 
 

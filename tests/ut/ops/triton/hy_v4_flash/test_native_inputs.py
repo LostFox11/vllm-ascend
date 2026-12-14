@@ -2,15 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Launch contracts for the native-only input preparation wrappers."""
 
-from importlib.util import find_spec
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
-import pytest
 import torch
-
-if find_spec("vllm_ascend.ops.triton.hy_v4_flash.mrope_factors") is None:
-    pytest.skip("requires shared RoPE helpers from #25711", allow_module_level=True)
 
 from vllm_ascend.ops.triton.hy_v4_flash import native_inputs
 
@@ -37,17 +32,6 @@ class TestNativeInputs(TestCase):
                     )
                     self.assertTrue(output[:rows].eq(7).all())
                     self.assertTrue(output[rows:].eq(-1).all())
-
-    def test_rope_uses_mapping_extent_and_preallocated_output_stride(self):
-        positions = torch.empty(3, 24, dtype=torch.int64)[:, ::2]
-        inputs = [torch.empty(5) for _ in range(7)]
-        kernel = MagicMock()
-        with patch.object(native_inputs, "_prepare_hy4_rope_positions", kernel):
-            native_inputs.prepare_prefill_positions(positions, *inputs, 262144)
-        kernel.__getitem__.assert_called_once_with((5,))
-        kernel.__getitem__.return_value.assert_called_once_with(
-            positions, *inputs, DIMS=3, STRIDE=24, ROW=262144, BLOCK=1024
-        )
 
     def test_launch_failure_keeps_its_diagnostic(self):
         with patch.object(native_inputs, "_target_embedding_prepare_kernel") as kernel:

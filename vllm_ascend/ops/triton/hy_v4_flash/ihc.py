@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""HY4 iHC gates/residuals and precision-preserving decode row reductions."""
+"""HY4 iHC gate selection and precision-preserving decode row reductions."""
 
 from functools import cache
 
@@ -251,46 +251,6 @@ def fused_ihc_pre_tail(
         enable_fp_fusion=False,
     )
     return torch.sum(weighted, dim=1).to(hidden.dtype), post_gates
-
-
-@triton.jit
-def _ihc_post_kernel(
-    hidden,
-    residual,
-    gates,
-    output,
-    HIDDEN_SIZE: tl.constexpr,
-    CHANNELS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    token = tl.program_id(0)
-    channel = tl.program_id(1)
-    col = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
-    mask = col < HIDDEN_SIZE
-    lane = token * CHANNELS + channel
-    x = tl.load(hidden + token * HIDDEN_SIZE + col, mask, 0.0).to(tl.float32)
-    r = tl.load(residual + lane * HIDDEN_SIZE + col, mask, 0.0).to(tl.float32)
-    p = tl.load(gates + lane)
-    tl.store(output + lane * HIDDEN_SIZE + col, r + p * x, mask)
-
-
-def fused_ihc_post(hidden: torch.Tensor, residual: torch.Tensor, gates: torch.Tensor) -> torch.Tensor:
-    """Add [tokens, channels, width] residuals using FP32 gates, then cast once."""
-    tokens, channels, hidden_size = residual.shape
-    output = torch.empty_like(residual)
-    block_size = 1024
-    _ihc_post_kernel[(tokens, channels, triton.cdiv(hidden_size, block_size))](
-        hidden,
-        residual,
-        gates,
-        output,
-        hidden_size,
-        channels,
-        block_size,
-        num_warps=1,
-        enable_fp_fusion=False,
-    )
-    return output
 
 
 @cache

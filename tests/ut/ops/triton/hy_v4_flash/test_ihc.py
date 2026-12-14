@@ -75,13 +75,6 @@ class TestIhc(TestCase):
         self.assertEqual(output.shape, (2, 3072))
         self.assertEqual(output.dtype, hidden.dtype)
         self.assertTrue(output.eq(6).all() and gates.eq(7).all())
-        with patch.object(ihc, "_ihc_post_kernel") as kernel:
-            kernel.__getitem__.return_value.side_effect = lambda *a, **kw: a[3].fill_(9)
-            residual = ihc.fused_ihc_post(output, hidden, gates)
-            kernel.__getitem__.assert_called_once_with((2, 4, 3))
-        self.assertEqual(residual.shape, hidden.shape)
-        self.assertEqual(residual.dtype, hidden.dtype)
-        self.assertTrue(residual.eq(9).all())
         self.assertFalse(hidden.any())
 
     def test_precise_mean_preserves_unselected_rows_and_stream_dependencies(self):

@@ -2,8 +2,8 @@
 
 ## Description
 
-- **Function**: model-specific iHC gates/residuals, rank-local vocabulary and
-  expert masks, and executor-owned embedding/position preparation. Shared
+- **Function**: model-specific iHC gates, rank-local vocabulary and expert
+  masks, and executor-owned target embedding preparation. Shared
   C8/IndexPool/Engram operators belong to prerequisite PR #25711; CATLASS belongs
   to `ops/catlass/hy_v4_flash`.
 - **Formula**: for channel c, pre = sigmoid((mix_pre *inverse_rms)* scale_pre +
@@ -14,8 +14,11 @@
   weights by `(expert_map[expert_id] != -1)`, preserving Python negative indices.
   Vocabulary indices map original and added token ranges into a rank-local shard.
 - **Algorithm flow**: model adapters select an applicable wrapper; the wrapper
-  owns output allocation, strides, grid and compiler options. RoPE positions use
-  the staged table for nonlinear prefill, otherwise absolute position + delta.
+  owns output allocation, strides, grid and compiler options. RoPE positions
+  reuse upstream `RopeState.prepare_positions`; nonlinear prefill reads the
+  staged table and linear requests pass an effective prompt length of zero so
+  they use absolute position + delta. iHC post falls back to the eager upstream
+  gate formula when CANN's fused post is ineligible.
 - **Supported modes**: tested on Ascend 950DT with CANN 9.3, torch/torch_npu 2.13
   and Triton 3.6. A2/A3 and 950PR are unqualified. Existing model dispatch keeps
   unsupported inputs on their established path; these are not global overrides.
@@ -50,10 +53,6 @@ All tensors are on the selected NPU and use the same device.
 | fused_ihc_pre_tail.scales / bias | Input | Two scales and eight channel biases | FP32 | Contiguous |
 | fused_ihc_pre_tail.magnitude / epsilon | Attribute | Post-gate multiplier and gate epsilon | float | Scalar |
 | fused_ihc_pre_tail returns | Output | Reduced [T,3072], post gates [T,4] | BF16, FP32 | New contiguous storage |
-| fused_ihc_post.hidden | Input | Reduced state [T,D] | BF16 | Contiguous |
-| fused_ihc_post.residual | Input | Residual state [T,C,D] | BF16 | Contiguous |
-| fused_ihc_post.gates | Input | Per-channel gates [T,C] | FP32 | Contiguous |
-| fused_ihc_post returns | Output | Residual + gated hidden [T,C,D] | BF16 | New storage |
 | precise_row_mean.squares | Input | Squared states [T,12288] | FP32 | Contiguous or strided columns |
 | precise_row_mean.means | Input/Output | Existing [T,1] means, or None to allocate | FP32 | Contiguous |
 | precise_row_mean.rows / workers | Attribute | Ordered precise rows and persistent worker streams | list[int], tuple[Stream,...] | Host metadata |
@@ -71,12 +70,6 @@ All tensors are on the selected NPU and use the same device.
 | prepare_target_embeddings.ids | Input | IDs [T]; discarded negative IDs select row zero | INT32/INT64 | Positive stride |
 | prepare_target_embeddings.weight | Input | Registered unquantized table [vocabulary,D] | FP16/BF16/FP32 | Positive strides |
 | prepare_target_embeddings.output | Input/Output | Executor buffer [capacity,D], capacity >= T | FP16/BF16/FP32 | Positive strides |
-| prepare_prefill_positions.positions | Input/Output | Executor position buffer [3,capacity] | INT64 | Contiguous rows; capacity >= scheduled tokens |
-| prepare_prefill_positions.table / row_size | Input/Attribute | Nonlinear prefill positions [requests,3,L] and L | INT64, int | Contiguous table |
-| prepare_prefill_positions.deltas / linear | Input | Request deltas and linear-position flags | INT64, BOOL | Contiguous |
-| prepare_prefill_positions.mapping / starts | Input | Request indices [R] and cumulative scheduled-token offsets [R+1] | INT32 | Contiguous |
-| prepare_prefill_positions.prefill_lens | Input | Prompt lengths indexed by request | INT32 | Contiguous |
-| prepare_prefill_positions.input_positions | Input | Absolute positions of scheduled tokens | INT64 | Contiguous |
 
 ## Constraints
 
@@ -120,11 +113,10 @@ are retained. The model no longer reexports private JIT definitions.
 | First-iHC pre | Vocabulary extent, width/channels, full/tail variant, tile=1024, rows=4; FP fusion disabled | Token count is not specialized |
 | First-iHC post | Width/channels, hidden strides and full/tail variant; tile=1024, rows=4; FP fusion disabled | Token count is not specialized |
 | Decode iHC gate | Channels, mix strides, block=128; FP fusion disabled | Token count is not specialized |
-| Decode iHC weighted/post | Width/channels, magnitude/epsilon, blocks=128/1024; FP fusion disabled | Token count changes the grid |
+| Decode iHC weighted | Width/channels, magnitude/epsilon, blocks=128/1024; FP fusion disabled | Token count changes the grid |
 | Expert mask | Expert extent and block=1024 | Number of elements is not specialized |
 | Vocabulary | Tile=512 and whether to emit a mask | Token count and shard boundaries are not specialized |
 | Target embedding | ID/weight/output strides, width, block=256 | Token count changes only the grid |
-| RoPE positions | Dims=3, position stride, max table row, block=1024 | Mapping count and linear/table contents remain runtime inputs |
 
 Pointer dtype/alignment, constexpr values and effective compiler options can
 still create variants. Contents and grids alone do not. Newly changed source may
@@ -156,7 +148,6 @@ bit-for-bit with single-row native reductions.
 | First-iHC | 1/5/48/96/4096 tokens, invalid IDs, contiguous and strided hidden states |
 | Vocabulary / expert mask | 1/48/96/511/512/513/4096/16384 rows, TP4 shard boundaries, 512 experts, Top-16 and negative IDs |
 | Target embedding | Empty/1/48/96 tokens; FP16/BF16/FP32 input/output, strided IDs/weights/output, padding |
-| Positions | 1/48/96/1025/4096/16384 tokens/request, permuted mapping, empty mapping entry, text/multiaxis/decode |
 | Precise means | 8/16/32/48/96/192 rows, contiguous and strided inputs, selected/unselected spans |
 | Graph | Changed decode iHC inputs across two replays, stable allocations and reference outputs |
 
@@ -175,9 +166,8 @@ operator checks; historical scores must retain their original source attribution
 ## Example
 
 ```python
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import fused_ihc_pre_tail, fused_ihc_post
+from vllm_ascend.ops.triton.hy_v4_flash.ihc import fused_ihc_pre_tail
 
-# hidden/residual: [tokens,4,3072], BF16; gate inputs: FP32 on the same NPU.
+# hidden: [tokens,4,3072], BF16; gate inputs: FP32 on the same NPU.
 reduced, post_gates = fused_ihc_pre_tail(hidden, mixes, inverse_rms, scales, bias, 2.0, 1e-6)
-output = fused_ihc_post(reduced, residual, post_gates)
 ```

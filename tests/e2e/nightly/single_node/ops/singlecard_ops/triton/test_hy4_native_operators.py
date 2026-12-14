@@ -49,9 +49,6 @@ def test_ihc_decode_fusions_match_fp32_rounding_reference(tokens):
     )
     _check(actual, expected)
     _check(gates, post)
-    residual = torch.randn_like(hidden)
-    output = ihc.fused_ihc_post(actual, residual.npu(), gates)
-    _check(output, (residual.float() + post[..., None] * expected.float()[:, None]).bfloat16())
     assert torch.equal(hidden_npu.cpu(), hidden)
 
 
@@ -122,8 +119,6 @@ def test_vocab_and_local_expert_masks_match_shard_boundaries(rows):
 )
 @torch.inference_mode()
 def test_target_embedding_preserves_padding_and_strided_outputs(tokens, weight_dtype, output_dtype):
-    if find_spec("vllm_ascend.ops.triton.hy_v4_flash.mrope_factors") is None:
-        pytest.skip("requires shared RoPE helpers from #25711")
     from vllm_ascend.ops.triton.hy_v4_flash import native_inputs
 
     torch.manual_seed(1024)
@@ -137,45 +132,6 @@ def test_target_embedding_preserves_padding_and_strided_outputs(tokens, weight_d
     assert torch.equal(output[:tokens].cpu(), weight[ids.clamp_min(0)].to(output_dtype))
     assert output[tokens:].eq(7).all()
     assert storage[:, 1::2].eq(7).all()
-
-
-@pytest.mark.parametrize("tokens", [1, 48, 96, 1025, 4096, 16384])
-@torch.inference_mode()
-def test_prefill_positions_match_text_and_multiaxis_tables(tokens):
-    if find_spec("vllm_ascend.ops.triton.hy_v4_flash.mrope_factors") is None:
-        pytest.skip("requires shared RoPE helpers from #25711")
-    from vllm_ascend.ops.triton.hy_v4_flash import native_inputs
-
-    row_size = max(128, tokens + 16)
-    table = torch.arange(3 * 3 * row_size).reshape(3, 3, row_size) * 2
-    mapping = torch.tensor([2, 0, 1, 0], dtype=torch.int32)
-    starts = torch.tensor([0, tokens, 2 * tokens, 3 * tokens, 3 * tokens], dtype=torch.int32)
-    absolute = torch.arange(tokens, dtype=torch.int64).repeat(3)
-    deltas = torch.tensor([4, 7, 9], dtype=torch.int64)
-    linear = torch.tensor([True, False, False])
-    prefill_lens = torch.tensor([row_size, row_size, 0], dtype=torch.int32)
-    storage = torch.full((3, 3 * tokens + 2), -99, device="npu", dtype=torch.int64)
-    native_inputs.prepare_prefill_positions(
-        storage,
-        table.npu(),
-        deltas.npu(),
-        linear.npu(),
-        mapping.npu(),
-        starts.npu(),
-        prefill_lens.npu(),
-        absolute.npu(),
-        row_size,
-    )
-    expected = torch.cat(
-        [
-            (absolute[:tokens] + deltas[2]).expand(3, -1),
-            (absolute[:tokens] + deltas[0]).expand(3, -1),
-            table[1, :, :tokens],
-        ],
-        dim=1,
-    )
-    assert torch.equal(storage[:, : 3 * tokens].cpu(), expected)
-    assert storage[:, 3 * tokens :].eq(-99).all()
 
 
 @pytest.mark.parametrize(
@@ -205,12 +161,10 @@ def test_decode_ihc_graph_replays_changed_inputs_with_stable_outputs():
     hidden = torch.randn(48, 4, 3072).bfloat16()
     mixes, inverse = torch.randn(48, 8), torch.rand(48, 1)
     scales, bias = torch.randn(2), torch.randn(8)
-    residual = torch.randn_like(hidden)
-    inputs = tuple(x.npu() for x in (hidden, mixes, inverse, scales, bias, residual))
+    inputs = tuple(x.npu() for x in (hidden, mixes, inverse, scales, bias))
 
     def run():
-        actual, gates = ihc.fused_ihc_pre_tail(*inputs[:5], 2.0, 1e-5)
-        return actual, gates, ihc.fused_ihc_post(actual, inputs[5], gates)
+        return ihc.fused_ihc_pre_tail(*inputs, 2.0, 1e-5)
 
     stream = torch.npu.Stream()
     stream.wait_stream(torch.npu.current_stream())
@@ -220,8 +174,8 @@ def test_decode_ihc_graph_replays_changed_inputs_with_stable_outputs():
     stream.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph, stream=stream):
-        actual, gates, output = run()
-    pointers = tuple(x.data_ptr() for x in (actual, gates, output))
+        actual, gates = run()
+    pointers = tuple(x.data_ptr() for x in (actual, gates))
     for _ in range(2):
         hidden.mul_(0.5)
         mixes.add_(0.125)
@@ -235,8 +189,7 @@ def test_decode_ihc_graph_replays_changed_inputs_with_stable_outputs():
         reduced = (hidden.float() * pre[..., None]).sum(1).bfloat16()
         _check(actual, reduced)
         _check(gates, post)
-        _check(output, (residual.float() + reduced.float()[:, None] * post[..., None]).bfloat16())
-        assert pointers == tuple(x.data_ptr() for x in (actual, gates, output))
+        assert pointers == tuple(x.data_ptr() for x in (actual, gates))
 
 
 @pytest.mark.parametrize(

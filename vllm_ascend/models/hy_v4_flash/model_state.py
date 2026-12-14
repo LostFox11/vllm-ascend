@@ -18,7 +18,7 @@ from vllm_ascend.models.hy_v4_flash.config import (
     uses_prefill_ops,
 )
 from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass import validate_backend as validate_catlass_backend
-from vllm_ascend.ops.triton.hy_v4_flash.native_inputs import prepare_prefill_positions, prepare_target_embeddings
+from vllm_ascend.ops.triton.hy_v4_flash.native_inputs import prepare_target_embeddings
 from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding
 from vllm_ascend.utils import lmhead_tp_enable
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
@@ -210,6 +210,10 @@ class Hy4PrefillRopeState:
         self._base = base
         self.prefill_linear = UvaBackedTensor(base.max_num_reqs, dtype=torch.int32)
         self._linear_dirty = False
+        # Effective prompt length passed to upstream prepare_positions. Zero
+        # selects the linear position path for text-only requests.
+        self.prefill_lens_effective = UvaBackedTensor(base.max_num_reqs, dtype=torch.int32)
+        self._effective_dirty = False
 
     def __getattr__(self, name):
         return getattr(self._base, name)
@@ -218,6 +222,7 @@ class Hy4PrefillRopeState:
         # The model state has already filtered out prompt_embeds passthrough features.
         linear = not mm_features and not position_delta
         self._set_linear(req_idx, linear)
+        self._set_effective_prefill_len(req_idx, 0 if linear else len(prefill_token_ids))
         if not linear:
             self._base.init_prefill_positions(
                 req_idx, model, prefill_token_ids, mm_features, position_delta=position_delta
@@ -230,11 +235,19 @@ class Hy4PrefillRopeState:
         if self._linear_dirty:
             self.prefill_linear.copy_to_uva()
             self._linear_dirty = False
+        if self._effective_dirty:
+            self.prefill_lens_effective.copy_to_uva()
+            self._effective_dirty = False
 
     def _set_linear(self, req_idx, linear):
         if self.prefill_linear.np[req_idx] != linear:
             self.prefill_linear.np[req_idx] = linear
             self._linear_dirty = True
+
+    def _set_effective_prefill_len(self, req_idx, prefill_len):
+        if self.prefill_lens_effective.np[req_idx] != prefill_len:
+            self.prefill_lens_effective.np[req_idx] = prefill_len
+            self._effective_dirty = True
 
     def read_prefill_positions(self, req_idx, length):
         if self.prefill_linear.np[req_idx]:
@@ -245,18 +258,17 @@ class Hy4PrefillRopeState:
     def update_prefill_positions(self, req_idx, positions, delta):
         self._base.update_prefill_positions(req_idx, positions, delta)
         self._set_linear(req_idx, False)
+        self._set_effective_prefill_len(req_idx, positions.shape[1])
 
     def prepare_positions(self, idx_mapping, query_start_loc, prefill_lens, input_positions):
-        prepare_prefill_positions(
-            self.positions,
-            self.prefill_positions.gpu,
-            self.prefill_delta.gpu,
-            self.prefill_linear.gpu,
+        # Reuse the upstream RopeState kernel. It reads the staged table only
+        # when a scheduled token starts below the effective prompt length;
+        # linear requests pass zero and fall back to absolute position + delta.
+        self._base.prepare_positions(
             idx_mapping,
             query_start_loc,
-            prefill_lens,
+            self.prefill_lens_effective.gpu,
             input_positions,
-            self.max_model_len,
         )
 
 
