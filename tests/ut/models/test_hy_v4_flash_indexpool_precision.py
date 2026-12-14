@@ -9,11 +9,12 @@ if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
     pytest.skip("requires the minimal target PR #25711", allow_module_level=True)
 
 import torch
-from vllm_ascend.ops.triton.hy_v4_flash.indexpool_ops import pooled_keys, select_pool_candidates
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_candidates
+from vllm_ascend.ops.triton.hy_v4_flash.pool_norm import pooled_keys
 
 from vllm_ascend.models.hy_v4_flash import attention
 from vllm_ascend.models.hy_v4_flash import attention as compressed_indexer
-from vllm_ascend.ops.triton.hy_v4_flash import indexpool_ops
+from vllm_ascend.ops.triton.hy_v4_flash import pool_norm as pool_norm_ops
 
 
 @pytest.mark.parametrize("tp_size,rank", [(2, 0), (2, 1), (4, 0), (4, 1), (4, 2), (4, 3)])
@@ -96,7 +97,7 @@ def test_decode_pool_keys_keep_position_encoding(monkeypatch):
     )
     # Isolate the control flow from the device-only pooling kernel.
     monkeypatch.setattr(
-        indexpool_ops,
+        pool_norm_ops,
         "pool_norm",
         lambda raw, projection, ape, gamma, eps: pooled_keys(raw, projection[:128], projection[128:], ape, gamma, eps),
     )

@@ -92,13 +92,13 @@ def test_native_gate_dispatch_uses_own_layer(layer_context, monkeypatch, own_dec
 
 
 def test_indexpool_encoding_selects_own_layer(layer_context, monkeypatch):
-    from vllm_ascend.ops.triton.hy_v4_flash import indexpool_ops
+    from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as encode_indexpool_fp8_ops
 
     pool = attention.FlashIndexPool.__new__(attention.FlashIndexPool)
     torch.nn.Module.__init__(pool)
     pool.metadata_layer_name = "layers.8.attn"
     encode = Mock(return_value="decode-fp8")
-    monkeypatch.setattr(indexpool_ops, "encode_indexpool_fp8_fused", encode)
+    monkeypatch.setattr(encode_indexpool_fp8_ops, "encode_indexpool_fp8_fused", encode)
     vectors = torch.zeros(2, 128)
     assert pool._encode_fp8(vectors, full_graph=True) == "decode-fp8"
     encode.assert_called_once_with(vectors)

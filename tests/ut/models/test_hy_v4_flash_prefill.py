@@ -19,7 +19,7 @@ from vllm_ascend.models.hy_v4_flash import attention, attention_backend
 from vllm_ascend.models.hy_v4_flash import attention_backend as attention_metadata
 from vllm_ascend.models.hy_v4_flash import config as hy4_config
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
-from vllm_ascend.ops.triton.hy_v4_flash import cache as hy4_cache
+from vllm_ascend.ops.triton.hy_v4_flash import c8_sparse_attention as hy4_cache
 
 
 @pytest.mark.parametrize("block_size", [64, 128])
