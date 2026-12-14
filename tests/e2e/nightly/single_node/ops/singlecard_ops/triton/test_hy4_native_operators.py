@@ -122,7 +122,7 @@ def test_vocab_and_local_expert_masks_match_shard_boundaries(rows):
 )
 @torch.inference_mode()
 def test_target_embedding_preserves_padding_and_strided_outputs(tokens, weight_dtype, output_dtype):
-    if find_spec("vllm_ascend.ops.triton.hy_v4_flash.rope") is None:
+    if find_spec("vllm_ascend.ops.triton.hy_v4_flash.mrope_factors") is None:
         pytest.skip("requires shared RoPE helpers from #25711")
     from vllm_ascend.ops.triton.hy_v4_flash import native_inputs
 
@@ -142,7 +142,7 @@ def test_target_embedding_preserves_padding_and_strided_outputs(tokens, weight_d
 @pytest.mark.parametrize("tokens", [1, 48, 96, 1025, 4096, 16384])
 @torch.inference_mode()
 def test_prefill_positions_match_text_and_multiaxis_tables(tokens):
-    if find_spec("vllm_ascend.ops.triton.hy_v4_flash.rope") is None:
+    if find_spec("vllm_ascend.ops.triton.hy_v4_flash.mrope_factors") is None:
         pytest.skip("requires shared RoPE helpers from #25711")
     from vllm_ascend.ops.triton.hy_v4_flash import native_inputs
 

@@ -5,7 +5,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.hy_v4_flash.rope import has_prefill_rope_row, prefill_rope_position
+from vllm_ascend.ops.triton.hy_v4_flash.mrope_factors import has_prefill_rope_row, prefill_rope_position
 
 
 @triton.jit

@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-if find_spec("vllm_ascend.ops.triton.hy_v4_flash.rope") is None:
+if find_spec("vllm_ascend.ops.triton.hy_v4_flash.mrope_factors") is None:
     pytest.skip("requires shared RoPE helpers from #25711", allow_module_level=True)
 
 from vllm_ascend.ops.triton.hy_v4_flash import native_inputs
