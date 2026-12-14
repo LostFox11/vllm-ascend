@@ -69,7 +69,7 @@ def test_engram_chunk_offset(row_offset, dtype, output_dtype):
         num_warps=4,
     )
     rows = [index - vocab_start + row_offset for index in (10, 11, 13, 14, 16)]
-    expected = []
+    expected_rows = []
     for local in rows:
         chunk_index, row_index = divmod(local, chunk)
         value = chunks[chunk_index][row_index].float()
@@ -78,7 +78,7 @@ def test_engram_chunk_offset(row_offset, dtype, output_dtype):
             if mxfp8:
                 scale = torch.exp2(scale.float() - 127)
             value = value.unflatten(-1, (width // group, group)).mul(scale[:, None]).flatten()
-        expected.append(value.bfloat16().cpu())
+        expected_rows.append(value.bfloat16().cpu())
     zero = torch.zeros(width, dtype=torch.bfloat16)
-    expected = torch.stack([zero, *expected, zero])
+    expected = torch.stack([zero, *expected_rows, zero])
     torch.testing.assert_close(out.cpu(), expected.to(output_dtype), rtol=0, atol=0)
