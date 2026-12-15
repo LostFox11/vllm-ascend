@@ -140,7 +140,6 @@ class FlashModelState(TargetModelState):
             self._use_prefill_fusions
             and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
             and vllm_config.lora_config is None
-            and vllm_config.parallel_config.pipeline_parallel_size == 1
             and vllm_config.parallel_config.data_parallel_size == 1
             and vllm_config.parallel_config.decode_context_parallel_size == 1
             and not vllm_config.parallel_config.enable_batch_sharded_sampling

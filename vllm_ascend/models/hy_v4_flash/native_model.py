@@ -2,22 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import contextmanager
-from copy import copy
 from typing import Any, cast
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.cache import CacheDType
-from vllm.distributed import get_pp_group
-from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.models.utils import WeightsMapper, copy_pp_buffers, is_pp_missing_parameter
+from vllm.model_executor.models.utils import WeightsMapper
 from vllm.models.hy_v4.nvidia.model import HYV4ForCausalLM, HYV4Model
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashDecoderLayer, HYV4FlashModel
 from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashFeedForward
-from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
@@ -69,15 +65,8 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     config = model.hf_text_config
     config.validate_flash_config()
     parallel = vllm_config.parallel_config
-    if parallel.pipeline_parallel_size > 1 and not (
-        model.enforce_eager
-        and uses_prefill_ops(vllm_config)
-        and config.enable_ihc
-        and vllm_config.speculative_config is None
-    ):
-        raise ValueError(
-            "HYV4 Flash Ascend pipeline parallelism requires eager iHC prefill with speculative decoding disabled"
-        )
+    if parallel.pipeline_parallel_size != 1:
+        raise ValueError("HYV4 Flash Ascend does not support pipeline parallelism")
     for field in (
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
@@ -183,7 +172,7 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
         self._use_mega_mhc_prefill = uses_eager_prefill_fusions(vllm_config)
         self._use_mega_mhc = (
             (self._use_mega_mhc_decode or self._use_mega_mhc_prefill)
-            and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
+            and parallel.tensor_parallel_size == 1
             and config.enable_ihc
             and config.hidden_size == 3072
             and has_cann_prefill_operators("mega_mhc")
@@ -205,13 +194,10 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
             layers = config.mlp_layer_types
             engram_layers = config.engram_layer_ids or ()
             index = self.layer_idx
-            pp = get_pp_group()
-            start, end = get_pp_indices(len(layers), pp.rank_in_group, pp.world_size)
             # Engram consumes full token rows before the decoder layer.
-            # PP also transfers full token rows between stages.
-            self.input_is_sharded = index > start and layers[index - 1] != "dense" and index + 1 not in engram_layers
+            self.input_is_sharded = index > 0 and layers[index - 1] != "dense" and index + 1 not in engram_layers
             self.keep_output_sharded = (
-                index + 1 < end and layers[index + 1] != "dense" and index + 2 not in engram_layers
+                index + 1 < len(layers) and layers[index + 1] != "dense" and index + 2 not in engram_layers
             )
             self.self_attn.o_proj.reduce_results = False
             self.self_attn.sequence_parallel_output = True
@@ -375,11 +361,10 @@ class AscendHYV4FlashModel(HYV4FlashModel):
     engram_hash_cls = FlashNgramHashState
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        pipeline_parallel = vllm_config.parallel_config.pipeline_parallel_size > 1
         HYV4Model.__init__(self, vllm_config=vllm_config, prefix=prefix)
         self._init_mega_mhc_identity(vllm_config.scheduler_config.max_num_batched_tokens)
         PrefillVocabLookup.configure(self.embed_tokens, vllm_config)
-        if self.enable_ihc and get_pp_group().is_last_rank:
+        if self.enable_ihc:
             self.hc_head = FlashHCHeadLayer(
                 self.config,
                 self.config.hidden_size,
@@ -387,13 +372,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                 self.config.hc_eps,
                 prefix=f"{prefix}.hc_head",
             )
-        self.pipeline_parallel = pipeline_parallel
-        self.engram_hash_indices = {
-            layer_id - 1: index
-            for index, layer_id in enumerate(self.config.engram_layer_ids or ())
-            if self.start_layer <= layer_id - 1 < self.end_layer
-        }
-        self._init_stage_engram(vllm_config, prefix)
+        self._init_engram(vllm_config, prefix)
         self._bind_layer_metadata()
         self.uses_dfly = vllm_config.speculative_config is not None
         self._engram_prefetch_stream = None
@@ -430,9 +409,10 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         if isinstance(head, FlashHCHeadLayer):
             head.metadata_layer_name = last_layer_name
 
-    def _init_stage_engram(self, vllm_config, prefix):
+    def _init_engram(self, vllm_config, prefix):
         config = self.config
-        local_ids = [layer_index + 1 for layer_index in self.engram_hash_indices]
+        local_ids = list(config.engram_layer_ids or ())
+        self.engram_hash_indices = {layer_id - 1: index for index, layer_id in enumerate(local_ids)}
         self.local_engram_layer_ids = local_ids
         self.loaded_parts = {}
         self.engram_hash = None
@@ -444,15 +424,6 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                     vllm_config, self.engram_hash.layout, layer_id, f"{prefix}.layers.{layer_id - 1}.engram_layer"
                 )
         self.token_lookback_depth = config.engram_max_ngram_size - 1 if local_ids else 0
-        # The inherited checkpoint verifier checks every declared Engram layer.
-        # Give it the stage's list without changing the shared model config.
-        self.config = copy(config)
-        self.config.engram_layer_ids = local_ids
-
-    def load_weights(self, weights):
-        if self.pipeline_parallel:
-            weights = ((name, value) for name, value in weights if not is_pp_missing_parameter(name, self))
-        return super().load_weights(weights)
 
     def forward(
         self,
@@ -488,11 +459,10 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                     prepared_engram = self._prefetch_engram(
                         input_ids, lookback_token_ids, layer_name, batch, embeddings
                     )
-        if self.config.engram_layer_ids or self.pipeline_parallel:
-            return self._forward_stage_with_engram(
+        if self.config.engram_layer_ids:
+            return self._forward_with_engram(
                 input_ids,
                 positions,
-                intermediate_tensors,
                 inputs_embeds,
                 lookback_token_ids,
                 prepared_engram,
@@ -503,11 +473,10 @@ class AscendHYV4FlashModel(HYV4FlashModel):
     def finish_hidden_states(self, hidden):
         return self.norm(self.hc_head(hidden))
 
-    def _forward_stage_with_engram(
+    def _forward_with_engram(
         self,
         input_ids,
         positions,
-        intermediate_tensors,
         inputs_embeds,
         lookback_token_ids,
         prepared_engram,
@@ -515,13 +484,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
     ):
         if self.engram_hash is not None and input_ids is None and prepared_engram is None:
             raise ValueError("Flash Engram requires original input token IDs")
-        pp = get_pp_group()
-        if pp.is_first_rank:
-            hidden = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
-        else:
-            assert intermediate_tensors is not None
-            hidden = intermediate_tensors["hidden_states"]
-            copy_pp_buffers(intermediate_tensors, self.pp_buffers)
+        hidden = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
 
         hashes = rows = None
         if prepared_engram is not None:
@@ -529,13 +492,9 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         elif self.engram_hash is not None:
             layer_name = self.layers[self.start_layer].self_attn.layer_name
             hashes = self._prepare_engram_hashes(input_ids, lookback_token_ids, layer_name)
-        cross_layer_mega_mhc = (
-            not self.pipeline_parallel
-            and hidden.shape[0] >= 1
-            and (
-                self.layers[self.start_layer]._has_mega_mhc_batch()
-                or (hidden.shape[0] >= 2048 and self.layers[self.start_layer]._has_mega_mhc_prefill())
-            )
+        cross_layer_mega_mhc = hidden.shape[0] >= 1 and (
+            self.layers[self.start_layer]._has_mega_mhc_batch()
+            or (hidden.shape[0] >= 2048 and self.layers[self.start_layer]._has_mega_mhc_prefill())
         )
         pending = None
         for layer_index in range(self.start_layer, self.end_layer):
@@ -569,10 +528,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
                     continue
             hidden = layer.hc_mlp_layer.post(*pending)
             pending = None
-        if pp.is_last_rank:
-            return hidden if defer_hc_head else self.finish_hidden_states(hidden)
-        buffers = {name: tensor[: hidden.shape[0]] for name, tensor in self.pp_buffers.items()}
-        return IntermediateTensors({"hidden_states": hidden.flatten(1), **buffers})
+        return hidden if defer_hc_head else self.finish_hidden_states(hidden)
 
     def _prepare_engram_hashes(self, input_ids, lookback, layer_name):
         hashes = input_ids.new_empty(
@@ -608,7 +564,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
 
 
 class AscendHYV4FlashForCausalLM(TargetForCausalLM):
-    supports_pp = True
+    supports_pp = False
     model_cls: Any = AscendHYV4FlashModel
     # The vLLM base class creates the processor; name its type so the adapter below can wrap it.
     logits_processor: LogitsProcessor

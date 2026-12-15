@@ -207,11 +207,7 @@ class _FlashModelHooks:
             from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
             return get_kv_cache_groups(vllm_config, layer_configs)
-        parallel = getattr(vllm_config, "parallel_config", None)
-        return group_hy4_packed_cache(
-            layer_configs,
-            interleave=getattr(parallel, "pipeline_parallel_size", 1) > 1,
-        )
+        return group_hy4_packed_cache(layer_configs)
 
     @staticmethod
     def get_model_state_cls():

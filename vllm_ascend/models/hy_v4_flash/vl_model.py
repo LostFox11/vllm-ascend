@@ -24,7 +24,7 @@ from .native_model import AscendHYV4FlashForCausalLM, validate_runtime
     dummy_inputs=HYV4VLDummyInputsBuilder,
 )
 class HYV4FlashVLForConditionalGeneration(TargetVL):
-    supports_pp = True
+    supports_pp = False
 
     def __init__(self, *, vllm_config, prefix=""):
         validate_runtime(vllm_config)
