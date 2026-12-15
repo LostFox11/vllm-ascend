@@ -15,13 +15,13 @@ from vllm_ascend.models.hy_v4_flash import native_model as model
 
 
 @pytest.mark.parametrize(
-    "tp,dp,sp",
-    [(4, 1, False), (1, 4, False), (2, 1, False), (2, 1, True)],
+    "tp,pp,dp,sp",
+    [(4, 1, 1, False), (1, 1, 4, False), (2, 2, 1, False), (2, 2, 1, True), (4, 2, 1, False), (2, 4, 1, True)],
 )
 @pytest.mark.parametrize(
     "connector,layerwise", [("MooncakeConnectorV2", False), ("MooncakeConnectorV2", True), ("Other", False)]
 )
-def test_flash_pd_accepts_only_whole_request_pull(monkeypatch, tp, dp, sp, connector, layerwise):
+def test_flash_pd_accepts_only_whole_request_pull(monkeypatch, tp, pp, dp, sp, connector, layerwise):
     text = SimpleNamespace(
         validate_flash_config=lambda: None,
         kv_lora_rank=512,
@@ -38,7 +38,7 @@ def test_flash_pd_accepts_only_whole_request_pull(monkeypatch, tp, dp, sp, conne
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=text, dtype=torch.bfloat16, quantization=None, enforce_eager=True),
         parallel_config=SimpleNamespace(
-            pipeline_parallel_size=1,
+            pipeline_parallel_size=pp,
             use_sequence_parallel_moe=sp,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
@@ -66,21 +66,21 @@ def test_flash_pd_accepts_only_whole_request_pull(monkeypatch, tp, dp, sp, conne
             model.validate_runtime(config)
 
 
-def test_pipeline_parallelism_is_rejected():
-    text = SimpleNamespace(validate_flash_config=lambda: None)
+@pytest.mark.parametrize("unsupported", ["graph", "decode", "speculative", "no_ihc"])
+def test_pipeline_rejects_unsupported_execution_modes(unsupported):
+    text = SimpleNamespace(validate_flash_config=lambda: None, enable_ihc=unsupported != "no_ihc")
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=text),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
+        model_config=SimpleNamespace(hf_text_config=text, enforce_eager=unsupported != "graph"),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2, use_sequence_parallel_moe=True),
+        kv_transfer_config=SimpleNamespace(kv_role="kv_consumer" if unsupported == "decode" else "kv_producer"),
+        speculative_config=object() if unsupported == "speculative" else None,
     )
-    with pytest.raises(ValueError, match="does not support pipeline parallelism"):
+    with pytest.raises(ValueError, match="eager iHC prefill"):
         model.validate_runtime(config)
 
 
-@pytest.mark.parametrize(
-    "index,input_sharded,output_sharded",
-    [(0, False, True), (1, True, True), (2, True, True), (3, True, False)],
-)
-def test_sequence_parallel_boundaries(index, input_sharded, output_sharded):
+@pytest.mark.parametrize("index,input_sharded,output_sharded", [(1, True, False), (2, False, True)])
+def test_flashcomm_gathers_at_pp_boundary_without_engram(monkeypatch, index, input_sharded, output_sharded):
     layer = model.AscendHYV4FlashDecoderLayer.__new__(model.AscendHYV4FlashDecoderLayer)
     torch.nn.Module.__init__(layer)
     layer.layer_idx = index
@@ -89,6 +89,7 @@ def test_sequence_parallel_boundaries(index, input_sharded, output_sharded):
     layer.self_attn = SimpleNamespace(o_proj=SimpleNamespace())
     layer.hc_attn_layer = SimpleNamespace(hc_pre=SimpleNamespace())
     layer.hc_mlp_layer = SimpleNamespace(hc_pre=SimpleNamespace())
+    monkeypatch.setattr(model, "get_pp_group", lambda: SimpleNamespace(rank_in_group=index // 2, world_size=2))
     config = SimpleNamespace(mlp_layer_types=["sparse"] * 4, engram_layer_ids=[])
     runtime = SimpleNamespace(kv_transfer_config=None, parallel_config=SimpleNamespace(use_sequence_parallel_moe=True))
     layer._configure_sequence_parallel(runtime, config)
@@ -98,7 +99,7 @@ def test_sequence_parallel_boundaries(index, input_sharded, output_sharded):
     assert not layer.self_attn.o_proj.reduce_results
 
 
-def test_engram_forward_uses_global_index_and_embedding_rows():
+def test_nonfirst_stage_uses_global_engram_index_and_its_own_layers(monkeypatch):
     received = torch.tensor([[1.0, 2.0]])
     hashes = torch.tensor([[-1], [7]])
     captured = []
@@ -111,6 +112,33 @@ def test_engram_forward_uses_global_index_and_embedding_rows():
         hc_attn_layer = SimpleNamespace(prepare_input=lambda hidden: hidden)
         engram_layer = staticmethod(apply_engram)
 
+        def __call__(self, positions, hidden, residual):
+            return hidden * 2, None
+
+    stage = SimpleNamespace(
+        pipeline_parallel=True,
+        start_layer=1,
+        end_layer=2,
+        layers=[None, StageLayer(), None],
+        engram_hash=SimpleNamespace(),
+        engram_hash_indices={1: 1},
+        pp_buffers={},
+        finish_hidden_states=lambda hidden: hidden - 1,
+    )
+    monkeypatch.setattr(model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=False, is_last_rank=True))
+    monkeypatch.setattr(model, "copy_pp_buffers", lambda source, buffers: None)
+    result = model.AscendHYV4FlashModel._forward_stage_with_engram(
+        stage, None, None, {"hidden_states": received}, None, None, (hashes, {1: "stage rows"}), False
+    )
+    torch.testing.assert_close(result, (received + 3) * 2 - 1)
+    assert len(captured) == 1 and captured[0][1] == "stage rows"
+    torch.testing.assert_close(captured[0][0], hashes[1])
+
+
+def test_nonfirst_pp_stage_without_engram_does_not_require_input_ids(monkeypatch):
+    received = torch.tensor([[1.0, 2.0]])
+
+    class StageLayer:
         def _has_mega_mhc_batch(self):
             return False
 
@@ -118,19 +146,21 @@ def test_engram_forward_uses_global_index_and_embedding_rows():
             return False
 
         def __call__(self, positions, hidden, residual):
-            return hidden * 2, None
+            return hidden + 1, None
 
-    model_state = SimpleNamespace(
-        start_layer=0,
-        end_layer=1,
-        layers=[StageLayer()],
-        engram_hash=SimpleNamespace(),
-        engram_hash_indices={0: 0},
-        finish_hidden_states=lambda hidden: hidden - 1,
+    stage = SimpleNamespace(
+        pipeline_parallel=True,
+        start_layer=1,
+        end_layer=2,
+        layers=[None, StageLayer(), None],
+        engram_hash=None,
+        engram_hash_indices={},
+        pp_buffers={},
+        finish_hidden_states=lambda hidden: hidden * 2,
     )
-    result = model.AscendHYV4FlashModel._forward_with_engram(
-        model_state, None, None, received, None, (hashes, {0: "stage rows"}), False
+    monkeypatch.setattr(model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=False, is_last_rank=True))
+    monkeypatch.setattr(model, "copy_pp_buffers", lambda source, buffers: None)
+    result = model.AscendHYV4FlashModel._forward_stage_with_engram(
+        stage, None, None, {"hidden_states": received}, None, None, None, False
     )
-    torch.testing.assert_close(result, (received + 3) * 2 - 1)
-    assert len(captured) == 1 and captured[0][1] == "stage rows"
-    torch.testing.assert_close(captured[0][0], hashes[0])
+    torch.testing.assert_close(result, (received + 1) * 2)

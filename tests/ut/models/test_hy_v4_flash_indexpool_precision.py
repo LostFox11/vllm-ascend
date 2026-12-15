@@ -9,12 +9,12 @@ if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
     pytest.skip("requires the minimal target PR #25711", allow_module_level=True)
 
 import torch
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_candidates
+from vllm_ascend.ops.triton.hy_v4_flash.pool_norm import pooled_keys
 
 from vllm_ascend.models.hy_v4_flash import attention
 from vllm_ascend.models.hy_v4_flash import attention as compressed_indexer
 from vllm_ascend.ops.triton.hy_v4_flash import pool_norm as pool_norm_ops
-from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_candidates
-from vllm_ascend.ops.triton.hy_v4_flash.pool_norm import pooled_keys
 
 
 @pytest.mark.parametrize("tp_size,rank", [(2, 0), (2, 1), (4, 0), (4, 1), (4, 2), (4, 3)])
@@ -181,8 +181,8 @@ def test_indexpool_checkpoint_shards_and_engram_pack_share_one_loading_session(m
     from vllm.config import DeviceConfig, LoadConfig, VllmConfig, set_current_vllm_config
     from vllm.distributed import parallel_state
     from vllm.model_executor.layers import linear
-
     from vllm_ascend.models.hy_v4_flash.engram import FlashEngram
+
     from vllm_ascend.models.hy_v4_flash.native_model import AscendHYV4FlashForCausalLM, AscendHYV4FlashModel
     from vllm_ascend.models.hy_v4_flash.vl_model import HYV4FlashVLForConditionalGeneration
 
@@ -217,7 +217,7 @@ def test_indexpool_checkpoint_shards_and_engram_pack_share_one_loading_session(m
     model = AscendHYV4FlashModel.__new__(AscendHYV4FlashModel)
     torch.nn.Module.__init__(model)
     target.model = model
-    model.config, model.loaded_parts = config, {}
+    model.config, model.loaded_parts, model.pipeline_parallel = config, {}, False
     model.local_engram_layer_ids = []
     model.get_expert_mapping = lambda: []
     model.layers = torch.nn.ModuleList([torch.nn.Module()])
@@ -255,7 +255,8 @@ def test_indexpool_checkpoint_shards_and_engram_pack_share_one_loading_session(m
     assert engram.pack_prefill_weights.call_count == engram.pack_decode_weights.call_count == 2
 
 
-def test_engram_initialization_satisfies_upstream_checkpoint_verifier():
+@pytest.mark.parametrize("start,end", [(0, 42), (0, 5), (5, 15), (35, 42)])
+def test_stage_engram_initialization_satisfies_upstream_checkpoint_verifier(start, end):
     from vllm_ascend.models.hy_v4_flash.native_model import AscendHYV4FlashModel
 
     global_ids = [2, 12, 22, 32]
@@ -264,15 +265,18 @@ def test_engram_initialization_satisfies_upstream_checkpoint_verifier():
     torch.nn.Module.__init__(model)
     model.config = config
     model.layers = torch.nn.ModuleList([torch.nn.Module() for _ in range(42)])
+    model.engram_hash_indices = {layer - 1: index for index, layer in enumerate(global_ids) if start <= layer - 1 < end}
     model.engram_hash_cls = lambda config, dummy: SimpleNamespace(layout=object())
     model.engram_cls = lambda *args: SimpleNamespace(multi_head_embedding=SimpleNamespace(fp8=False))
-    model._init_engram(SimpleNamespace(load_config=SimpleNamespace(load_format="auto")), "model")
+    model._init_stage_engram(SimpleNamespace(load_config=SimpleNamespace(load_format="auto")), "model")
 
-    assert model.local_engram_layer_ids == global_ids
+    expected_ids = [layer for layer in global_ids if start <= layer - 1 < end]
+    assert model.local_engram_layer_ids == expected_ids
     assert config.engram_layer_ids == global_ids
-    with pytest.raises(ValueError, match="Missing Engram checkpoint weights"):
-        model.verify_loaded_parts()
-    for layer in global_ids:
+    if expected_ids:
+        with pytest.raises(ValueError, match="Missing Engram checkpoint weights"):
+            model.verify_loaded_parts()
+    for layer in expected_ids:
         prefix = f"layers.{layer - 1}.engram_layer."
         model.loaded_parts[prefix + "lookup_table"] = {None}
         model.loaded_parts[prefix + "multi_head_embedding.embedding.weight"] = {None}
