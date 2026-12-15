@@ -95,9 +95,9 @@ improvement.
 
 The numerical operations originate from #24524 at
 `a006d90aaf4895c44d41609d31c1710e2959164a`. These are model-local wrappers;
-global Triton override registration is N/A. Shared operators are inherited from
-#25711. No new environment variable, additional config or warmup registry is
-introduced. Compiler/execution errors propagate without catch-all fallbacks.
+global Triton override registration is N/A. Shared operators are inherited from #25711.
+No new environment variable, additional config or warmup registry is introduced.
+Compiler/execution errors propagate without catch-all fallbacks.
 
 ## Test Cases
 
