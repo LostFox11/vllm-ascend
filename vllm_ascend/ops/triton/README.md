@@ -75,8 +75,8 @@ configuration rather than the runner input or sampling interface.
 
 HY4 native iHC and rank-local vocabulary indices are model-owned Triton
 wrappers called by the native adapters under `models/hy_v4_flash`. Shared
-C8/IndexPool/Engram kernels remain in the prerequisite HY4 inventory; CATLASS
-sparse attention lives in `ops/catlass/hy_v4_flash`.
+C8/IndexPool/Engram kernels remain in the prerequisite HY4 inventory. Sparse
+attention uses the HY4 CANN dispatch.
 
 | Module | Functional area |
 | --- | --- |
