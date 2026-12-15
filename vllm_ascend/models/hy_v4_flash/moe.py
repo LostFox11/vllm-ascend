@@ -14,6 +14,7 @@ from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashMoE
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.fused_moe.moe_mlp import _unified_apply_activation
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
@@ -184,14 +185,14 @@ class AscendFlashMoE(HYV4FlashMoE):
         )
         mixed_serving = vllm_config.kv_transfer_config is None
         eager_producer = uses_prefill_ops(vllm_config) and vllm_config.model_config.enforce_eager
-        if (mixed_serving or eager_producer) and not envs.VLLM_BATCH_INVARIANT:
+        if (mixed_serving or eager_producer) and is_950() and not envs.VLLM_BATCH_INVARIANT:
             self.gate.enable_prefill_router(mixed_serving=mixed_serving)
 
         runner = self.experts
         routed = runner.routed_experts
         if (getattr(config, "swiglu_limit", None) or 0) > 0:
             _use_clamped_experts(routed)
-        if HAS_TRITON and uses_prefill_ops(vllm_config):
+        if HAS_TRITON and is_950() and uses_prefill_ops(vllm_config):
             routed.local_expert_weight_mask = _FlashLocalExpertWeightMask()
         if uses_eager_prefill_fusions(vllm_config):
             ascend_config = get_ascend_config()
@@ -216,6 +217,7 @@ class AscendFlashMoE(HYV4FlashMoE):
     def forward(self, hidden_states):
         if (
             not is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
+            or not is_950()
             or self.combine_output_norm is None
         ):
             return super().forward(hidden_states)

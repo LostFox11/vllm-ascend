@@ -31,6 +31,7 @@ def runtime(monkeypatch):
         num_attention_heads=32,
         swa_num_attention_heads=64,
     )
+    monkeypatch.setattr(model, "is_950", lambda: True)
     monkeypatch.setattr(model, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=0))
     return SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=text, dtype=torch.bfloat16, quantization="ascend"),
@@ -80,10 +81,12 @@ def test_modelslim_w4a4_rejects_non_prefill_roles(runtime, role):
         model.validate_runtime(runtime)
 
 
-def test_modelslim_w4a4_requires_group_size_32(runtime):
+@pytest.mark.parametrize("is_950,group_size", [(False, 32), (True, 64)])
+def test_modelslim_w4a4_requires_950_and_group_size_32(runtime, monkeypatch, is_950, group_size):
+    monkeypatch.setattr(model, "is_950", lambda: is_950)
     runtime.kv_transfer_config = _mooncake_transfer("kv_producer")
-    runtime.quant_config.quant_description = {"model_quant_type": "W4A4_MXFP4", "group_size": 64}
-    with pytest.raises(ValueError, match="group size 32"):
+    runtime.quant_config.quant_description = {"model_quant_type": "W4A4_MXFP4", "group_size": group_size}
+    with pytest.raises(ValueError, match="group size 32 on Ascend 950"):
         model.validate_runtime(runtime)
 
 
@@ -91,6 +94,12 @@ def test_modelslim_w4a4_requires_group_size_32(runtime):
 def test_modelslim_rejects_other_weight_encodings(runtime, recipe, group_size):
     runtime.quant_config.quant_description = {"model_quant_type": recipe, "group_size": group_size}
     with pytest.raises(ValueError, match="W4A8_MXFP with group size 32"):
+        model.validate_runtime(runtime)
+
+
+def test_modelslim_requires_mxfp_hardware(runtime, monkeypatch):
+    monkeypatch.setattr(model, "is_950", lambda: False)
+    with pytest.raises(ValueError, match="Ascend 950"):
         model.validate_runtime(runtime)
 
 

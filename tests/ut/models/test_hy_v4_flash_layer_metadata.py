@@ -180,6 +180,7 @@ def test_moe_normalizes_runner_output_for_its_own_decode_batch(layer_context, mo
     combined = flat + 3
     layer.experts = Mock(return_value=combined)
     native_norm = Mock(return_value=(combined + 1, None))
+    monkeypatch.setattr(moe, "is_950", lambda: True)
     monkeypatch.setattr(moe.torch_npu, "npu_rms_norm", native_norm)
     torch.testing.assert_close(layer(hidden), hidden + 4)
     assert set(layer.experts.call_args.kwargs) == {"hidden_states", "router_logits"}
@@ -307,6 +308,7 @@ def test_native_target_exposes_fp32_projection_to_the_shared_draft_head(monkeypa
         self.logits_processor = original
 
     monkeypatch.setattr(model, "validate_runtime", lambda config: None)
+    monkeypatch.setattr(model, "is_950", lambda: True)
     monkeypatch.setattr(model, "is_decode_consumer", lambda config: True)
     monkeypatch.setattr(model.HYV4ForCausalLM, "__init__", init_target)
     monkeypatch.setattr(model.AscendHYV4FlashForCausalLM, "init_weight_loading", lambda self, config: None)

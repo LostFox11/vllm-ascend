@@ -87,6 +87,7 @@ def test_ihc_tail_checks_live_batch_without_revalidating_owned_parameters(monkey
         query_start_loc=(0, 5 if case == "padding" else 6),
     )
     monkeypatch.setattr(ihc, "HAS_TRITON", True)
+    monkeypatch.setattr(ihc, "is_950", lambda: True)
     monkeypatch.setattr(ihc, "get_flash_attention_metadata", lambda _: batch)
     assert pre._can_fuse_decode_tail(x) == (case == "eligible")
 
@@ -97,10 +98,11 @@ def test_disabled_ihc_needs_no_pre_layer():
     wrapper.configure_decode_post()
 
 
-def test_ihc_decode_configuration_is_automatic():
+def test_ihc_decode_configuration_is_automatic(monkeypatch):
     wrapper = object.__new__(ihc.FlashHCLayer)
     wrapper.enable_ihc = True
     wrapper.hc_pre = SimpleNamespace()
+    monkeypatch.setattr(ihc, "is_950", lambda: False)
     wrapper.configure_decode_post()
     assert wrapper.hc_pre.fuse_decode_tail is True
 
