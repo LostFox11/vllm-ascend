@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.logger import logger as graph_logger
-from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
@@ -18,8 +17,6 @@ from vllm_ascend.models.hy_v4_flash.config import (
     uses_prefill_ops,
 )
 from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass import validate_backend as validate_catlass_backend
-from vllm_ascend.ops.triton.hy_v4_flash.native_inputs import prepare_target_embeddings
-from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding
 from vllm_ascend.utils import lmhead_tp_enable
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 
@@ -29,72 +26,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
-
-
-def _embedding_eligible(embedding, ids, output):
-    """Metadata-only gate; no device data reads, reductions or uploads."""
-    if type(embedding) is not AscendVocabParallelEmbedding:
-        return False
-    if type(embedding.quant_method) is not UnquantizedEmbeddingMethod:
-        return False
-    if embedding.tp_size != 1 or embedding.token_exchange_group is not None:
-        return False
-    reduce_group = getattr(embedding, "output_reduce_group", None)
-    if reduce_group is not None and reduce_group.world_size != 1:
-        return False
-    weight = embedding.weight
-    return (
-        ids.ndim == 1
-        and output.ndim == weight.ndim == 2
-        and ids.dtype in (torch.int32, torch.int64)
-        and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
-        and output.dtype in (torch.float16, torch.bfloat16, torch.float32)
-        and weight.device.type == "npu"
-        and ids.device == weight.device == output.device
-        and output.shape[0] >= ids.numel()
-        and output.shape[1] == weight.shape[1]
-        and weight.shape[0] >= embedding.num_embeddings
-        and ids.stride(0) > 0
-        and min(weight.stride()) > 0
-        and min(output.stride()) > 0
-    )
-
-
-def try_prepare_target_embeddings(state, scheduled_encoder_inputs, input_batch, req_states):
-    """Return preallocated buffer view, or None without touching device state.
-
-    Covers pure decode with no media work, no prompt embeddings, no pruning,
-    no PCP/TP exchange, no quantized/LoRA/custom embedding implementation.
-    Padding rows remain untouched, matching the original prepare_inputs_embeds.
-    """
-    if (
-        scheduled_encoder_inputs
-        or getattr(input_batch, "has_prefill", True)
-        or input_batch.is_dummy
-        or state.prompt_embeds_state is not None
-        or getattr(state, "pcp_context", None) is not None
-    ):
-        return None
-    core = getattr(state.model, "language_model", state.model).model
-    if not getattr(core, "uses_dfly", False):
-        return None
-    embedding = core.embed_tokens
-    if state.supports_mm_inputs:
-        runner = state.encoder_runner
-        if runner.is_realtime or state.mm_pruner is not None:
-            return None
-        output = runner.inputs_embeds
-    else:
-        output = state.inputs_embeds
-    ids = input_batch.input_ids[: input_batch.num_tokens]
-    if not _embedding_eligible(embedding, ids, output):
-        return None
-    # Match AscendModelState.prepare_inputs_embeds's host metadata update.
-    setter = getattr(state.model, "set_embedding_num_tokens_padded", None)
-    if setter is not None:
-        setter(input_batch.num_tokens_after_padding)
-    prepare_target_embeddings(ids, embedding.weight, output)
-    return output[: input_batch.num_tokens_after_padding]
 
 
 class FlashAclGraphManager(ModelAclGraphManager):
@@ -373,10 +304,6 @@ class FlashModelState(TargetModelState):
         return super().compute_sample_logits(hidden_states)
 
     def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch: "InputBatch", req_states) -> torch.Tensor:
-        if self._decode_optimizations:
-            result = try_prepare_target_embeddings(self, scheduled_encoder_inputs, input_batch, req_states)
-            if result is not None:
-                return result
         num_tokens = input_batch.num_tokens
         if (
             not self._reuse_eager_embeddings
