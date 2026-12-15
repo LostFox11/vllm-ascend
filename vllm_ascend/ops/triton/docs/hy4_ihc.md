@@ -110,8 +110,7 @@ inputs, invalid token IDs and graph replay.
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/ops/triton/hy_v4_flash/test_ihc.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_native_operators.py
-pytest -sv tests/e2e/pull_request/one_card/ops/test_hy4_native_operators.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_native_ihc.py
 ```
 
 ## Example

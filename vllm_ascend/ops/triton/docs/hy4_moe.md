@@ -59,13 +59,12 @@ introduced. Shared operators are inherited from #25711.
 
 CPU host tests live in
 [`tests/ut/ops/triton/hy_v4_flash/test_moe.py`](../../../../tests/ut/ops/triton/hy_v4_flash/test_moe.py);
-the NPU case exercises TP4 shard boundaries, 512 experts, Top-16 and negative
-IDs through the shared expert-mask test.
+the NPU case exercises 512 experts, Top-16 and negative IDs through the local
+expert-mask test.
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/ops/triton/hy_v4_flash/test_moe.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_native_operators.py
-pytest -sv tests/e2e/pull_request/one_card/ops/test_hy4_native_operators.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_native_moe.py
 ```
 
 ## Example
