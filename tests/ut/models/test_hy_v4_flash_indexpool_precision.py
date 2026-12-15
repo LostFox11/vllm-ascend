@@ -9,12 +9,12 @@ if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
     pytest.skip("requires the minimal target PR #25711", allow_module_level=True)
 
 import torch
-from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_candidates
-from vllm_ascend.ops.triton.hy_v4_flash.pool_norm import pooled_keys
 
 from vllm_ascend.models.hy_v4_flash import attention
 from vllm_ascend.models.hy_v4_flash import attention as compressed_indexer
 from vllm_ascend.ops.triton.hy_v4_flash import pool_norm as pool_norm_ops
+from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_candidates
+from vllm_ascend.ops.triton.hy_v4_flash.pool_norm import pooled_keys
 
 
 @pytest.mark.parametrize("tp_size,rank", [(2, 0), (2, 1), (4, 0), (4, 1), (4, 2), (4, 3)])
@@ -181,8 +181,8 @@ def test_indexpool_checkpoint_shards_and_engram_pack_share_one_loading_session(m
     from vllm.config import DeviceConfig, LoadConfig, VllmConfig, set_current_vllm_config
     from vllm.distributed import parallel_state
     from vllm.model_executor.layers import linear
-    from vllm_ascend.models.hy_v4_flash.engram import FlashEngram
 
+    from vllm_ascend.models.hy_v4_flash.engram import FlashEngram
     from vllm_ascend.models.hy_v4_flash.native_model import AscendHYV4FlashForCausalLM, AscendHYV4FlashModel
     from vllm_ascend.models.hy_v4_flash.vl_model import HYV4FlashVLForConditionalGeneration
 
