@@ -493,29 +493,23 @@ def test_native_sparse_attention_uses_wide_groups_and_keeps_32_head_tail(monkeyp
 
 
 @pytest.mark.parametrize(
-    ("history", "rows", "width", "page_count_delta", "backend", "compact_prefix", "skip_pack"),
+    ("history", "rows", "width", "page_count_delta", "compact_prefix", "skip_pack"),
     [
-        (2048, 16, 2048, 0, "catlass", 0, True),
-        (2048, 16, 2047, 0, "cann", 0, True),
-        (2048, 16, 2048, -1, "cann", 0, False),
-        (2048, 15, 2048, 0, "cann", 0, False),
-        (2047, 16, 2048, 0, "cann", 0, True),
-        (2043, 16, 2048, 0, "cann", 1, True),
+        (2048, 16, 2048, 0, 0, False),
+        (2048, 16, 2047, 0, 0, False),
+        (2048, 16, 2048, -1, 0, False),
+        (2048, 15, 2048, 0, 0, False),
+        (2047, 16, 2048, 0, 0, True),
+        (2043, 16, 2048, 0, 1, True),
     ],
 )
 def test_eager_sparse_prefill_dispatch(
-    monkeypatch, history, rows, width, page_count_delta, backend, compact_prefix, skip_pack
+    monkeypatch, history, rows, width, page_count_delta, compact_prefix, skip_pack
 ):
     class NpuTensor(torch.Tensor):
         @property
         def device(self):
             return torch.device("npu:0")
-
-    from vllm_ascend.models.hy_v4_flash.native_attention import CatlassPrefillAttention, sparse_catlass
-
-    catlass = sparse_catlass
-    monkeypatch.setattr(catlass, "MIN_QUERY_ROWS", 16)
-    monkeypatch.setattr(catlass, "is_950", lambda: True)
 
     seq_len = history + rows
     pages = (seq_len + 63) // 64
@@ -528,7 +522,6 @@ def test_eager_sparse_prefill_dispatch(
     )
     indexer = SimpleNamespace(ratio=4, budget=511, encode_keys=lambda keys, _pos: keys)
     layer = SimpleNamespace(
-        prefill_attention_cls=CatlassPrefillAttention,
         use_cann_prefill=True,
         fuse_c8_qk=True,
         use_c8_prefill_li=False,
@@ -560,10 +553,6 @@ def test_eager_sparse_prefill_dispatch(
         calls.append("check_async_pack")
         return False
 
-    def run_catlass(*_a):
-        calls.append("catlass")
-        return torch.ones(rows, 1)
-
     def run_cann(*_a, **kwargs):
         calls.append("cann")
         assert kwargs["packed_pages"] is None
@@ -571,28 +560,13 @@ def test_eager_sparse_prefill_dispatch(
         return torch.ones(rows, 1)
 
     monkeypatch.setattr(attention_backend, "supports_paged_cache_copy", check_async_pack)
-    monkeypatch.setattr(catlass, "attend", run_catlass)
     monkeypatch.setattr(attention_ops, "attend_c8_v2", run_cann)
     out = torch.zeros(rows, 1)
     attention_backend._attend_eager(
         layer, meta, cache, 64, index_query, index_query, torch.arange(rows), query, None, out
     )
-    assert calls == ([backend] if skip_pack else ["check_async_pack", backend])
+    assert calls == (["cann"] if skip_pack else ["check_async_pack", "cann"])
     torch.testing.assert_close(out, torch.ones_like(out))
-
-
-@pytest.mark.parametrize("supported_device", [False, True])
-def test_catlass_dependency_is_required_on_supported_device(monkeypatch, supported_device):
-    from vllm_ascend.models.hy_v4_flash.native_attention import sparse_catlass
-
-    catlass = sparse_catlass
-    monkeypatch.setattr(catlass, "is_950", lambda: supported_device)
-    monkeypatch.setitem(sys.modules, f"{catlass.__package__}.sparse_catlass_kernel", None)
-    if supported_device:
-        with pytest.raises(RuntimeError, match="requires ascend-catlass"):
-            catlass.validate_backend()
-    else:
-        catlass.validate_backend()
 
 
 @pytest.mark.parametrize(("allow_wide_queries", "expected"), [(False, [4096, 4096]), (True, [8192])])

@@ -11,7 +11,6 @@ from vllm_ascend.models.hy_v4_flash.config import (
     uses_eager_prefill_fusions,
     uses_prefill_ops,
 )
-from vllm_ascend.ops.catlass.hy_v4_flash.sparse_catlass import validate_backend as validate_catlass_backend
 from vllm_ascend.utils import lmhead_tp_enable
 
 from .engram import FlashModelState as TargetModelState
@@ -101,8 +100,6 @@ class FlashModelState(TargetModelState):
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
-        if device.type == "npu" and uses_prefill_ops(vllm_config):
-            validate_catlass_backend()
         self._reuse_eager_embeddings = (
             uses_prefill_ops(vllm_config)
             and vllm_config.model_config.enforce_eager

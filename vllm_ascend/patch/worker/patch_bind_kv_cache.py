@@ -16,7 +16,14 @@ def bind_kv_cache_to_layers(
     Mamba state lists/tuples directly, so assign the raw allocation unless the
     layer explicitly unpacks its cache in ``bind_kv_cache``.
     """
-    unpacking_layers = (DeepseekV41CacheLayer, AscendStep5CSATailRing, AscendStep5SparseSummaryCacheLayer)
+    from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
+
+    unpacking_layers = (
+        DeepseekV41CacheLayer,
+        AscendHYV4FlashAttention,
+        AscendStep5CSATailRing,
+        AscendStep5SparseSummaryCacheLayer,
+    )
     for layer_name, kv_cache in kv_caches.items():
         layer = forward_context[layer_name]
         if isinstance(layer, unpacking_layers):
