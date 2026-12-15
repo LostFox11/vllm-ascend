@@ -260,6 +260,7 @@ class FlashHCLayer(HYV4HCLayer):
         self.config = config
         self.layer_idx = layer_idx
         self.enable_ihc = getattr(config, "enable_ihc", False)
+        self._prefill_broadcast_source = None
         if self.enable_ihc:
             self.hc_pre = FlashHCPreLayer(
                 config,
@@ -287,7 +288,23 @@ class FlashHCLayer(HYV4HCLayer):
         if self.enable_ihc and is_950():
             self.cann_post_op = getattr(torch_npu, "npu_mhc_post", None)
 
+    def clear_prefill_broadcast(self):
+        self._prefill_broadcast_source = None
+        if not self.enable_ihc:
+            return
+        pre = self.hc_pre
+        for name in pre.broadcast_gate_buffers.values():
+            pre._buffers.pop(name, None)
+        pre.broadcast_gate_buffers.clear()
+
+    def refresh_prefill_broadcast(self):
+        if self._prefill_broadcast_source is None:
+            return
+        embedding, token_budget = self._prefill_broadcast_source
+        self.configure_prefill_broadcast(embedding, token_budget)
+
     def configure_prefill_broadcast(self, embedding, token_budget):
+        self.clear_prefill_broadcast()
         if not self.enable_ihc or self.hc_pre.cann_pre_op is None or self.hc_pre.magnitude != 2.0:
             return
         pre = self.hc_pre
@@ -338,6 +355,7 @@ class FlashHCLayer(HYV4HCLayer):
                 pre.broadcast_gate_buffers[rows] = name
                 rows //= 2
         if pre.broadcast_gate_buffers:
+            self._prefill_broadcast_source = (embedding, token_budget)
             logger.info_once(
                 "HY4 Prefill first iHC uses native vocab gates for row counts %s", tuple(pre.broadcast_gate_buffers)
             )
@@ -445,16 +463,8 @@ class FlashHCHeadLayer(HYV4HCHeadLayer):
             and x.shape[1:] == (4, 3072)
             and x.is_contiguous()
             and hasattr(torch_npu, "npu_mhc_pre")
+            and self._native_head_phi is not None
         ):
-            if self._native_head_phi is None:
-                weight = self.hc_head_fn.weight.detach().float()
-                alpha = self.hc_head_scale.detach().float()
-                bias = self.hc_head_base.detach().float()
-                # The head is exactly the pre half of iHC. Supply a zero post
-                # projection to reuse the native 2*n interface; post is unused.
-                self._native_head_phi = torch.cat((weight, torch.zeros_like(weight)), 0).contiguous()
-                self._native_head_alpha = torch.cat((alpha, torch.zeros_like(alpha)), 0).contiguous()
-                self._native_head_bias = torch.cat((bias, torch.zeros_like(bias)), 0).contiguous()
             return torch_npu.npu_mhc_pre(
                 x,
                 self._native_head_phi,
@@ -465,6 +475,16 @@ class FlashHCHeadLayer(HYV4HCHeadLayer):
                 inner_precise=0,
             )[0]
         return self._eager_forward(x)
+
+    def pack_native_head_weights(self):
+        weight = self.hc_head_fn.weight.detach().float()
+        alpha = self.hc_head_scale.detach().float()
+        bias = self.hc_head_base.detach().float()
+        # The head is exactly the pre half of iHC. Supply a zero post
+        # projection to reuse the native 2*n interface; post is unused.
+        self._native_head_phi = torch.cat((weight, torch.zeros_like(weight)), 0).contiguous()
+        self._native_head_alpha = torch.cat((alpha, torch.zeros_like(alpha)), 0).contiguous()
+        self._native_head_bias = torch.cat((bias, torch.zeros_like(bias)), 0).contiguous()
 
     def _eager_forward(self, x: torch.Tensor) -> torch.Tensor:
         """Merge the iHC channels into a single hidden state.

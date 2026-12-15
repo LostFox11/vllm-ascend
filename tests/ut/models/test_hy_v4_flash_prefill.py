@@ -148,6 +148,7 @@ def test_prefill_history_reuse_preserves_candidates_and_outputs(
     model.ops = attention.triton_ops
     model.use_cann_prefill = False
     model.use_pd_decode = False
+    model.fuse_c8_qk = False
     model.fuse_c8_prefill_window = False
     model.use_eager_prefill_fusions = False
     model.latent_dim = latent
@@ -643,21 +644,24 @@ def test_mega_mhc_post_gate_keeps_hy4_ihc_epsilon(monkeypatch):
     residual = torch.zeros(tokens, channels, width)
     raw_post_gate = torch.full((tokens, channels, 1), 0.5)
     eps = 1e-6
+    identity = torch.eye(4, dtype=torch.float32).expand(tokens, -1, -1).contiguous()
     ops = ModuleType("cann_ops_transformer.ops")
 
     def mega_mhc(*args, **kwargs):
         assert kwargs["hc_pre_eps"] == eps
+        assert kwargs["comb_res_mix"].data_ptr() == identity.data_ptr()
+        assert kwargs["comb_res_mix"].shape == (tokens, 4, 4)
         return residual, raw_post_gate.clone(), None, None, hidden, None, None
 
     monkeypatch.setattr(ops, "mega_mhc", mega_mhc, raising=False)
     monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
-    stream = SimpleNamespace(npu_stream=0)
-    monkeypatch.setattr(model.torch, "npu", SimpleNamespace(current_stream=lambda device: stream), raising=False)
-    monkeypatch.setattr(model, "_mega_mhc_identity", lambda *args: None)
+    layer = object.__new__(model.AscendHYV4FlashDecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer._mega_mhc_identity = identity
     pre = SimpleNamespace(layernorm_epsilon=1e-5, hc_eps=eps, magnitude=2.0)
     norm = SimpleNamespace(variance_epsilon=1e-5)
 
-    result, gates, result_residual = model.AscendHYV4FlashDecoderLayer._mega_mhc_boundary(
+    result, gates, result_residual = layer._mega_mhc_boundary(
         hidden, residual, raw_post_gate.squeeze(-1), (), pre, norm
     )
 

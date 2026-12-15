@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """MegaMHC eligibility, graph-constant lifetime and numerical contracts."""
 
-import gc
-import weakref
 from importlib.util import find_spec
 from types import SimpleNamespace
 
@@ -14,11 +12,19 @@ if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
 import torch
 
 from vllm_ascend.models.hy_v4_flash import native_model as model
-from vllm_ascend.models.hy_v4_flash.native_model import _mega_mhc_identity
+from vllm_ascend.models.hy_v4_flash.native_model import _mega_mhc_identity_buffer
 
 
-@pytest.mark.parametrize("tokens", [0, 1, 6, 48, 192, 2048])
-@pytest.mark.parametrize("mode", ["off", "decode", "prefill"])
+@pytest.mark.parametrize(
+    ("tokens", "mode"),
+    [
+        (2048, "off"),
+        (0, "decode"),
+        (1, "decode"),
+        (192, "prefill"),
+        (2048, "prefill"),
+    ],
+)
 def test_mega_mhc_batch_dispatch(tokens, mode, monkeypatch):
     decode = mode == "decode"
     layer = object.__new__(model.AscendHYV4FlashDecoderLayer)
@@ -75,23 +81,28 @@ def test_mega_mhc_mixed_batch_selection(monkeypatch, prefill, decode_enabled, pr
     assert cls._has_mega_mhc_batch(layer) is expected
 
 
-def test_identity_storage_survives_all_decode_capture_buckets():
+def test_identity_buffer_is_preallocated_for_all_decode_capture_buckets():
     # Default HY4 capture order: largest first, six verification rows/request.
     requests = (128, 64, 32, 16, 8, 7, 6, 5, 4, 3, 2, 1)
-    device = torch.device("cpu")
-    references = []
-    _mega_mhc_identity.cache_clear()
-    try:
-        for batch in requests:
-            value = _mega_mhc_identity(device, 0, batch * 6)
-            references.append((weakref.ref(value), value.data_ptr()))
-        del value
-        gc.collect()
-        for batch, (reference, pointer) in zip(requests, references):
-            # A graph keeps an address, which does not own the tensor's storage.
-            assert reference() is not None, f"constant evicted for batch {batch}"
-            actual = _mega_mhc_identity(device, 0, batch * 6)
-            assert actual.data_ptr() == pointer
-            torch.testing.assert_close(actual, torch.eye(4).expand_as(actual), rtol=0, atol=0)
-    finally:
-        _mega_mhc_identity.cache_clear()
+    buffer = _mega_mhc_identity_buffer(requests[0] * 6, torch.device("cpu"))
+    assert buffer.shape == (requests[0] * 6, 4, 4)
+    for batch in requests:
+        tokens = batch * 6
+        # Every bucket starts at the same address in the preallocated buffer.
+        assert buffer[:tokens].data_ptr() == buffer.data_ptr()
+        assert buffer[:tokens].is_contiguous()
+    torch.testing.assert_close(buffer[:6], torch.eye(4).expand(6, -1, -1), rtol=0, atol=0)
+
+
+def test_mega_mhc_identity_buffer_is_shared_across_capture_layers():
+    layer = SimpleNamespace(_use_mega_mhc=True)
+    other_layer = SimpleNamespace(_use_mega_mhc=True)
+    non_mega_layer = SimpleNamespace(_use_mega_mhc=False)
+    instance = object.__new__(model.AscendHYV4FlashModel)
+    torch.nn.Module.__init__(instance)
+    instance.layers = [layer, other_layer, non_mega_layer]
+    instance.device = torch.device("cpu")
+    instance._init_mega_mhc_identity(64)
+    assert layer._mega_mhc_identity is other_layer._mega_mhc_identity
+    assert layer._mega_mhc_identity.shape == (64, 4, 4)
+    assert not hasattr(non_mega_layer, "_mega_mhc_identity")

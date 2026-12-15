@@ -3,7 +3,6 @@
 
 from contextlib import contextmanager
 from copy import copy
-from functools import cache
 from typing import Any, cast
 
 import torch
@@ -44,12 +43,11 @@ from .vocab import FlashLogitsProcessor, PrefillVocabLookup, project_fp32_head
 logger = init_logger_ascend(__name__)
 
 
-# ACLGraphs retain device addresses, not Python tensor references. Warmup
-# creates these constants before capture; evicting one can free storage still
-# referenced by a captured graph. Retain every captured shape for this worker.
-@cache
-def _mega_mhc_identity(device, stream_id, tokens):
-    return torch.eye(4, dtype=torch.float32, device=device).expand(tokens, -1, -1).contiguous()
+# ACLGraphs retain device addresses, not Python tensor references. Preallocate
+# one max-sized identity buffer before capture; every decode bucket uses a
+# contiguous slice with the same address instead of growing a per-shape cache.
+def _mega_mhc_identity_buffer(max_tokens: int, device: torch.device | str) -> torch.Tensor:
+    return torch.eye(4, dtype=torch.float32, device=device).expand(max_tokens, -1, -1).contiguous()
 
 
 class PrefetchedEngramRows:
@@ -94,6 +92,8 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         raise ValueError("HYV4 Flash Ascend requires BF16 compute")
     if not FlashAttentionBackend.supports_kv_cache_dtype(cast(CacheDType, vllm_config.cache_config.cache_dtype)):
         raise ValueError("HYV4 Flash Ascend requires BF16 or FP8 KV cache")
+    if not model.enforce_eager and vllm_config.cache_config.cache_dtype != "fp8":
+        raise ValueError("HYV4 Flash target ACLGraph requires FP8 KV cache")
     if model.quantization == "fp8":
         block = getattr(vllm_config.quant_config, "weight_block_size", None)
         if tuple(block or ()) != (128, 128):
@@ -190,6 +190,7 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
         )
         self._mega_mhc_params = None
         self._mega_mhc_attention_params = None
+        self._mega_mhc_identity = None
         if self.self_attn.use_cann_prefill:
             self.hc_attn_layer.configure_prefill_post()
             self.hc_mlp_layer.configure_prefill_post()
@@ -274,18 +275,22 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
         hidden_states, post_gates, residual = self.hc_attn_layer.pre(hidden_states)
         return self.input_layernorm(hidden_states), post_gates, residual
 
-    @staticmethod
-    def _mega_mhc_boundary(hidden_states, residual, post_gates, params, pre, norm):
+    def _mega_mhc_boundary(self, hidden_states, residual, post_gates, params, pre, norm):
         from cann_ops_transformer.ops import mega_mhc
 
-        stream_id = torch.npu.current_stream(hidden_states.device).npu_stream
-        identity = _mega_mhc_identity(hidden_states.device, stream_id, hidden_states.shape[0])
+        tokens = hidden_states.shape[0]
+        identity = self._mega_mhc_identity
+        if identity is None or tokens > identity.shape[0]:
+            raise RuntimeError(
+                f"HY4 MegaMHC identity buffer is not initialized for {tokens} tokens; "
+                "preallocate it before graph capture"
+            )
         residual, post, _, _, hidden_states, _, _ = mega_mhc(
             hidden_states.contiguous(),
             residual,
             post_gates.unsqueeze(-1),
             *params,
-            comb_res_mix=identity,
+            comb_res_mix=identity[:tokens],
             rms_norm_eps=norm.variance_epsilon,
             hc_norm_eps=pre.layernorm_epsilon,
             hc_pre_eps=pre.hc_eps,
@@ -372,6 +377,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         pipeline_parallel = vllm_config.parallel_config.pipeline_parallel_size > 1
         HYV4Model.__init__(self, vllm_config=vllm_config, prefix=prefix)
+        self._init_mega_mhc_identity(vllm_config.scheduler_config.max_num_batched_tokens)
         PrefillVocabLookup.configure(self.embed_tokens, vllm_config)
         if self.enable_ihc and get_pp_group().is_last_rank:
             self.hc_head = FlashHCHeadLayer(
@@ -393,6 +399,14 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         self._engram_prefetch_stream = None
         if self.engram_hash is not None:
             self.engram_hash.use_fused_prefill = is_950() and uses_prefill_ops(vllm_config)
+
+    def _init_mega_mhc_identity(self, max_num_batched_tokens: int) -> None:
+        layers = [layer for layer in self.layers if getattr(layer, "_use_mega_mhc", False)]
+        if not layers:
+            return
+        identity = _mega_mhc_identity_buffer(max(1, max_num_batched_tokens), self.device)
+        for layer in layers:
+            layer._mega_mhc_identity = identity
 
     def _bind_layer_metadata(self):
         last_layer_name = None
@@ -499,7 +513,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         prepared_engram,
         defer_hc_head,
     ):
-        if input_ids is None and prepared_engram is None:
+        if self.engram_hash is not None and input_ids is None and prepared_engram is None:
             raise ValueError("Flash Engram requires original input token IDs")
         pp = get_pp_group()
         if pp.is_first_rank:
@@ -648,6 +662,10 @@ class AscendHYV4FlashForCausalLM(TargetForCausalLM):
         for module in self.model.modules():
             if isinstance(module, AscendHYV4FlashDecoderLayer):
                 module.pack_mega_mhc_weights()
+            elif isinstance(module, FlashHCHeadLayer):
+                module.pack_native_head_weights()
+            elif isinstance(module, FlashHCLayer):
+                module.refresh_prefill_broadcast()
 
     @staticmethod
     def get_model_state_cls():

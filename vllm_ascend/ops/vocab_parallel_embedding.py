@@ -25,7 +25,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parameter import Parameter
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
@@ -215,6 +215,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         self.disable_tp = disable_tp
         self.embedding_tp_capacity: int | None = None
         self._embedding_num_tokens_padded: int | None = None
+        self._prefill_lookup_padding_row = False
 
         plan = _resolve_vocab_parallel_plan(
             prefix=prefix,
@@ -292,17 +293,57 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         self.output_size_per_partition = self.num_embeddings_per_partition
         self.output_partition_sizes = [self.num_embeddings_per_partition]
         self.prefix = prefix
+        reserve_prefill_padding_row = False
+        if (
+            isinstance(self, AscendVocabParallelEmbedding)
+            and self.parallel_mode is VocabParallelMode.STANDARD
+            and self.tp_size > 1
+            and type(quant_method) is UnquantizedEmbeddingMethod
+        ):
+            vllm_config = get_current_vllm_config_or_none()
+            model_config = getattr(vllm_config, "model_config", None)
+            if (
+                model_config is not None
+                and getattr(getattr(model_config, "hf_text_config", None), "model_type", None) == "hy_v4_flash"
+            ):
+                from vllm_ascend.models.hy_v4_flash.vocab import prefill_vocab_lookup_enabled
+
+                reserve_prefill_padding_row = prefill_vocab_lookup_enabled(vllm_config)
+        if reserve_prefill_padding_row:
+            self._create_prefill_lookup_weight(params_dtype)
+        else:
+            self.quant_method.create_weights(
+                self,
+                self.embedding_dim,
+                [self.num_embeddings_per_partition],
+                self.embedding_dim,
+                self.num_embeddings_padded,
+                params_dtype=params_dtype,
+                weight_loader=self.weight_loader,
+            )
+
+        self.update_param_tp_status()
+
+    def _create_prefill_lookup_weight(self, params_dtype: torch.dtype) -> None:
+        """Reserve the zero lookup row without reallocating the loaded shard."""
+        rows = self.num_embeddings_per_partition
         self.quant_method.create_weights(
             self,
             self.embedding_dim,
-            [self.num_embeddings_per_partition],
+            [rows + 1],
             self.embedding_dim,
             self.num_embeddings_padded,
             params_dtype=params_dtype,
             weight_loader=self.weight_loader,
         )
-
-        self.update_param_tp_status()
+        full_weight = self.weight
+        full_weight[rows:].zero_()
+        attrs = {name: value for name, value in full_weight.__dict__.items() if not name.startswith("_")}
+        weight = Parameter(full_weight[:rows], requires_grad=False)
+        self.register_parameter("weight", weight)
+        for name, value in attrs.items():
+            setattr(weight, name, value)
+        self._prefill_lookup_padding_row = True
 
     # A model can provide a lookup for standard vocabulary shards.
     sharded_lookup: Any = None

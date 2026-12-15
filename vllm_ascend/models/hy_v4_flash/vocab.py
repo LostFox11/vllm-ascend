@@ -17,6 +17,20 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
 from .config import uses_prefill_ops
 
 
+def prefill_vocab_lookup_enabled(config) -> bool:
+    """Whether HY4's eager-Prefill path uses the zero-row vocab lookup."""
+    model_config = getattr(config, "model_config", None)
+    return bool(
+        model_config is not None
+        and getattr(model_config, "enforce_eager", False)
+        and getattr(getattr(model_config, "hf_text_config", None), "model_type", None) == "hy_v4_flash"
+        and getattr(config, "kv_transfer_config", None) is not None
+        and uses_prefill_ops(config)
+        and HAS_TRITON
+        and is_950()
+    )
+
+
 class PrefillVocabLookup:
     """Local token lookup, with one zero row for IDs owned by another TP rank."""
 
@@ -25,11 +39,10 @@ class PrefillVocabLookup:
         weight = layer.weight
         if weight.device.type == "npu" and weight.dtype in (torch.bfloat16, torch.float16):
             rows, width = weight.shape
-            storage = weight.new_empty((rows + 1, width))
-            storage[rows].zero_()
-            # This runs during model construction, before checkpoint loading.
-            weight.data = storage[:rows]
-            self.padding_weight_ptr = weight.data_ptr()
+            needed = weight.storage_offset() + (rows + 1) * width
+            # The embedding constructor reserves the extra zero row up front.
+            if weight.untyped_storage().nbytes() >= needed * weight.element_size():
+                self.padding_weight_ptr = weight.data_ptr()
 
     @classmethod
     def configure(cls, layer, config):
@@ -38,11 +51,8 @@ class PrefillVocabLookup:
             and layer.parallel_mode is VocabParallelMode.STANDARD
             and layer.tp_size > 1
             and type(layer.quant_method) is UnquantizedEmbeddingMethod
-            and config.model_config.enforce_eager
-            and config.model_config.hf_text_config.model_type == "hy_v4_flash"
-            and uses_prefill_ops(config)
-            and HAS_TRITON
-            and is_950()
+            and getattr(layer, "_prefill_lookup_padding_row", False)
+            and prefill_vocab_lookup_enabled(config)
         ):
             layer.sharded_lookup = cls(layer)
 

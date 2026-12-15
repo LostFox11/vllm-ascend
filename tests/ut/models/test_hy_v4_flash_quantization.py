@@ -34,7 +34,9 @@ def runtime(monkeypatch):
     monkeypatch.setattr(model, "is_950", lambda: True)
     monkeypatch.setattr(model, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=0))
     return SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=text, dtype=torch.bfloat16, quantization="ascend"),
+        model_config=SimpleNamespace(
+            hf_text_config=text, dtype=torch.bfloat16, quantization="ascend", enforce_eager=False
+        ),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
@@ -112,6 +114,12 @@ def test_native_fp8_retains_its_block_scale_contract(runtime, block):
     else:
         with pytest.raises(ValueError, match="128x128 block scales"):
             model.validate_runtime(runtime)
+
+
+def test_aclgraph_requires_fp8_kv_cache(runtime):
+    runtime.cache_config.cache_dtype = "auto"
+    with pytest.raises(ValueError, match="requires FP8 KV cache"):
+        model.validate_runtime(runtime)
 
 
 class TestModelOwnedQuantization(TestCase):

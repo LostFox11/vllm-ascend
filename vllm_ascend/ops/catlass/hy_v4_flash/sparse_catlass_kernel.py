@@ -1586,16 +1586,8 @@ def sparse_flash_mla_quant_mode2_kernel(
     )
 
 
-_RUNTIME_INPUT_WRAPPERS = None
-
-
 def _wrap_mode2_inputs(tensors):
-    global _RUNTIME_INPUT_WRAPPERS
-    signature = tuple((id(t), t.data_ptr(), t.numel(), t.dtype, str(t.device)) for t in tensors)
-    previous = _RUNTIME_INPUT_WRAPPERS
-    if previous is not None and previous[0] == signature:
-        return previous[2]
-    wrappers = tuple(
+    return tuple(
         (
             from_dlpack(
                 t.view(torch.uint8) if i == 1 else t, layout_tag=tla.arch.RowMajor, origin_shape=(t.numel(),)
@@ -1603,8 +1595,6 @@ def _wrap_mode2_inputs(tensors):
             for i, t in enumerate(tensors)
         )
     )
-    _RUNTIME_INPUT_WRAPPERS = (signature, tensors, wrappers)
-    return wrappers
 
 
 def paged_sparse_attention(

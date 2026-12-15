@@ -120,6 +120,7 @@ def test_nonfirst_stage_uses_global_engram_index_and_its_own_layers(monkeypatch)
         start_layer=1,
         end_layer=2,
         layers=[None, StageLayer(), None],
+        engram_hash=SimpleNamespace(),
         engram_hash_indices={1: 1},
         pp_buffers={},
         finish_hidden_states=lambda hidden: hidden - 1,
@@ -132,3 +133,34 @@ def test_nonfirst_stage_uses_global_engram_index_and_its_own_layers(monkeypatch)
     torch.testing.assert_close(result, (received + 3) * 2 - 1)
     assert len(captured) == 1 and captured[0][1] == "stage rows"
     torch.testing.assert_close(captured[0][0], hashes[1])
+
+
+def test_nonfirst_pp_stage_without_engram_does_not_require_input_ids(monkeypatch):
+    received = torch.tensor([[1.0, 2.0]])
+
+    class StageLayer:
+        def _has_mega_mhc_batch(self):
+            return False
+
+        def _has_mega_mhc_prefill(self):
+            return False
+
+        def __call__(self, positions, hidden, residual):
+            return hidden + 1, None
+
+    stage = SimpleNamespace(
+        pipeline_parallel=True,
+        start_layer=1,
+        end_layer=2,
+        layers=[None, StageLayer(), None],
+        engram_hash=None,
+        engram_hash_indices={},
+        pp_buffers={},
+        finish_hidden_states=lambda hidden: hidden * 2,
+    )
+    monkeypatch.setattr(model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=False, is_last_rank=True))
+    monkeypatch.setattr(model, "copy_pp_buffers", lambda source, buffers: None)
+    result = model.AscendHYV4FlashModel._forward_stage_with_engram(
+        stage, None, None, {"hidden_states": received}, None, None, None, False
+    )
+    torch.testing.assert_close(result, (received + 1) * 2)
