@@ -10,7 +10,6 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.test_hy4_native_ope
     test_model_fp32_head_matches_original_projection,
     test_model_owned_clamped_quantization,
     test_precise_decode_mean_matches_single_row_reductions,
-    test_prefill_positions_match_text_and_multiaxis_tables,
     test_target_embedding_preserves_padding_and_strided_outputs,
     test_vocab_and_local_expert_masks_match_shard_boundaries,
 )

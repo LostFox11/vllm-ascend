@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Direct-paged HY4 C8 prefill; retain the CANN path for unsupported inputs."""
 
 from functools import lru_cache

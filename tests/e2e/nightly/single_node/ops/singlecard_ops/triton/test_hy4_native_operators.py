@@ -10,11 +10,15 @@ import torch
 import torch_npu  # noqa: F401
 from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.hy_v4_flash import ihc, moe, vocab
 
 pytestmark = [
-    pytest.mark.skipif(not HAS_TRITON or not is_950(), reason="requires Ascend 950 Triton support"),
+    pytest.mark.skipif(
+        not HAS_TRITON or get_ascend_device_type() != AscendDeviceType.A5,
+        reason="requires Ascend A5 Triton support",
+    ),
     pytest.mark.e2e_coverage(
         arch="moe", feature="sfa_dsa", parallel="", deploy="", hardware="A5", quantization="BF16", graph_mode="eager"
     ),
