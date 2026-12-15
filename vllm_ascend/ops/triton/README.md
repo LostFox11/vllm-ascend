@@ -73,11 +73,10 @@ These model, attention, quantization, distributed, and utility modules retain
 their existing paths. Their use depends on model, hardware, and feature
 configuration rather than the runner input or sampling interface.
 
-HY4 native iHC, local expert masks, and rank-local vocabulary indices are
-model-owned Triton wrappers called by the native adapters under
-`models/hy_v4_flash`. Shared C8/IndexPool/Engram kernels remain in the
-prerequisite HY4 inventory; CATLASS sparse attention lives in
-`ops/catlass/hy_v4_flash`.
+HY4 native iHC and rank-local vocabulary indices are model-owned Triton
+wrappers called by the native adapters under `models/hy_v4_flash`. Shared
+C8/IndexPool/Engram kernels remain in the prerequisite HY4 inventory; CATLASS
+sparse attention lives in `ops/catlass/hy_v4_flash`.
 
 | Module | Functional area |
 | --- | --- |
@@ -142,7 +141,6 @@ prerequisite HY4 inventory; CATLASS sparse attention lives in
 | [kda/utils.py](kda/utils.py) | KDA computation |
 | [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, Resident gather, KV packing and invalidation; see [operator documentation](docs/hisparse.md). |
 | [hy_v4_flash/ihc.py](hy_v4_flash/ihc.py) | HY4 iHC gates and precise means; [operator contract](docs/hy4_ihc.md) |
-| [hy_v4_flash/moe.py](hy_v4_flash/moe.py) | HY4 local expert masks; [operator contract](docs/hy4_moe.md) |
 | [hy_v4_flash/vocab.py](hy_v4_flash/vocab.py) | HY4 rank-local vocabulary indices; [operator contract](docs/hy4_vocab.md) |
 | [layernorm_gated.py](layernorm_gated.py) | Model/attention primitive or shared utility |
 | [linearnorm/fused_eh_norm.py](linearnorm/fused_eh_norm.py) | Normalization/rotary fusion |

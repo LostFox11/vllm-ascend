@@ -11,15 +11,12 @@ from vllm.model_executor.layers.fused_moe import GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashMoE
-from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.fused_moe.moe_mlp import _unified_apply_activation
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_decode_batch, is_prefill_batch
-from vllm_ascend.ops.triton.hy_v4_flash.moe import mask_local_experts
 from vllm_ascend.quantization.methods.base import AscendMoEScheme
 from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import AscendW4A4MXFP4DynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynamicFusedMoEMethod
@@ -27,7 +24,7 @@ from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockFusedM
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
 
 from .attention_backend import get_flash_attention_metadata
-from .config import uses_eager_prefill_fusions, uses_prefill_ops
+from .config import uses_prefill_ops
 
 ROUTER_TILE_ROWS = 64
 
@@ -192,27 +189,6 @@ class AscendFlashMoE(HYV4FlashMoE):
         routed = runner.routed_experts
         if (getattr(config, "swiglu_limit", None) or 0) > 0:
             _use_clamped_experts(routed)
-        if HAS_TRITON and is_950() and uses_prefill_ops(vllm_config):
-            routed.local_expert_weight_mask = _FlashLocalExpertWeightMask()
-        if uses_eager_prefill_fusions(vllm_config):
-            ascend_config = get_ascend_config()
-            parallel = vllm_config.parallel_config
-            routed.use_dp_local_topk = (
-                vllm_config.lora_config is None
-                and not parallel.enable_eplb
-                and not parallel.enable_dbo
-                and not ascend_config.enable_force_eplb
-                and not routed.mix_placement
-            )
-            moe_config = runner.moe_config
-            if (
-                runner.ascend_shared_experts is not None
-                and moe_config.dp_group.world_size > 1
-                and moe_config.pcp_size == 1
-                and not moe_config.is_sequence_parallel
-                and not parallel.enable_dbo
-            ):
-                runner.should_overlap_shared_activation = _is_pure_prefill
 
     def forward(self, hidden_states):
         if (
@@ -230,30 +206,3 @@ class AscendFlashMoE(HYV4FlashMoE):
         norm = self.combine_output_norm
         result = torch_npu.npu_rms_norm(combined, norm.weight, norm.variance_epsilon)[0]
         return result.view(original_shape)
-
-
-def _is_pure_prefill():
-    return is_prefill_batch(get_flash_attention_metadata())
-
-
-class _FlashLocalExpertWeightMask:
-    @staticmethod
-    def supports(expert_map, ids, weights):
-        return (
-            ids.device.type == "npu"
-            and ids.dtype == expert_map.dtype == torch.int32
-            and weights.dtype == torch.float32
-            and ids.ndim == 2
-            and ids.shape == weights.shape
-            and ids.shape[0] >= 512
-            and ids.shape[1] == 16
-            and expert_map.ndim == 1
-            and expert_map.numel() == 512
-            and ids.is_contiguous()
-            and weights.is_contiguous()
-            and expert_map.is_contiguous()
-        )
-
-    @staticmethod
-    def apply(expert_map, ids, weights, *, dtype):
-        return mask_local_experts(expert_map, ids, weights, dtype=dtype)
