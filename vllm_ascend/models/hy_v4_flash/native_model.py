@@ -21,7 +21,6 @@ from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashFeedForward
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_prefill_batch
@@ -102,9 +101,9 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         description = getattr(vllm_config.quant_config, "quant_description", {})
         recipe = description.get("model_quant_type")
         supported = recipe == "W4A8_MXFP" or (recipe == "W4A4_MXFP4" and uses_prefill_ops(vllm_config))
-        if not is_950() or not supported or description.get("group_size", 32) != 32:
+        if not supported or description.get("group_size", 32) != 32:
             raise ValueError(
-                "HYV4 Flash ModelSlim requires W4A8_MXFP with group size 32 on Ascend 950. "
+                "HYV4 Flash ModelSlim requires W4A8_MXFP with group size 32. "
                 "Dedicated prefill also supports W4A4_MXFP4 with the same constraints."
             )
     elif model.quantization is not None:
@@ -392,7 +391,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         self.uses_dfly = vllm_config.speculative_config is not None
         self._engram_prefetch_stream = None
         if self.engram_hash is not None:
-            self.engram_hash.use_fused_prefill = is_950() and uses_prefill_ops(vllm_config)
+            self.engram_hash.use_fused_prefill = uses_prefill_ops(vllm_config)
 
     def _bind_layer_metadata(self):
         last_layer_name = None
@@ -609,7 +608,7 @@ class AscendHYV4FlashForCausalLM(TargetForCausalLM):
         HYV4ForCausalLM.__init__(self, vllm_config=vllm_config, prefix=prefix)
         self.token_lookback_depth = self.model.token_lookback_depth
         self.init_weight_loading(vllm_config)
-        if is_950() and is_decode_consumer(vllm_config):
+        if is_decode_consumer(vllm_config):
             self.logits_processor = FlashLogitsProcessor(self.logits_processor)
             # DFly shares this head, but owns a public logits processor. Its
             # projection hook must use the same BF16-input/FP32-output path.

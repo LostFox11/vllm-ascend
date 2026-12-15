@@ -31,8 +31,7 @@ class DeviceView:
 
 @pytest.mark.parametrize("block_size", [64, 128])
 @pytest.mark.parametrize("selected_dtype", [torch.int32, torch.int64])
-def test_multiple_requests_keep_causal_lengths_and_padding(monkeypatch, block_size, selected_dtype):
-    monkeypatch.setattr(decode, "is_950", lambda: True)
+def test_multiple_requests_keep_causal_lengths_and_padding(block_size, selected_dtype):
     query = DeviceView(torch.zeros(12, 32, 576, dtype=torch.bfloat16))
     cache = DeviceView(torch.zeros(4 * block_size, 688, dtype=torch.uint8))
     table = DeviceView(torch.tensor([[3, 1], [2, 0]], dtype=torch.int32))
@@ -66,8 +65,7 @@ def test_unsupported_index_layout_does_not_inspect_inputs_or_import_catlass():
 
 
 @pytest.mark.parametrize("heads,width", [(64, 2048), (32, 512)])
-def test_swa_and_other_heads_keep_existing_backend(monkeypatch, heads, width):
-    monkeypatch.setattr(decode, "is_950", lambda: True)
+def test_swa_and_other_heads_keep_existing_backend(heads, width):
     q = DeviceView(torch.zeros(6, heads, 576, dtype=torch.bfloat16))
     selected = DeviceView(torch.zeros(1, 6, width, dtype=torch.int32))
     assert decode.attend(q, None, None, 128, selected, None, None, 0.1) is None

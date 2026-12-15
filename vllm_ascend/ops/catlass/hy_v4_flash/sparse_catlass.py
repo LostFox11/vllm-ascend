@@ -5,8 +5,6 @@ from functools import lru_cache
 
 import torch
 
-from vllm_ascend.device.device_config import is_950
-
 SPARSE_TOPK = 2048
 MIN_QUERY_ROWS = 2048  # Performance threshold for direct-paged CATLASS.
 _PAGE_SIZE = 64
@@ -15,8 +13,6 @@ _MAX_PHYSICAL_PAGES = (1 << 32) // _PAGE_SIZE
 
 def validate_backend() -> None:
     """Check the default kernel at producer initialization, before the first request."""
-    if not is_950():
-        return
     try:
         from vllm_ascend.ops.catlass.hy_v4_flash import sparse_catlass_kernel as kernel
     except (ImportError, OSError) as exc:
@@ -32,7 +28,6 @@ def supports_layout(query, cache, table, block_size, seq_len, sink):
     """Check the direct-paged CATLASS layout before gathering sparse indices."""
     return (
         query.device.type == "npu"
-        and is_950()
         and query.dtype == torch.bfloat16
         and query.ndim == 3
         and query.shape[1:] == (32, 576)

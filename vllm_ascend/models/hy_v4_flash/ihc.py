@@ -12,7 +12,6 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.models.hy_v4.nvidia.hc import HYV4HCHeadLayer, HYV4HCLayer, HYV4HCPostLayer, HYV4HCPreLayer
 from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_decode_batch, is_prefill_batch
 from vllm_ascend.ops.triton.hy_v4_flash.ihc import (
@@ -104,7 +103,6 @@ class FlashHCPreLayer(HYV4HCPreLayer):
         if (
             not self.fuse_decode_tail
             or not HAS_TRITON
-            or not is_950()
             or self.sequence_parallel_input
             or x.device.type != "npu"
             or x.dtype != torch.bfloat16
@@ -281,10 +279,10 @@ class FlashHCLayer(HYV4HCLayer):
     def configure_prefill_post(self):
         self.use_cann_prefill = True
         if self.enable_ihc:
-            self.hc_pre.use_cann_inverse_rms = is_950() and hasattr(torch_npu, "npu_rms_norm")
-            if is_950() and get_current_vllm_config().model_config.enforce_eager:
+            self.hc_pre.use_cann_inverse_rms = hasattr(torch_npu, "npu_rms_norm")
+            if get_current_vllm_config().model_config.enforce_eager:
                 self.hc_pre.cann_pre_op = getattr(torch_npu, "npu_mhc_pre", None)
-        if self.enable_ihc and is_950():
+        if self.enable_ihc:
             self.cann_post_op = getattr(torch_npu, "npu_mhc_post", None)
 
     def configure_prefill_broadcast(self, embedding, token_budget):
@@ -386,10 +384,9 @@ class FlashHCLayer(HYV4HCLayer):
         if not self.enable_ihc:
             return
         self.hc_pre.fuse_decode_tail = True
-        if is_950():
-            self.fuse_decode_post = True
-            self.cann_post_op = getattr(torch_npu, "npu_mhc_post", None)
-            self.hc_pre.inverse_rms_workers = decode_mean_workers(torch.npu.current_device())
+        self.fuse_decode_post = True
+        self.cann_post_op = getattr(torch_npu, "npu_mhc_post", None)
+        self.hc_pre.inverse_rms_workers = decode_mean_workers(torch.npu.current_device())
 
     def post(self, output_with_bias, residual, post_gates):
         if self.enable_ihc and residual.ndim == 2 and residual.shape[0] in self.hc_pre.broadcast_gate_buffers:
@@ -409,7 +406,7 @@ class FlashHCLayer(HYV4HCLayer):
             if not self.fuse_decode_post:
                 scaled = output_with_bias.float().unsqueeze(1) * post_gates.unsqueeze(-1)
                 return (residual.float() + scaled).to(residual.dtype)
-            if self.cann_post_op is not None and is_950():
+            if self.cann_post_op is not None:
                 tokens, width = output_with_bias.shape if output_with_bias.ndim == 2 else (0, 0)
                 if (
                     tokens > 0
@@ -438,7 +435,6 @@ class FlashHCHeadLayer(HYV4HCHeadLayer):
     def forward(self, x):
         if (
             is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
-            and is_950()
             and x.device.type == "npu"
             and x.dtype == torch.bfloat16
             and x.ndim == 3

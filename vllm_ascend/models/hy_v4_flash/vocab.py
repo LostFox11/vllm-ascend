@@ -6,7 +6,6 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.hy_v4_flash.vocab import vocab_indices
 from vllm_ascend.ops.vocab_parallel_embedding import (
     AscendLogitsProcessor,
@@ -42,7 +41,6 @@ class PrefillVocabLookup:
             and config.model_config.hf_text_config.model_type == "hy_v4_flash"
             and uses_prefill_ops(config)
             and HAS_TRITON
-            and is_950()
         ):
             layer.sharded_lookup = cls(layer)
 

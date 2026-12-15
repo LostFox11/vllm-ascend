@@ -515,7 +515,6 @@ def test_eager_sparse_prefill_dispatch(
 
     catlass = sparse_catlass
     monkeypatch.setattr(catlass, "MIN_QUERY_ROWS", 16)
-    monkeypatch.setattr(catlass, "is_950", lambda: True)
 
     seq_len = history + rows
     pages = (seq_len + 63) // 64
@@ -581,17 +580,12 @@ def test_eager_sparse_prefill_dispatch(
     torch.testing.assert_close(out, torch.ones_like(out))
 
 
-@pytest.mark.parametrize("supported_device", [False, True])
-def test_catlass_dependency_is_required_on_supported_device(monkeypatch, supported_device):
+def test_catlass_dependency_is_required(monkeypatch):
     from vllm_ascend.models.hy_v4_flash.native_attention import sparse_catlass
 
     catlass = sparse_catlass
-    monkeypatch.setattr(catlass, "is_950", lambda: supported_device)
     monkeypatch.setitem(sys.modules, f"{catlass.__package__}.sparse_catlass_kernel", None)
-    if supported_device:
-        with pytest.raises(RuntimeError, match="requires ascend-catlass"):
-            catlass.validate_backend()
-    else:
+    with pytest.raises(RuntimeError, match="requires ascend-catlass"):
         catlass.validate_backend()
 
 

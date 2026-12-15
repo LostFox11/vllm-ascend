@@ -5,7 +5,6 @@
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.device.device_config import is_950
 
 
 def attend(query, cache, table, block_size, selected, seq_lens, sink, scale):
@@ -16,7 +15,6 @@ def attend(query, cache, table, block_size, selected, seq_lens, sink, scale):
         batch > 0
         and queries > 0
         and query.device.type == "npu"
-        and is_950()
         and query.dtype == torch.bfloat16
         and query.shape == (batch * queries, 32, 576)
         and width == 2048
