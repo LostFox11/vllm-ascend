@@ -187,19 +187,6 @@ def test_moe_normalizes_runner_output_for_its_own_decode_batch(layer_context, mo
     native_norm.assert_called_once_with(combined, weight, 1e-5)
 
 
-def test_short_graph_checks_all_sparse_groups_and_ignores_other_layers():
-    from vllm_ascend.models.hy_v4_flash.model_state import FlashAclGraphManager
-
-    manager = object.__new__(FlashAclGraphManager)
-    manager._short_limits = {"sparse1": 8, "sparse2": 16}
-    groups = {"window": object(), "sparse2": metadata(starts=(0, 16)), "sparse1": metadata(starts=(0, 8))}
-    assert manager._can_replay_short_graph(groups)
-    groups["sparse2"] = metadata(starts=(0, 17))
-    assert not manager._can_replay_short_graph(groups)
-    del groups["sparse2"]
-    assert not manager._can_replay_short_graph(groups)
-
-
 @pytest.mark.parametrize(
     ("flags", "prefill", "decode"),
     [

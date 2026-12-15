@@ -75,7 +75,6 @@ class AscendHYV4FlashAttention(TargetAttention):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._short_indexpool_capture = False
         method = self.q_b_proj.quant_method
         if getattr(self.q_b_proj, "keep_block_fp8_weight_dense", False) and isinstance(method, AscendLinearMethod):
             scheme = method.quant_method

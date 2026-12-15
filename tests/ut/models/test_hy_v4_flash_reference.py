@@ -10,9 +10,7 @@ if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
     pytest.skip("requires the minimal target PR #25711", allow_module_level=True)
 
 import torch
-from vllm.config import CUDAGraphMode
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION, SPARSE_ATTENTION, HYV4FlashConfig, HYV4FlashVLConfig
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
 from vllm_ascend.models.hy_v4_flash.attention_backend import FlashMetadataBuilder
 from vllm_ascend.models.hy_v4_flash.engram import decode_e4m3fn, hash_ngrams
@@ -23,7 +21,6 @@ from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import dequantize_c8_rows
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.models.hy_v4_flash import attention_backend
-from vllm_ascend.models.hy_v4_flash.model_state import FlashAclGraphManager
 
 
 def test_flat_vl_config_resolves_architecture_and_per_layer_geometry():
@@ -84,25 +81,6 @@ def test_indexpool_decode_batch_matches_per_request_and_masks_padding():
     )
     torch.testing.assert_close(selected, expected)
     assert (selected[-1] < 0).all()
-
-
-def test_flash_decode_graph_dispatch_pads_uniform_decode_batches_only():
-    manager = FlashAclGraphManager.__new__(FlashAclGraphManager)
-    manager._graphs_captured = True
-    graph = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=3, num_reqs=3, uniform_token_count=1)
-    verify = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=6, num_reqs=1, uniform_token_count=6)
-    manager._candidates = {}
-    manager._decode_descs = {(1, 0, 1): [graph] * 4, (6, 0, 1): [verify] * 2}
-    manager.graphs = {graph: object(), verify: object()}
-
-    assert manager.dispatch(3, 3, 1, 0) is graph
-    assert manager.dispatch(1, 6, 6, 0) is verify
-    assert manager.dispatch(2, 6, 3, 0).cg_mode == CUDAGraphMode.NONE
-    assert manager.dispatch(2, 2, 1, 0) is graph
-    assert manager.dispatch(3, 3, None, 0).cg_mode == CUDAGraphMode.NONE
-    assert manager.dispatch(1, 3, None, 0).num_reqs == 1
-    del manager.graphs[verify]
-    assert manager.dispatch(1, 6, 6, 0).cg_mode == CUDAGraphMode.NONE
 
 
 def test_precise_decode_metadata_excludes_short_prefills():
