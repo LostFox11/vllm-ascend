@@ -59,6 +59,26 @@ def test_modelslim_mxfp4_weights_with_fp8_kv(runtime):
     model.validate_runtime(runtime)
 
 
+@pytest.mark.parametrize("recipe", ["W4A8_MXFP", "W4A4_MXFP4"])
+def test_routed_megamoe(runtime, monkeypatch, recipe):
+    runtime.quant_config.quant_description["model_quant_type"] = recipe
+    if recipe == "W4A4_MXFP4":
+        runtime.kv_transfer_config = _mooncake_transfer("kv_producer")
+        runtime.model_config.enforce_eager = True
+        runtime.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    ascend = SimpleNamespace(enable_fused_mc2=1, megamoe_shared_expert_fusion=False)
+    monkeypatch.setattr(model, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(model, "use_cann_megamoe", lambda vc: vc is runtime)
+    model.validate_runtime(runtime)
+    ascend.megamoe_shared_expert_fusion = True
+    with pytest.raises(ValueError, match="MegaMoE"):
+        model.validate_runtime(runtime)
+    ascend.megamoe_shared_expert_fusion = False
+    monkeypatch.setattr(model, "use_cann_megamoe", lambda vc: False)
+    with pytest.raises(ValueError, match="MegaMoE"):
+        model.validate_runtime(runtime)
+
+
 def _mooncake_transfer(role):
     return SimpleNamespace(
         kv_role=role,

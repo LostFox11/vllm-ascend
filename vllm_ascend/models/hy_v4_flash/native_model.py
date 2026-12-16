@@ -20,6 +20,7 @@ from vllm.models.hy_v4_flash.nvidia.moe import HYV4FlashFeedForward
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
@@ -109,8 +110,13 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
             )
     elif model.quantization is not None:
         raise ValueError("HYV4 Flash Ascend accepts BF16, block-wise FP8, or supported ModelSlim checkpoints")
-    if get_ascend_config().enable_fused_mc2:
-        raise ValueError("HYV4 Flash Ascend requires fused MC2 disabled")
+    ascend = get_ascend_config()
+    # Public mode 2 normalizes to 1. HY4's latent projections require the
+    # shared expert to stay outside the routed MegaMoE operator.
+    if ascend.enable_fused_mc2 and (
+        model.quantization != "ascend" or ascend.megamoe_shared_expert_fusion or not use_cann_megamoe(vllm_config)
+    ):
+        raise ValueError("HYV4 Flash fused MC2 requires CANN MegaMoE (enable_fused_mc2=2) with ModelSlim MXFP and EP")
     spec = vllm_config.speculative_config
     if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != "dfly":
         raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")
