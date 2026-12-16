@@ -78,6 +78,10 @@ HY4 DFly's C8 layout preparation and CANN dispatch live in
 The HY4 subdirectory below contains only Triton implementations; the model
 calls shared normalization, activation and attention-gate operators directly.
 
+HY4 native iHC is a model-owned Triton wrapper called by the native adapters
+under `models/hy_v4_flash`. Shared
+C8/IndexPool/Engram kernels remain in the prerequisite HY4 inventory.
+
 | Module | Functional area |
 | --- | --- |
 | [hy_v4_flash/compact_draft_c8_rows.py](hy_v4_flash/compact_draft_c8_rows.py) | HY4 DFly; [operator contract](docs/hy4_compact_draft_c8_rows.md) |
@@ -145,6 +149,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [kda/solve_tril.py](kda/solve_tril.py) | KDA computation |
 | [kda/utils.py](kda/utils.py) | KDA computation |
 | [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, Resident gather, KV packing and invalidation; see [operator documentation](docs/hisparse.md). |
+| [hy_v4_flash/ihc.py](hy_v4_flash/ihc.py) | HY4 iHC gates and precise means; [operator contract](docs/hy4_ihc.md) |
 | [layernorm_gated.py](layernorm_gated.py) | Model/attention primitive or shared utility |
 | [linearnorm/fused_eh_norm.py](linearnorm/fused_eh_norm.py) | Normalization/rotary fusion |
 | [linearnorm/qsa_rmsnorm_mrope.py](linearnorm/qsa_rmsnorm_mrope.py) | Model/attention primitive or shared utility |
