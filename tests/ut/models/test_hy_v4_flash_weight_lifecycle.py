@@ -45,52 +45,6 @@ def test_native_head_weights_repack_after_weight_reload():
     torch.testing.assert_close(head._native_head_bias, torch.tensor([-1.0, -1.0, 0.0, 0.0]))
 
 
-def test_prefill_broadcast_buffers_rebuild_after_weight_reload(monkeypatch):
-    layer = object.__new__(ihc.FlashHCLayer)
-    torch.nn.Module.__init__(layer)
-    layer.enable_ihc = True
-    layer.config = SimpleNamespace(hidden_size=16)
-    layer._prefill_broadcast_source = None
-
-    pre = torch.nn.Module()
-    pre.cann_pre_op = object()
-    pre.magnitude = 2.0
-    pre.hc_mult = 4
-    pre.hc_fn = SimpleNamespace(weight=torch.zeros(8, 64))
-    pre.hc_scale = torch.zeros(2)
-    pre.hc_base = torch.zeros(8)
-    pre.layernorm_epsilon = 1e-6
-    pre.hc_eps = 1e-6
-    pre.broadcast_gate_buffers = {}
-    layer.hc_pre = pre
-
-    embedding = SimpleNamespace(
-        num_embeddings=32,
-        tp_rank=0,
-        weight=torch.zeros(16, 16, dtype=torch.bfloat16),
-        sharded_lookup=SimpleNamespace(shard_parameters=lambda layer: (0, 16, 0, 0, 0, 16)),
-        _reduce_standard_embedding=lambda table: table,
-    )
-    writes = []
-    layer._write_broadcast_gates = lambda pre, scratch, destination: writes.append(destination.shape[0])
-
-    layer.configure_prefill_broadcast(embedding, 256)
-    assert pre.broadcast_gate_buffers == {256: "_broadcast_gates_256", 128: "_broadcast_gates_128"}
-    source = layer._prefill_broadcast_source
-    assert source is not None and source[0] is embedding and source[1] == 256
-    initial_writes = len(writes)
-
-    layer.refresh_prefill_broadcast()
-    assert pre.broadcast_gate_buffers == {256: "_broadcast_gates_256", 128: "_broadcast_gates_128"}
-    assert len(writes) > initial_writes
-
-    layer.clear_prefill_broadcast()
-    assert layer._prefill_broadcast_source is None
-    assert not pre.broadcast_gate_buffers
-    assert "_broadcast_gates_256" not in pre._buffers
-    assert not hasattr(pre, "_broadcast_gates_256")
-
-
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_indexpool_checkpoint_shards_and_engram_pack_share_one_loading_session(monkeypatch, wrapped):
     from unittest.mock import Mock

@@ -19,13 +19,12 @@
 from dataclasses import dataclass
 from enum import Enum, auto
 from math import lcm
-from typing import Any
 
 import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parameter import Parameter
-from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
@@ -215,7 +214,6 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         self.disable_tp = disable_tp
         self.embedding_tp_capacity: int | None = None
         self._embedding_num_tokens_padded: int | None = None
-        self._prefill_lookup_padding_row = False
 
         plan = _resolve_vocab_parallel_plan(
             prefix=prefix,
@@ -293,60 +291,17 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         self.output_size_per_partition = self.num_embeddings_per_partition
         self.output_partition_sizes = [self.num_embeddings_per_partition]
         self.prefix = prefix
-        reserve_prefill_padding_row = False
-        if (
-            isinstance(self, AscendVocabParallelEmbedding)
-            and self.parallel_mode is VocabParallelMode.STANDARD
-            and self.tp_size > 1
-            and type(quant_method) is UnquantizedEmbeddingMethod
-        ):
-            vllm_config = get_current_vllm_config_or_none()
-            model_config = getattr(vllm_config, "model_config", None)
-            if (
-                model_config is not None
-                and getattr(getattr(model_config, "hf_text_config", None), "model_type", None) == "hy_v4_flash"
-            ):
-                from vllm_ascend.models.hy_v4_flash.vocab import prefill_vocab_lookup_enabled
-
-                reserve_prefill_padding_row = prefill_vocab_lookup_enabled(vllm_config)
-        if reserve_prefill_padding_row:
-            self._create_prefill_lookup_weight(params_dtype)
-        else:
-            self.quant_method.create_weights(
-                self,
-                self.embedding_dim,
-                [self.num_embeddings_per_partition],
-                self.embedding_dim,
-                self.num_embeddings_padded,
-                params_dtype=params_dtype,
-                weight_loader=self.weight_loader,
-            )
-
-        self.update_param_tp_status()
-
-    def _create_prefill_lookup_weight(self, params_dtype: torch.dtype) -> None:
-        """Reserve the zero lookup row without reallocating the loaded shard."""
-        rows = self.num_embeddings_per_partition
         self.quant_method.create_weights(
             self,
             self.embedding_dim,
-            [rows + 1],
+            [self.num_embeddings_per_partition],
             self.embedding_dim,
             self.num_embeddings_padded,
             params_dtype=params_dtype,
             weight_loader=self.weight_loader,
         )
-        full_weight = self.weight
-        full_weight[rows:].zero_()
-        attrs = {name: value for name, value in full_weight.__dict__.items() if not name.startswith("_")}
-        weight = Parameter(full_weight[:rows], requires_grad=False)
-        self.register_parameter("weight", weight)
-        for name, value in attrs.items():
-            setattr(weight, name, value)
-        self._prefill_lookup_padding_row = True
 
-    # A model can provide a lookup for standard vocabulary shards.
-    sharded_lookup: Any = None
+        self.update_param_tp_status()
 
     def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
         """Publish the padded batch length for lookup outside model forward."""
@@ -384,8 +339,6 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
     def forward(self, input_):
         if self.token_exchange_group is not None:
             return self._forward_with_token_exchange(input_)
-        if self.sharded_lookup is not None:
-            return self.sharded_lookup(self, input_)
         return self._forward_standard(input_)
 
     def _forward_with_token_exchange(self, input_):
@@ -473,6 +426,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
 
     def _forward_standard(self, input_):
         if self.tp_size > 1:
+            # Build the mask.
             masked_input, input_mask = self._mask_input_for_vocab_range(
                 input_,
                 self.shard_indices.org_vocab_start_index,
@@ -482,13 +436,15 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
                 self.shard_indices.added_vocab_end_index,
             )
         else:
-            return self.quant_method.embedding(self, input_.long())
-
+            masked_input = input_
+        # Get the embeddings.
         output_parallel = self.quant_method.embedding(self, masked_input.long())
-        output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-        return self._reduce_standard_embedding(output_parallel)
+        # Mask the output embedding.
+        if self.tp_size > 1:
+            output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
+        else:
+            return output_parallel
 
-    def _reduce_standard_embedding(self, output_parallel):
         reduce_group = self.output_reduce_group
         if reduce_group is None or reduce_group.world_size == 1:
             return output_parallel

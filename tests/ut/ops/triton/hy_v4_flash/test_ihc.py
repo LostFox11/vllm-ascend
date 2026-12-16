@@ -12,40 +12,6 @@ from vllm_ascend.ops.triton.hy_v4_flash import ihc
 
 
 class TestIhc(TestCase):
-    def test_first_ihc_allocations_and_strided_post(self):
-        embedding = torch.zeros(5, 3072, dtype=torch.bfloat16)
-        ids, gates = torch.arange(5), torch.zeros(9, 8)
-
-        def pre(*args, **options):
-            args[3].fill_(3)
-            args[4].fill_(2)
-            self.assertEqual(args[5:], (5, 8, 3072, 4, 1024, 4, True))
-            self.assertIs(options["enable_fp_fusion"], False)
-
-        with patch.object(ihc, "_hy4_first_ihc_pre") as kernel:
-            kernel.__getitem__.return_value.side_effect = pre
-            reduced, post = ihc.first_ihc_pre(embedding, ids, gates)
-            kernel.__getitem__.assert_called_once_with((2, 3))
-        self.assertEqual(reduced.dtype, embedding.dtype)
-        self.assertEqual(post.shape, (5, 4))
-        self.assertEqual(post.dtype, torch.float32)
-        self.assertTrue(reduced.eq(3).all() and post.eq(2).all())
-        self.assertFalse(embedding.any())
-        hidden = torch.zeros(5, 6144, dtype=torch.bfloat16)[:, ::2]
-
-        def write_post(*args, **options):
-            self.assertEqual(args[4:], (5, 3072, 4, 6144, 2, 1024, 4, True))
-            self.assertIs(options["enable_fp_fusion"], False)
-            args[3].fill_(7)
-
-        with patch.object(ihc, "_hy4_first_ihc_post") as kernel:
-            kernel.__getitem__.return_value.side_effect = write_post
-            output = ihc.first_ihc_post(hidden, embedding, post)
-        self.assertEqual(output.shape, (5, 4, 3072))
-        self.assertEqual(output.dtype, hidden.dtype)
-        self.assertTrue(output.eq(7).all())
-        self.assertNotEqual(output.data_ptr(), hidden.data_ptr())
-
     def test_decode_tail_keeps_native_sigmoid_sum_and_output_rounding(self):
         hidden = torch.zeros(2, 4, 3072, dtype=torch.bfloat16)
         probabilities = torch.tensor([-1.0, 0.0, 1.0, 2.0]).expand(2, -1)

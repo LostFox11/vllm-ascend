@@ -38,7 +38,7 @@ from .ihc import FlashHCHeadLayer, FlashHCLayer
 from .model import AscendHYV4FlashForCausalLM as TargetForCausalLM
 from .moe import AscendFlashMoE
 from .native_attention import AscendHYV4FlashAttention, FlashAttentionBackend
-from .vocab import FlashLogitsProcessor, PrefillVocabLookup, project_fp32_head
+from .vocab import FlashLogitsProcessor, project_fp32_head
 
 logger = init_logger_ascend(__name__)
 
@@ -378,7 +378,6 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         pipeline_parallel = vllm_config.parallel_config.pipeline_parallel_size > 1
         HYV4Model.__init__(self, vllm_config=vllm_config, prefix=prefix)
         self._init_mega_mhc_identity(vllm_config.scheduler_config.max_num_batched_tokens)
-        PrefillVocabLookup.configure(self.embed_tokens, vllm_config)
         if self.enable_ihc and get_pp_group().is_last_rank:
             self.hc_head = FlashHCHeadLayer(
                 self.config,
@@ -464,10 +463,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         prepared_engram=None,
         *,
         defer_hc_head=False,
-        first_ihc_vocab=False,
     ):
-        if first_ihc_vocab and input_ids is not None:
-            get_forward_context().additional_kwargs["hy4_first_ihc_token_ids"] = input_ids
         if (
             prepared_engram is None
             and self.engram_hash is not None
@@ -640,7 +636,6 @@ class AscendHYV4FlashForCausalLM(TargetForCausalLM):
         prepared_engram=None,
         *,
         defer_hc_head=False,
-        first_ihc_vocab=False,
     ):
         return self.model(
             input_ids,
@@ -650,7 +645,6 @@ class AscendHYV4FlashForCausalLM(TargetForCausalLM):
             lookback_token_ids,
             prepared_engram,
             defer_hc_head=defer_hc_head,
-            first_ihc_vocab=first_ihc_vocab,
         )
 
     @contextmanager
@@ -664,8 +658,6 @@ class AscendHYV4FlashForCausalLM(TargetForCausalLM):
                 module.pack_mega_mhc_weights()
             elif isinstance(module, FlashHCHeadLayer):
                 module.pack_native_head_weights()
-            elif isinstance(module, FlashHCLayer):
-                module.refresh_prefill_broadcast()
 
     @staticmethod
     def get_model_state_cls():

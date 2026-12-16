@@ -63,7 +63,6 @@ class HYV4FlashVLForConditionalGeneration(TargetVL):
         lookback_token_ids=None,
         prepared_engram=None,
         defer_hc_head=False,
-        first_ihc_vocab=False,
         **kwargs,
     ):
         return self.language_model(
@@ -74,5 +73,4 @@ class HYV4FlashVLForConditionalGeneration(TargetVL):
             lookback_token_ids=lookback_token_ids,
             prepared_engram=prepared_engram,
             defer_hc_head=defer_hc_head,
-            first_ihc_vocab=first_ihc_vocab,
         )

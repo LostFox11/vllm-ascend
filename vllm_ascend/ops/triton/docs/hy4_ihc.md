@@ -12,11 +12,9 @@
   scale_pre + bias_pre) + epsilon` and `post = magnitude * sigmoid((mix_post *
   inverse_rms) * scale_post + bias_post) + epsilon`. Reduce `pre * hidden` in
   FP32, cast once to BF16, and form the residual path in FP32 before its final
-  cast. First-iHC reads precomputed gates by token ID.
-- **Algorithm flow**: `first_ihc_pre` reads a prepacked gate row and reduces the
-  weighted embeddings; `first_ihc_post` broadcasts a strided residual into the
-  iHC channels; `fused_ihc_pre_tail` computes gate logits, keeps the native
-  sigmoid and channel sum, and returns reduced states plus post gates;
+  cast.
+- **Algorithm flow**: `fused_ihc_pre_tail` computes gate logits, keeps the
+  native sigmoid and channel sum, and returns reduced states plus post gates;
   `precise_row_mean` retains single-row CANN reduction order for selected rows
   and uses cached worker streams for strided inputs. Model dispatch keeps
   ineligible paths on their established upstream implementation.
@@ -26,8 +24,6 @@
 ## Parameters
 
 ```python
-first_ihc_pre(embedding, token_ids, gates)
-first_ihc_post(hidden, embedding, post)
 fused_ihc_pre_tail(hidden, mixes, inverse_rms, scales, bias, magnitude, epsilon)
 decode_mean_workers(device_index)
 precise_row_mean(squares, means, rows, workers)
@@ -38,14 +34,6 @@ All tensors are on the selected NPU and use the same device.
 
 | Wrapper / parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| first_ihc_pre.embedding | Input | Token embeddings [T,D] | BF16 | Contiguous |
-| first_ihc_pre.token_ids | Input | IDs [T]; invalid IDs use the final zero gate row | INT32/INT64 | Contiguous |
-| first_ihc_pre.gates | Input | Precomputed gate table [vocabulary+1,2C], last row zero | FP32 | Contiguous |
-| first_ihc_pre returns | Output | Reduced [T,D], post gates [T,C] | BF16, FP32 | New contiguous storage |
-| first_ihc_post.hidden | Input | Residual contribution [T,D] | BF16 | Positive row/column strides |
-| first_ihc_post.embedding | Input | Original embedding [T,D] | BF16 | Contiguous |
-| first_ihc_post.post | Input | Per-channel gates [T,C] | FP32 | Contiguous |
-| first_ihc_post returns | Output | Broadcast residual [T,C,D] | BF16 | New contiguous storage |
 | fused_ihc_pre_tail.hidden | Input | Channel states [T,4,3072] | BF16 | Contiguous |
 | fused_ihc_pre_tail.mixes | Input | Gate projection [T,8] or wider row containing the first eight gates | FP32 | Positive row/column strides |
 | fused_ihc_pre_tail.inverse_rms | Input | Per-token inverse norm [T,1] | FP32 | Contiguous |
@@ -62,7 +50,6 @@ All tensors are on the selected NPU and use the same device.
 ## Constraints
 
 Model shapes are `C=4` and `D=3072`. iHC launches require positive `T`.
-First-iHC uses a prepacked zero gate row for invalid or remote token IDs.
 Reads do not mutate embeddings, states, gates or routing outputs. Mean
 preparation changes only selected rows; when `means` is `None`, unselected rows
 are unspecified. The cached mean streams are process/device-local and require
@@ -77,13 +64,9 @@ layout eligibility checks; the wrappers do not repeat them on every decode step.
 
 | Kernel family | Remaining compile inputs | Runtime variability |
 | --- | --- | --- |
-| First-iHC pre | Vocabulary extent, width/channels, full/tail variant, tile=1024, rows=4; FP fusion disabled | Token count is not specialized |
-| First-iHC post | Width/channels, hidden strides and full/tail variant; tile=1024, rows=4; FP fusion disabled | Token count is not specialized |
 | Decode iHC gate | Channels, mix strides, block=128; FP fusion disabled | Token count is not specialized |
 | Decode iHC weighted | Width/channels, magnitude/epsilon, blocks=128/1024; FP fusion disabled | Token count changes the grid |
 
-First-iHC token counts are runtime scalars with `do_not_specialize`; a derived
-`HAS_TAIL` constexpr keeps the full-tile branch free of row-mask comparisons.
 Pointer dtype/alignment, constexpr values and compiler options can still create
 variants. The means helpers use `torch.mean` and stream ordering, not a Triton
 JIT specialization. Dummy/capture and runtime use the same public wrappers.
@@ -103,10 +86,9 @@ Compiler/execution errors propagate without catch-all fallbacks.
 
 CPU host tests live in
 [`tests/ut/ops/triton/hy_v4_flash/test_ihc.py`](../../../../tests/ut/ops/triton/hy_v4_flash/test_ihc.py).
-They mock JIT launches and exercise output ownership, native sigmoid/sum
-boundaries, precise-row updates and stream reuse. NPU cases invoke the
-production wrappers against independent CPU references, including strided
-inputs, invalid token IDs and graph replay.
+They mock JIT launches and exercise native sigmoid/sum boundaries, precise-row
+updates and stream reuse. NPU cases invoke the production wrappers against
+independent CPU references, including strided inputs and graph replay.
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/ops/triton/hy_v4_flash/test_ihc.py

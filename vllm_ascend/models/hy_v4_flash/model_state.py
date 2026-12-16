@@ -95,7 +95,6 @@ class Hy4PrefillRopeState:
 class FlashModelState(TargetModelState):
     model: Any
     rope_state: Any
-    _prefill_vocab_embedding: Any
     _graph_hashes: Any
 
     def __init__(self, vllm_config, model, encoder_cache, device):
@@ -115,24 +114,6 @@ class FlashModelState(TargetModelState):
             and self.mm_pruner is None
         ):
             self.rope_state = Hy4PrefillRopeState(self.rope_state)
-        self._prefill_vocab_embedding = None
-        if self._use_prefill_fusions and self._flash_model.start_layer == 0 and not self.supports_mm_inputs:
-            embedding = self._flash_model.embed_tokens
-            if (
-                self.prompt_embeds_state is None
-                and self.mm_pruner is None
-                and not self._flash_model.uses_dfly
-                and getattr(embedding, "sharded_lookup", None) is not None
-                and embedding.sharded_lookup.shard_parameters(embedding) is not None
-            ):
-                self._prefill_vocab_embedding = embedding
-            first_layer = self._flash_model.layers[0]
-            first_engram = 1 in (self._flash_model.config.engram_layer_ids or ())
-            if self._prefill_vocab_embedding is not None and not first_layer.sequence_parallel and not first_engram:
-                first_layer.hc_attn_layer.configure_prefill_broadcast(
-                    embedding,
-                    vllm_config.scheduler_config.max_num_batched_tokens,
-                )
         self._defer_hc_head = (
             self._use_prefill_fusions
             and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
@@ -147,26 +128,6 @@ class FlashModelState(TargetModelState):
 
     def _prepare_prefill_inputs(self, input_batch: "AscendInputBatch", req_states):
         inputs = super().prepare_inputs(input_batch, req_states)
-        embedding = self._prefill_vocab_embedding
-        if (
-            embedding is not None
-            and not self.supports_mm_inputs
-            and not input_batch.is_dummy
-            and not self.kvpp_is_dummy_run
-            and self.num_new_sampled_tokens_per_step == 1
-            and input_batch.num_reqs == input_batch.num_reqs_after_padding
-            and input_batch.num_tokens == input_batch.num_tokens_after_padding
-            and self.vllm_config.parallel_config.decode_context_parallel_size == 1
-            and (input_batch.num_computed_prefill_tokens_np < input_batch.prefill_len_np).all()
-            and (
-                input_batch.num_computed_prefill_tokens_np + input_batch.num_scheduled_tokens
-                <= input_batch.prefill_len_np
-            ).all()
-        ):
-            # Reuse the embedding's standard rank-local lookup. This runs in
-            # ModelState.prepare_inputs after the common token preparation.
-            inputs["inputs_embeds"] = embedding(input_batch.input_ids)
-            inputs["first_ihc_vocab"] = True
         worker = self.prompt_logprobs_worker
         if (
             self._defer_hc_head

@@ -53,27 +53,6 @@ def test_ihc_decode_fusions_match_fp32_rounding_reference(tokens):
     assert torch.equal(hidden_npu.cpu(), hidden)
 
 
-@pytest.mark.parametrize("tokens", [1, 5, 48, 96, 4096])
-@torch.inference_mode()
-def test_first_ihc_handles_padding_tokens_and_strided_hidden(tokens):
-    torch.manual_seed(1024)
-    embedding = torch.randn(tokens, 3072).bfloat16()
-    ids = torch.tensor([-1, 0, 120831, 120832, 120833])[torch.arange(tokens) % 5]
-    gates = torch.randn(120833, 8)
-    gates[-1].zero_()
-    mapped = ids.masked_fill((ids < 0) | (ids >= 120832), 120832)
-    reduced, post = ihc.first_ihc_pre(embedding.npu(), ids.npu(), gates.npu())
-    expected = torch.zeros_like(embedding, dtype=torch.float32)
-    for channel in range(4):
-        expected += embedding.float() * gates[mapped, channel, None]
-    _check(reduced, expected.bfloat16())
-    assert torch.equal(post.cpu(), gates[mapped, 4:])
-    hidden = torch.randn(tokens, 6144, device="npu", dtype=torch.bfloat16)[:, ::2]
-    output = ihc.first_ihc_post(hidden, embedding.npu(), post)
-    golden = embedding.float()[:, None] + hidden.cpu().float()[:, None] * gates[mapped, 4:, None]
-    _check(output, golden.bfloat16())
-
-
 @pytest.mark.parametrize(
     "rows,contiguous", [(8, True), (16, True), (32, True), (48, True), (96, True), (192, True), (192, False)]
 )
