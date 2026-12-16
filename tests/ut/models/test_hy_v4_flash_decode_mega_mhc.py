@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """MegaMHC eligibility, graph-constant lifetime and numerical contracts."""
 
+import sys
 from importlib.util import find_spec
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -106,3 +107,35 @@ def test_mega_mhc_identity_buffer_is_shared_across_capture_layers():
     assert layer._mega_mhc_identity is other_layer._mega_mhc_identity
     assert layer._mega_mhc_identity.shape == (64, 4, 4)
     assert not hasattr(non_mega_layer, "_mega_mhc_identity")
+
+
+def test_mega_mhc_post_gate_keeps_hy4_ihc_epsilon(monkeypatch):
+    tokens, channels, width = 2, 4, 3
+    hidden = torch.zeros(tokens, width)
+    residual = torch.zeros(tokens, channels, width)
+    raw_post_gate = torch.full((tokens, channels, 1), 0.5)
+    eps = 1e-6
+    identity = torch.eye(4, dtype=torch.float32).expand(tokens, -1, -1).contiguous()
+    ops = ModuleType("cann_ops_transformer.ops")
+
+    def mega_mhc(*args, **kwargs):
+        assert kwargs["hc_pre_eps"] == eps
+        assert kwargs["comb_res_mix"].data_ptr() == identity.data_ptr()
+        assert kwargs["comb_res_mix"].shape == (tokens, 4, 4)
+        return residual, raw_post_gate.clone(), None, None, hidden, None, None
+
+    monkeypatch.setattr(ops, "mega_mhc", mega_mhc, raising=False)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
+    layer = object.__new__(model.AscendHYV4FlashDecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer._mega_mhc_identity = identity
+    pre = SimpleNamespace(layernorm_epsilon=1e-5, hc_eps=eps, magnitude=2.0)
+    norm = SimpleNamespace(variance_epsilon=1e-5)
+
+    result, gates, result_residual = layer._mega_mhc_boundary(
+        hidden, residual, raw_post_gate.squeeze(-1), (), pre, norm
+    )
+
+    assert result is hidden
+    assert result_residual is residual
+    torch.testing.assert_close(gates, raw_post_gate.squeeze(-1) + eps, rtol=0, atol=0)

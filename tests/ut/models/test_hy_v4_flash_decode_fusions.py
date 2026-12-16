@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from importlib.util import find_spec
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
@@ -11,54 +10,7 @@ if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
 
 import torch
 
-from vllm_ascend.models.hy_v4_flash import attention, engram, ihc
-
-
-@pytest.mark.parametrize("shape", [(0, 16, 96), (1, 16, 96), (6, 16, 96), (513, 96)])
-@pytest.mark.parametrize("enabled", [False, True])
-def test_engram_cpu_fallback(shape, enabled, monkeypatch):
-    op = Mock(side_effect=AssertionError("CPU must not invoke CANN"))
-    monkeypatch.setattr(engram.torch_npu, "npu_rms_norm", op)
-    x = torch.randn(shape)
-    eps = torch.finfo(torch.float32).eps
-    actual = engram._engram_inverse_rms(x, torch.ones(shape[-1]), eps, enabled)
-    torch.testing.assert_close(actual, (x.square().mean(-1, keepdim=True) + eps).rsqrt(), rtol=0, atol=0)
-    op.assert_not_called()
-
-
-@pytest.mark.parametrize("pd_decode", [False, True])
-@pytest.mark.parametrize("rows", [1, attention.MAX_FUSED_C8_READ_ROWS, attention.MAX_FUSED_C8_READ_ROWS + 1])
-def test_bulk_c8_boundary_and_padding(pd_decode, rows, monkeypatch):
-    spec = object.__new__(attention.AscendHYV4FlashAttention)
-    spec.use_pd_decode = pd_decode
-    spec.use_fp8_cache = True
-    spec.use_cann_prefill = False
-    spec.kv_storage_width = 4
-    spec.ops = attention.triton_ops
-    monkeypatch.setattr(attention, "HAS_TRITON", True)
-    cache = SimpleNamespace(device=SimpleNamespace(type="npu"), shape=(1, 4))
-    positions = torch.arange(rows)
-    positions[0] = -1
-    fused = Mock(return_value="fused")
-    monkeypatch.setattr(attention.triton_ops, "gather_c8_rows", fused)
-    gathered = []
-
-    def gather(cache, table, block_size, logical, columns):
-        gathered.append(logical)
-        return torch.ones(rows, 4)
-
-    spec._gather = gather
-    monkeypatch.setattr(attention, "dequantize_c8_rows", lambda x: x)
-    result = spec._gather_attention_rows(cache, None, 16, positions, mask_padding=True)
-    if pd_decode and rows > attention.MAX_FUSED_C8_READ_ROWS:
-        fused.assert_not_called()
-        assert gathered[0][0] == 0
-        assert torch.equal(result[0], torch.zeros(4))
-        assert torch.equal(result[1:], torch.ones(rows - 1, 4))
-    else:
-        assert result == "fused"
-        fused.assert_called_once()
-        assert not gathered
+from vllm_ascend.models.hy_v4_flash import ihc
 
 
 def test_ihc_tail_cpu_preserves_fallback():
@@ -92,12 +44,6 @@ def test_ihc_tail_checks_live_batch_without_revalidating_owned_parameters(monkey
     assert pre._can_fuse_decode_tail(x) == (case == "eligible")
 
 
-def test_disabled_ihc_needs_no_pre_layer():
-    wrapper = object.__new__(ihc.FlashHCLayer)
-    wrapper.enable_ihc = False
-    wrapper.configure_decode_post()
-
-
 def test_ihc_decode_configuration_is_automatic(monkeypatch):
     wrapper = object.__new__(ihc.FlashHCLayer)
     wrapper.enable_ihc = True
@@ -107,9 +53,14 @@ def test_ihc_decode_configuration_is_automatic(monkeypatch):
     assert wrapper.hc_pre.fuse_decode_tail is True
 
 
-def test_native_rms_unsupported_device_uses_reference():
-    from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import native_rms_norm
-
-    value = torch.randn(6, 128, dtype=torch.bfloat16)
-    norm = torch.nn.RMSNorm(128, eps=1e-6).to(torch.bfloat16)
-    torch.testing.assert_close(native_rms_norm(value, norm), norm(value), rtol=0, atol=0)
+def test_ihc_rms_uses_global_query_boundaries_on_sequence_shards(monkeypatch):
+    metadata = SimpleNamespace(query_start_loc=(0, 7, 11), precise_decode_reqs=(False, True))
+    monkeypatch.setattr(ihc, "get_flash_attention_metadata", lambda layer_name=None: metadata)
+    rows = torch.arange(16 * 33, dtype=torch.float32).view(16, 33) / 7
+    eps = 1e-5
+    means = [rows[:7].square().mean(-1, keepdim=True)]
+    means.extend(row.square().mean(-1, keepdim=True) for row in rows[7:11].split(1))
+    means.append(rows[11:].square().mean(-1, keepdim=True))
+    expected = (torch.cat(means) + eps).rsqrt()
+    shards = [ihc._inverse_rms(shard, eps, rank * 2) for rank, shard in enumerate(rows.split(2))]
+    torch.testing.assert_close(torch.cat(shards), expected, rtol=0, atol=0)

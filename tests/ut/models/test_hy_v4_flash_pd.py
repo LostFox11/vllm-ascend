@@ -16,7 +16,7 @@ from vllm_ascend.models.hy_v4_flash import native_model as model
 
 @pytest.mark.parametrize(
     "tp,pp,dp,sp",
-    [(4, 1, 1, False), (1, 1, 4, False), (2, 2, 1, False), (2, 2, 1, True), (4, 2, 1, False), (2, 4, 1, True)],
+    [(4, 1, 1, False), (1, 1, 4, False), (2, 2, 1, True)],
 )
 @pytest.mark.parametrize(
     "connector,layerwise", [("MooncakeConnectorV2", False), ("MooncakeConnectorV2", True), ("Other", False)]

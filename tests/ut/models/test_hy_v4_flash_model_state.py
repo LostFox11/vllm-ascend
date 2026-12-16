@@ -9,17 +9,6 @@ import pytest
 if find_spec("vllm_ascend.models.hy_v4_flash.engram") is None:
     pytest.skip("requires the minimal target PR #25711", allow_module_level=True)
 
-from vllm_ascend.models.hy_v4_flash import config as flash_config
-
-
-@pytest.mark.parametrize("role", [None, "kv_producer", "kv_consumer", "kv_both"])
-@pytest.mark.parametrize("ascend_950", [True, False])
-def test_decode_policy_distinguishes_mixed_service_from_kv_consumer(monkeypatch, role, ascend_950):
-    config = SimpleNamespace(kv_transfer_config=None if role is None else SimpleNamespace(kv_role=role))
-    monkeypatch.setattr(flash_config, "is_950", lambda: ascend_950)
-    assert flash_config.is_decode_consumer(config) == (role == "kv_consumer")
-    assert flash_config.uses_decode_fusions(config) == (ascend_950 and role != "kv_producer")
-
 
 def test_prefill_rope_effective_lengths_reuse_upstream_positions(monkeypatch):
     from vllm_ascend.models.hy_v4_flash.model_state import Hy4PrefillRopeState

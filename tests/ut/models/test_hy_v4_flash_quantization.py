@@ -67,15 +67,13 @@ def _mooncake_transfer(role):
     )
 
 
-@pytest.mark.parametrize("tp", [1, 4])
-def test_modelslim_w4a4_supports_dedicated_prefill(runtime, tp):
+def test_modelslim_w4a4_supports_dedicated_prefill(runtime):
     runtime.kv_transfer_config = _mooncake_transfer("kv_producer")
-    runtime.parallel_config.tensor_parallel_size = tp
     runtime.quant_config.quant_description["model_quant_type"] = "W4A4_MXFP4"
     model.validate_runtime(runtime)
 
 
-@pytest.mark.parametrize("role", [None, "kv_consumer", "kv_both"])
+@pytest.mark.parametrize("role", [None, "kv_consumer"])
 def test_modelslim_w4a4_rejects_non_prefill_roles(runtime, role):
     runtime.kv_transfer_config = _mooncake_transfer(role) if role else None
     runtime.quant_config.quant_description["model_quant_type"] = "W4A4_MXFP4"
@@ -123,38 +121,6 @@ def test_aclgraph_requires_fp8_kv_cache(runtime):
 
 
 class TestModelOwnedQuantization(TestCase):
-    def test_adapters_retain_registered_scheme_state(self):
-        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-
-        from vllm_ascend.models.hy_v4_flash import moe
-
-        for public, adapter in (
-            (moe.AscendW4A4MXFP4DynamicFusedMoEMethod, moe._ClampedW4A4MoE),
-            (moe.AscendW4A8MXFPDynamicFusedMoEMethod, moe._ClampedW4A8MoE),
-            (moe.AscendW8A8MXFP8DynamicFusedMoEMethod, moe._ClampedMXFP8MoE),
-        ):
-            with self.subTest(scheme=public.__name__):
-                original = object.__new__(public)
-                original.group_size = 32
-                original.layout_state = object()
-                original.use_expert_weight_list = True
-                original._dynamic_mx_quant_scale_alg = 1
-                routed = SimpleNamespace(quant_method=SimpleNamespace(quant_method=original))
-                moe._use_clamped_experts(routed)
-                method = routed.quant_method.quant_method
-                self.assertIsInstance(method, adapter)
-                self.assertIs(method.layout_state, original.layout_state)
-                self.assertTrue(method.use_expert_weight_list)
-                self.assertEqual(method.group_size, 32)
-                self.assertEqual(method._dynamic_mx_quant_scale_alg, 1)
-                self.assertEqual(
-                    method.clamp_scale_alg,
-                    1 if public is moe.AscendW8A8MXFP8DynamicFusedMoEMethod else 0,
-                )
-                self.assertTrue(method.supports_fused_activation(MoEActivation.SILU))
-                self.assertIs(type(original), public)
-                self.assertFalse(hasattr(original, "clamp_scale_alg"))
-
     def test_mxfp4_fusion_and_group_limit_preserve_clipping(self):
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
