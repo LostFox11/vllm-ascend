@@ -1310,9 +1310,29 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     def select_request(request, start, stop, table, visible):
         ratio = layer.indexer.ratio
         budget = layer.indexer.budget
-        pool = _read_decode_pool(layer, cache, table, block_size, seq_lens[request], positions.ndim)
+        # BF16 pages already contain the same authoritative pooled keys. Keep
+        # one B1 scorer per request, including the original length convention.
+        paged_bf16 = (
+            use_paged_pool
+            and isinstance(layer.decode_index_pages, torch.Tensor)
+            and page_scales is None
+            and layer.decode_index_pages.dtype == torch.bfloat16
+        )
+        pool = (
+            layer.decode_index_pages
+            if paged_bf16
+            else _read_decode_pool(layer, cache, table, block_size, seq_lens[request], positions.ndim)
+        )
+        page_options = {"block_table": table} if paged_bf16 else {}
         selected = _score_decode_pool(
-            layer, index_query[start:stop], index_weight[start:stop], pool, visible, geometry=geometry, request=request
+            layer,
+            index_query[start:stop],
+            index_weight[start:stop],
+            pool,
+            visible,
+            geometry=geometry,
+            request=request,
+            **page_options,
         )
         candidate_key = ("dense_candidates", selected.shape[-1])
         dense = geometry.get(candidate_key)
@@ -1525,7 +1545,7 @@ def _read_decode_pool(layer, cache, table, block_size, seq_len, position_ndim, *
     return layer.indexer.encode_keys(raw, key_pos, full_graph=full_graph)
 
 
-def _score_decode_pool(layer, query, weights, pool, visible, *, geometry=None, request=None):
+def _score_decode_pool(layer, query, weights, pool, visible, *, geometry=None, request=None, block_table=None):
     ratio = layer.indexer.ratio
     budget = layer.indexer.budget
     # The contiguous BF16 CANN adapter uses fixed IndexPool metadata.
@@ -1533,14 +1553,24 @@ def _score_decode_pool(layer, query, weights, pool, visible, *, geometry=None, r
         return sparse_candidates(query.float(), weights.float(), pool.float(), visible, ratio, budget)
 
     selection_state = None
+    paged = block_table is not None
+    pool_rows = layer.max_model_len // ratio if paged else pool.shape[0]
     if geometry is not None:
-        selection_key = ("indexpool_selection", request, query.shape[0], pool.shape[0])
+        selection_key = ("indexpool_selection", request, query.shape[0], pool_rows, paged)
         selection_state = geometry.get(selection_key)
         if selection_state is None:
-            selection_state = prepare_indexpool_selection(visible, query.shape[0], pool.shape[0])
+            prepare_options = {"paged": True} if paged else {}
+            selection_state = prepare_indexpool_selection(visible, query.shape[0], pool_rows, **prepare_options)
             geometry[selection_key] = selection_state
+    page_options = {"block_table": block_table, "max_groups": pool_rows} if paged else {}
     return native_indexpool_select(
-        query, weights, pool, visible, selection_state, fuse_postprocess=getattr(layer, "decode_data_fusions", False)
+        query,
+        weights,
+        pool,
+        visible,
+        selection_state,
+        fuse_postprocess=getattr(layer, "decode_data_fusions", False),
+        **page_options,
     )
 
 

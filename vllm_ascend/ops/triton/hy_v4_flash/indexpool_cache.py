@@ -7,6 +7,7 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM, RATIO
 from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import cache_slots
 from vllm_ascend.ops.triton.hy_v4_flash.encode_indexpool_fp8 import _store_c8_rows
@@ -37,6 +38,8 @@ def pool_key_addresses(
 
 
 _GROUPS_PER_PROGRAM = 16
+_READ_GROUPS_PER_PROGRAM = 64
+_MIN_TILED_READ_GROUPS = 1024
 
 
 @triton.jit(do_not_specialize=["first_group", "num_groups"])
@@ -87,7 +90,12 @@ def copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, *, 
     # The rounded E4M3 values have power-of-two row scales and fit exactly in BF16.
     cache = cache.view(torch.bfloat16)
     pages, scales = c8_pages if c8_pages is not None else (None, None)
-    _copy_pool_keys[(triton.cdiv(keys.shape[0], _GROUPS_PER_PROGRAM),)](
+    groups_per_program = _GROUPS_PER_PROGRAM
+    # Larger read tiles reduce long-pool scheduling overhead without changing
+    # values or page-write ordering. Keep small reads and other devices unchanged.
+    if not write and keys.shape[0] >= _MIN_TILED_READ_GROUPS and is_950():
+        groups_per_program = _READ_GROUPS_PER_PROGRAM
+    _copy_pool_keys[(triton.cdiv(keys.shape[0], groups_per_program),)](
         cache,
         block_table,
         keys,
@@ -101,7 +109,7 @@ def copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, *, 
         ratio,
         INDEX_DIM // ratio,
         INDEX_DIM,
-        _GROUPS_PER_PROGRAM,
+        groups_per_program,
         write,
         isinstance(first_group, torch.Tensor),
         end_group is not None,
