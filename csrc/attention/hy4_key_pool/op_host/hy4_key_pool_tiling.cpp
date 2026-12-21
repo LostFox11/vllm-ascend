@@ -1,10 +1,18 @@
-// Copyright (c) 2026 Huawei Technologies Co., Ltd.
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
 // Adapted from vllm-ascend c47d861a, attention/key_pool.
 
-
 /*!
- * \file key_pool_tiling.cpp
- * \file key_pool_tiling.cpp
+ * \file key_pool_norm_tiling.cpp
+ * \file key_pool_norm_tiling.cpp
  * \brief
  */
 
@@ -20,93 +28,95 @@
 using namespace ge;
 using namespace AscendC;
 namespace optiling {
-void KeyPoolTiling::ConvertRequiredParams(gert::TilingContext& context, KeyPoolContext& key_poolContext)
+void KeyPoolNormTiling::ConvertRequiredParams(gert::TilingContext& context, KeyPoolNormContext& key_pool_normContext)
 {
-    key_poolContext.hidden_states.desc = context.GetRequiredInputDesc(HIDDEN_STATES_INPUT_INDEX);
-    key_poolContext.hidden_states.shape = context.GetRequiredInputShape(HIDDEN_STATES_INPUT_INDEX);
-    key_poolContext.wk.desc = context.GetRequiredInputDesc(WK_INPUT_INDEX);
-    key_poolContext.wk.shape = context.GetRequiredInputShape(WK_INPUT_INDEX);
-    key_poolContext.gate_weight.desc = context.GetRequiredInputDesc(GATE_WEIGHT_INPUT_INDEX);
-    key_poolContext.gate_weight.shape = context.GetRequiredInputShape(GATE_WEIGHT_INPUT_INDEX);
-    key_poolContext.ape.desc = context.GetRequiredInputDesc(APE_INPUT_INDEX);
-    key_poolContext.ape.shape = context.GetRequiredInputShape(APE_INPUT_INDEX);
-    key_poolContext.stateCache.desc = context.GetOptionalInputDesc(STATE_CACHE_INPUT_INDEX);
-    key_poolContext.stateCache.shape = context.GetOptionalInputShape(STATE_CACHE_INPUT_INDEX);
+    key_pool_normContext.hidden_states.desc = context.GetRequiredInputDesc(HIDDEN_STATES_INPUT_INDEX);
+    key_pool_normContext.hidden_states.shape = context.GetRequiredInputShape(HIDDEN_STATES_INPUT_INDEX);
+    key_pool_normContext.wk.desc = context.GetRequiredInputDesc(WK_INPUT_INDEX);
+    key_pool_normContext.wk.shape = context.GetRequiredInputShape(WK_INPUT_INDEX);
+    key_pool_normContext.gate_weight.desc = context.GetRequiredInputDesc(GATE_WEIGHT_INPUT_INDEX);
+    key_pool_normContext.gate_weight.shape = context.GetRequiredInputShape(GATE_WEIGHT_INPUT_INDEX);
+    key_pool_normContext.ape.desc = context.GetRequiredInputDesc(APE_INPUT_INDEX);
+    key_pool_normContext.ape.shape = context.GetRequiredInputShape(APE_INPUT_INDEX);
+    key_pool_normContext.stateCache.desc = context.GetOptionalInputDesc(STATE_CACHE_INPUT_INDEX);
+    key_pool_normContext.stateCache.shape = context.GetOptionalInputShape(STATE_CACHE_INPUT_INDEX);
 
-    key_poolContext.pooledKey.desc = context.GetOutputDesc(POOLED_KEY_OUTPUT_INDEX);
-    key_poolContext.pooledKey.shape = context.GetOutputShape(POOLED_KEY_OUTPUT_INDEX);
+    key_pool_normContext.pooledKey.desc = context.GetOutputDesc(POOLED_KEY_OUTPUT_INDEX);
+    key_pool_normContext.pooledKey.shape = context.GetOutputShape(POOLED_KEY_OUTPUT_INDEX);
 
-    key_poolContext.dtype = key_poolContext.hidden_states.desc->GetDataType();
-    auto hiddenStatesDimNum = key_poolContext.hidden_states.shape->GetStorageShape().GetDimNum();
-    if (hiddenStatesDimNum == KEY_POOL_DIM_NUM_3) {
-        key_poolContext.layout = LayoutType::LAYOUT_BSH;
-    } else if (hiddenStatesDimNum == KEY_POOL_DIM_NUM_2) {
-        key_poolContext.layout = LayoutType::LAYOUT_TH;
+    key_pool_normContext.dtype = key_pool_normContext.hidden_states.desc->GetDataType();
+    auto hiddenStatesDimNum = key_pool_normContext.hidden_states.shape->GetStorageShape().GetDimNum();
+    if (hiddenStatesDimNum == KEY_POOL_NORM_DIM_NUM_3) {
+        key_pool_normContext.layout = LayoutType::LAYOUT_BSH;
+    } else if (hiddenStatesDimNum == KEY_POOL_NORM_DIM_NUM_2) {
+        key_pool_normContext.layout = LayoutType::LAYOUT_TH;
     }
 }
 
-void KeyPoolTiling::ConvertOptionalParams(gert::TilingContext& context, KeyPoolContext& key_poolContext)
+void KeyPoolNormTiling::ConvertOptionalParams(gert::TilingContext& context, KeyPoolNormContext& key_pool_normContext)
 {
-    key_poolContext.cacheBlockTable.desc = context.GetOptionalInputDesc(CACHE_BLOCK_TABLE_INPUT_INDEX);
-    key_poolContext.cacheBlockTable.shape = context.GetOptionalInputShape(CACHE_BLOCK_TABLE_INPUT_INDEX);
-    key_poolContext.startPos.desc = context.GetOptionalInputDesc(START_POS_INPUT_INDEX);
-    key_poolContext.startPos.shape = context.GetOptionalInputShape(START_POS_INPUT_INDEX);
-    key_poolContext.cos.desc = context.GetOptionalInputDesc(COS_INPUT_INDEX);
-    key_poolContext.cos.shape = context.GetOptionalInputShape(COS_INPUT_INDEX);
-    key_poolContext.sin.desc = context.GetOptionalInputDesc(SIN_INPUT_INDEX);
-    key_poolContext.sin.shape = context.GetOptionalInputShape(SIN_INPUT_INDEX);
-    key_poolContext.seqLens.desc = context.GetOptionalInputDesc(CU_SEQLENS_INPUT_INDEX);
-    key_poolContext.seqLens.shape = context.GetOptionalInputShape(CU_SEQLENS_INPUT_INDEX);
+    key_pool_normContext.cacheBlockTable.desc = context.GetOptionalInputDesc(CACHE_BLOCK_TABLE_INPUT_INDEX);
+    key_pool_normContext.cacheBlockTable.shape = context.GetOptionalInputShape(CACHE_BLOCK_TABLE_INPUT_INDEX);
+    key_pool_normContext.startPos.desc = context.GetOptionalInputDesc(START_POS_INPUT_INDEX);
+    key_pool_normContext.startPos.shape = context.GetOptionalInputShape(START_POS_INPUT_INDEX);
+    key_pool_normContext.cos.desc = context.GetOptionalInputDesc(COS_INPUT_INDEX);
+    key_pool_normContext.cos.shape = context.GetOptionalInputShape(COS_INPUT_INDEX);
+    key_pool_normContext.sin.desc = context.GetOptionalInputDesc(SIN_INPUT_INDEX);
+    key_pool_normContext.sin.shape = context.GetOptionalInputShape(SIN_INPUT_INDEX);
+    key_pool_normContext.seqLens.desc = context.GetOptionalInputDesc(CU_SEQLENS_INPUT_INDEX);
+    key_pool_normContext.seqLens.shape = context.GetOptionalInputShape(CU_SEQLENS_INPUT_INDEX);
 }
 
-ge::graphStatus KeyPoolTiling::ConvertContext(gert::TilingContext& context, KeyPoolContext& key_poolContext)
+ge::graphStatus KeyPoolNormTiling::ConvertContext(gert::TilingContext& context,
+                                                  KeyPoolNormContext& key_pool_normContext)
 {
     if (context.GetNodeName() == nullptr) {
-        OP_LOGE("KeyPool", "opName got from TilingContext is nullptr");
+        OP_LOGE("KeyPoolNorm", "opName got from TilingContext is nullptr");
         return ge::GRAPH_FAILED;
     }
 
     OP_LOGI("Getting Context");
 
-    key_poolContext.opName = context.GetNodeName();
-    key_poolContext.opType = context.GetNodeType();
-    key_poolContext.platformInfo = context.GetPlatformInfo();
-    ConvertRequiredParams(context, key_poolContext);
-    ConvertOptionalParams(context, key_poolContext);
+    key_pool_normContext.opName = context.GetNodeName();
+    key_pool_normContext.opType = context.GetNodeType();
+    key_pool_normContext.platformInfo = context.GetPlatformInfo();
+    ConvertRequiredParams(context, key_pool_normContext);
+    ConvertOptionalParams(context, key_pool_normContext);
 
     auto attrs = context.GetAttrs();
     OP_CHECK_IF(attrs == nullptr, OP_LOGE(context.GetNodeName(), "attrs got from ge is nullptr"),
                 return ge::GRAPH_FAILED);
-    key_poolContext.cmpRatio = attrs->GetAttrPointer<int>(CMP_RATIO_ATTR_INDEX);
-    key_poolContext.normEps = attrs->GetAttrPointer<float>(NORM_EPS_ATTR_INDEX);
-    key_poolContext.rotaryMode = attrs->GetAttrPointer<int64_t>(ROTARY_MODE_ATTR_INDEX);
-    key_poolContext.stateCacheStrideDim0 = attrs->GetAttrPointer<int>(STATE_CACHE_STRIDE_DIM0_ATTR_INDEX);
+    key_pool_normContext.cmpRatio = attrs->GetAttrPointer<int>(CMP_RATIO_ATTR_INDEX);
+    key_pool_normContext.normEps = attrs->GetAttrPointer<float>(NORM_EPS_ATTR_INDEX);
+    key_pool_normContext.rotaryMode = attrs->GetAttrPointer<int64_t>(ROTARY_MODE_ATTR_INDEX);
+    key_pool_normContext.stateCacheStrideDim0 = attrs->GetAttrPointer<int>(STATE_CACHE_STRIDE_DIM0_ATTR_INDEX);
 
-    OP_CHECK_IF(key_poolContext.rotaryMode == nullptr, OP_LOGE(context.GetNodeName(), "attr rotaryMode is nullptr"),
-                return ge::GRAPH_FAILED);
-    OP_CHECK_IF(*key_poolContext.rotaryMode != 0 && *key_poolContext.rotaryMode != 1,
-                OP_LOGE(context.GetNodeName(), "rotaryMode must be 0 or 1, but got %ld", *key_poolContext.rotaryMode),
-                return ge::GRAPH_FAILED);
-    OP_CHECK_IF(key_poolContext.cos.desc != nullptr || key_poolContext.sin.desc != nullptr,
+    OP_CHECK_IF(key_pool_normContext.rotaryMode == nullptr,
+                OP_LOGE(context.GetNodeName(), "attr rotaryMode is nullptr"), return ge::GRAPH_FAILED);
+    OP_CHECK_IF(
+        *key_pool_normContext.rotaryMode != 0 && *key_pool_normContext.rotaryMode != 1,
+        OP_LOGE(context.GetNodeName(), "rotaryMode must be 0 or 1, but got %ld", *key_pool_normContext.rotaryMode),
+        return ge::GRAPH_FAILED);
+    OP_CHECK_IF(key_pool_normContext.cos.desc != nullptr || key_pool_normContext.sin.desc != nullptr,
                 OP_LOGE(context.GetNodeName(), "cos and sin must be nullptr; RoPE is not supported"),
                 return ge::GRAPH_FAILED);
-    key_poolContext.batchConsistency = context.GetDeterministicLevel();
+    key_pool_normContext.batchConsistency = context.GetDeterministicLevel();
     OP_LOGD(context.GetNodeName(), "deterministic_level=%d", context.GetDeterministicLevel());
     OP_CHECK_IF(context.GetWorkspaceSizes(1) == nullptr,
                 OPS_REPORT_VECTOR_INNER_ERR(context.GetNodeName(), "workSpaceSize got from ge is nullptr"),
                 return ge::GRAPH_FAILED);
-    key_poolContext.workSpaces = context.GetWorkspaceSizes(1);
+    key_pool_normContext.workSpaces = context.GetWorkspaceSizes(1);
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::GetNpuInfo()
+ge::graphStatus KeyPoolNormTiling::GetNpuInfo()
 {
     OP_CHECK_IF(context_->platformInfo == nullptr,
                 OPS_REPORT_VECTOR_INNER_ERR(context_->opName, "GetPlatformInfo is nullptr."), return ge::GRAPH_FAILED);
 
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context_->platformInfo);
     OP_CHECK_IF(ascendcPlatform.GetCurNpuArch() != NpuArch::DAV_3510,
-                OP_LOGE(context_->opName, "KeyPool requires Ascend 950"), return ge::GRAPH_FAILED);
+                OP_LOGE(context_->opName, "KeyPoolNorm requires Ascend 950"), return ge::GRAPH_FAILED);
     libapiSize_ = ascendcPlatform.GetLibApiWorkSpaceSize();
     aicNum_ = ascendcPlatform.GetCoreNumAic();
     OP_CHECK_IF(aicNum_ == 0 || ascendcPlatform.GetCoreNumAiv() == 0,
@@ -115,24 +125,24 @@ ge::graphStatus KeyPoolTiling::GetNpuInfo()
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::SetBaseInfo()
+ge::graphStatus KeyPoolNormTiling::SetBaseInfo()
 {
-    if (context_->hidden_states.shape->GetStorageShape().GetDimNum() == KEY_POOL_DIM_NUM_3) {
-        baseParams_->batchSize = context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_DIM_INDEX_0);
-        baseParams_->seqSize = context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_DIM_INDEX_1);
-        baseParams_->hiddenSize = context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_DIM_INDEX_2);
+    if (context_->hidden_states.shape->GetStorageShape().GetDimNum() == KEY_POOL_NORM_DIM_NUM_3) {
+        baseParams_->batchSize = context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_NORM_DIM_INDEX_0);
+        baseParams_->seqSize = context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_NORM_DIM_INDEX_1);
+        baseParams_->hiddenSize = context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_NORM_DIM_INDEX_2);
         baseParams_->tokenSize = baseParams_->batchSize * baseParams_->seqSize;
     } else {
-        baseParams_->batchSize = context_->seqLens.shape->GetStorageShape().GetDim(KEY_POOL_DIM_INDEX_0) - 1;
-        baseParams_->tokenSize = context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_DIM_INDEX_0);
-        baseParams_->hiddenSize = context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_DIM_INDEX_1);
+        baseParams_->batchSize = context_->seqLens.shape->GetStorageShape().GetDim(KEY_POOL_NORM_DIM_INDEX_0) - 1;
+        baseParams_->tokenSize = context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_NORM_DIM_INDEX_0);
+        baseParams_->hiddenSize = context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_NORM_DIM_INDEX_1);
     }
 
-    baseParams_->headDim = context_->wk.shape->GetStorageShape().GetDim(KEY_POOL_DIM_INDEX_0);
+    baseParams_->headDim = context_->wk.shape->GetStorageShape().GetDim(KEY_POOL_NORM_DIM_INDEX_0);
     baseParams_->cmpRatio = static_cast<uint32_t>(*context_->cmpRatio);
     baseParams_->csSize = baseParams_->seqSize - (baseParams_->seqSize % baseParams_->cmpRatio);
     baseParams_->stateCacheStrideDim0 = static_cast<uint64_t>(*context_->stateCacheStrideDim0);
-    baseParams_->nSize = 2; // 2:每个核处理两个基本块后做全核同步
+    baseParams_->nSize = 2;  // 2:每个核处理两个基本块后做全核同步
     baseParams_->usedCoreNum = aicNum_;
     constexpr uint32_t SMALL_TOKEN_LIMIT = 256U;
     constexpr uint32_t MODEL_HEAD_DIM = 128U;
@@ -148,17 +158,17 @@ ge::graphStatus KeyPoolTiling::SetBaseInfo()
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::SetPageAttentionInfo()
+ge::graphStatus KeyPoolNormTiling::SetPageAttentionInfo()
 {
-    pageAttentionParams_->blockNum = context_->stateCache.shape->GetStorageShape().GetDim(KEY_POOL_DIM_INDEX_0);
-    pageAttentionParams_->blockSize = context_->stateCache.shape->GetStorageShape().GetDim(KEY_POOL_DIM_INDEX_1);
+    pageAttentionParams_->blockNum = context_->stateCache.shape->GetStorageShape().GetDim(KEY_POOL_NORM_DIM_INDEX_0);
+    pageAttentionParams_->blockSize = context_->stateCache.shape->GetStorageShape().GetDim(KEY_POOL_NORM_DIM_INDEX_1);
     pageAttentionParams_->maxBlockNumPerBatch =
-        context_->cacheBlockTable.shape->GetStorageShape().GetDim(KEY_POOL_DIM_INDEX_1);
+        context_->cacheBlockTable.shape->GetStorageShape().GetDim(KEY_POOL_NORM_DIM_INDEX_1);
 
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::SetWorkSpaceInfo()
+ge::graphStatus KeyPoolNormTiling::SetWorkSpaceInfo()
 {
     workspaceParams_->dbWorkspaceRatio = 2;
     workspaceParams_->mm1KvResSize = innerSplitParams_->mBaseSize * baseParams_->headDim;
@@ -167,23 +177,23 @@ ge::graphStatus KeyPoolTiling::SetWorkSpaceInfo()
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::SetTemplateId()
+ge::graphStatus KeyPoolNormTiling::SetTemplateId()
 {
     if (context_->templateId == TemplateId::EMPTY_HIDDEN_STATES) {
         return ge::GRAPH_SUCCESS;
     }
-    if (context_->dtype != ge::DT_FLOAT && context_->layout == LayoutType::LAYOUT_BSH &&
-        baseParams_->seqSize <= 4 && baseParams_->tokenSize <= 256) {
+    if (context_->dtype != ge::DT_FLOAT && context_->layout == LayoutType::LAYOUT_BSH && baseParams_->seqSize <= 4 &&
+        baseParams_->tokenSize <= 256) {
         context_->templateId = TemplateId::FULL_LOAD;
     }
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::SetInnerSplitInfo()
+ge::graphStatus KeyPoolNormTiling::SetInnerSplitInfo()
 {
     if (context_->templateId == TemplateId::FULL_LOAD) {
-        innerSplitParams_->mBaseSize = 256; // 256:核间切分，M轴基本块大小
-        innerSplitParams_->dBaseSize = 128; // nBase = dBase * 2
+        innerSplitParams_->mBaseSize = 256;  // 256:核间切分，M轴基本块大小
+        innerSplitParams_->dBaseSize = 128;  // nBase = dBase * 2
         uint32_t dBaseNum = baseParams_->headDim / innerSplitParams_->dBaseSize;
         uint32_t mBaseNum = (baseParams_->tokenSize + innerSplitParams_->mBaseSize - 1) / innerSplitParams_->mBaseSize;
         baseParams_->coreGroupNum = baseParams_->usedCoreNum / dBaseNum;
@@ -194,7 +204,7 @@ ge::graphStatus KeyPoolTiling::SetInnerSplitInfo()
             uint32_t kBlockNum = (baseParams_->hiddenSize + 15) / 16;
             baseParams_->kBaseNum = candidateKBaseNum < kBlockNum ? candidateKBaseNum : kBlockNum;
             uint32_t kAlignSize = (baseParams_->hiddenSize + baseParams_->kBaseNum - 1) / baseParams_->kBaseNum;
-            baseParams_->kBaseSize = kAlignSize / 16 * 16; // 切k的size需要16对齐
+            baseParams_->kBaseSize = kAlignSize / 16 * 16;  // 切k的size需要16对齐
         }
         for (uint32_t i = 0; i < baseParams_->usedCoreNum; i++) {
             baseParams_->splitCoreParam[i].nStart = (i % dBaseNum) * innerSplitParams_->dBaseSize;
@@ -206,9 +216,9 @@ ge::graphStatus KeyPoolTiling::SetInnerSplitInfo()
                     baseParams_->splitCoreParam[i].kStart = kStartIdx * baseParams_->kBaseSize;
                     baseParams_->splitCoreParam[i].kEnd = baseParams_->splitCoreParam[i].kStart + dealKSize;
                 } else {
-                    uint32_t dealKSize = kStartIdx < baseParams_->coreGroupNum ?
-                                             baseParams_->hiddenSize - kStartIdx * baseParams_->kBaseSize :
-                                             0;
+                    uint32_t dealKSize = kStartIdx < baseParams_->coreGroupNum
+                                             ? baseParams_->hiddenSize - kStartIdx * baseParams_->kBaseSize
+                                             : 0;
                     baseParams_->splitCoreParam[i].kStart = kStartIdx * baseParams_->kBaseSize;
                     baseParams_->splitCoreParam[i].kEnd = baseParams_->splitCoreParam[i].kStart + dealKSize;
                 }
@@ -235,18 +245,18 @@ ge::graphStatus KeyPoolTiling::SetInnerSplitInfo()
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CalcWorkSpace()
+ge::graphStatus KeyPoolNormTiling::CalcWorkSpace()
 {
-    constexpr uint32_t MM1_RES_ELEM_SIZE = 4; // 4: fp32
-    constexpr uint32_t V1_RES_ELEM_SIZE = 4;  // 4: fp32
+    constexpr uint32_t MM1_RES_ELEM_SIZE = 4;  // 4: fp32
+    constexpr uint32_t V1_RES_ELEM_SIZE = 4;   // 4: fp32
     uint32_t maxGroupNum = aicNum_ / (baseParams_->headDim / innerSplitParams_->dBaseSize);
     workspaceSize_ = libapiSize_;
     workspaceSize_ +=
         workspaceParams_->mm1KvResSize * maxGroupNum * MM1_RES_ELEM_SIZE * workspaceParams_->dbWorkspaceRatio;
     workspaceSize_ +=
         workspaceParams_->mm1ScoreResSize * maxGroupNum * MM1_RES_ELEM_SIZE * workspaceParams_->dbWorkspaceRatio;
-    workspaceSize_ +=
-        workspaceParams_->vec1TailCacheSize * MM1_RES_ELEM_SIZE * workspaceParams_->dbWorkspaceRatio * 2; // 2 kv和score
+    workspaceSize_ += workspaceParams_->vec1TailCacheSize * MM1_RES_ELEM_SIZE * workspaceParams_->dbWorkspaceRatio *
+                      2;  // 2 kv和score
     workspaceSize_ +=
         workspaceParams_->vec1ResSize * maxGroupNum * V1_RES_ELEM_SIZE * workspaceParams_->dbWorkspaceRatio;
 
@@ -258,14 +268,14 @@ ge::graphStatus KeyPoolTiling::CalcWorkSpace()
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckEmptyTensor() const
+ge::graphStatus KeyPoolNormTiling::CheckEmptyTensor() const
 {
     if ((context_->layout == LayoutType::LAYOUT_BSH &&
-         context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_DIM_INDEX_0) == 0) ||
+         context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_NORM_DIM_INDEX_0) == 0) ||
         (context_->layout == LayoutType::LAYOUT_BSH &&
-         context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_DIM_INDEX_1) == 0) ||
+         context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_NORM_DIM_INDEX_1) == 0) ||
         (context_->layout == LayoutType::LAYOUT_TH &&
-         context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_DIM_INDEX_0) == 0)) {
+         context_->hidden_states.shape->GetStorageShape().GetDim(KEY_POOL_NORM_DIM_INDEX_0) == 0)) {
         context_->templateId = TemplateId::EMPTY_HIDDEN_STATES;
     } else {
         if (context_->hidden_states.shape->GetStorageShape().GetShapeSize() == 0 ||
@@ -282,25 +292,25 @@ ge::graphStatus KeyPoolTiling::CheckEmptyTensor() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::RunBigKernelTiling(KeyPoolTilingData* tilingData)
+ge::graphStatus KeyPoolNormTiling::RunBigKernelTiling(KeyPoolNormTilingData* tilingData)
 {
     this->baseParams_ = &tilingData->baseParams;
     this->pageAttentionParams_ = &tilingData->pageAttentionParams;
     this->innerSplitParams_ = &tilingData->innerSplitParams;
     this->workspaceParams_ = &tilingData->workspaceParams;
     using StatusFunction = std::function<ge::graphStatus()>;
-    std::vector<StatusFunction> requiredTilingFuncs{std::bind(&KeyPoolTiling::GetNpuInfo, this),
-                                                    std::bind(&KeyPoolTiling::CheckRequiredParaExistence, this),
-                                                    std::bind(&KeyPoolTiling::CheckEmptyTensor, this),
-                                                    std::bind(&KeyPoolTiling::CheckSinglePara, this),
-                                                    std::bind(&KeyPoolTiling::SetBaseInfo, this),
-                                                    std::bind(&KeyPoolTiling::SetPageAttentionInfo, this),
-                                                    std::bind(&KeyPoolTiling::CheckFeature, this),
-                                                    std::bind(&KeyPoolTiling::CheckMultiParaConsistency, this),
-                                                    std::bind(&KeyPoolTiling::CheckBlockDimConstrain, this),
-                                                    std::bind(&KeyPoolTiling::SetTemplateId, this),
-                                                    std::bind(&KeyPoolTiling::SetInnerSplitInfo, this),
-                                                    std::bind(&KeyPoolTiling::SetWorkSpaceInfo, this)};
+    std::vector<StatusFunction> requiredTilingFuncs{std::bind(&KeyPoolNormTiling::GetNpuInfo, this),
+                                                    std::bind(&KeyPoolNormTiling::CheckRequiredParaExistence, this),
+                                                    std::bind(&KeyPoolNormTiling::CheckEmptyTensor, this),
+                                                    std::bind(&KeyPoolNormTiling::CheckSinglePara, this),
+                                                    std::bind(&KeyPoolNormTiling::SetBaseInfo, this),
+                                                    std::bind(&KeyPoolNormTiling::SetPageAttentionInfo, this),
+                                                    std::bind(&KeyPoolNormTiling::CheckFeature, this),
+                                                    std::bind(&KeyPoolNormTiling::CheckMultiParaConsistency, this),
+                                                    std::bind(&KeyPoolNormTiling::CheckBlockDimConstrain, this),
+                                                    std::bind(&KeyPoolNormTiling::SetTemplateId, this),
+                                                    std::bind(&KeyPoolNormTiling::SetInnerSplitInfo, this),
+                                                    std::bind(&KeyPoolNormTiling::SetWorkSpaceInfo, this)};
     for (const auto& func : requiredTilingFuncs) {
         if (func() != ge::GRAPH_SUCCESS) {
             return ge::GRAPH_FAILED;
@@ -316,8 +326,8 @@ ge::graphStatus KeyPoolTiling::RunBigKernelTiling(KeyPoolTilingData* tilingData)
         context_->blockDim = 1U;
         return ge::GRAPH_SUCCESS;
     }
-    std::vector<StatusFunction> optionalTilingFuncs{std::bind(&KeyPoolTiling::CalcWorkSpace, this),
-                                                    std::bind(&KeyPoolTiling::GenTilingKey, this)};
+    std::vector<StatusFunction> optionalTilingFuncs{std::bind(&KeyPoolNormTiling::CalcWorkSpace, this),
+                                                    std::bind(&KeyPoolNormTiling::GenTilingKey, this)};
     for (const auto& func : optionalTilingFuncs) {
         if (func() != ge::GRAPH_SUCCESS) {
             return ge::GRAPH_FAILED;
@@ -331,26 +341,26 @@ ge::graphStatus KeyPoolTiling::RunBigKernelTiling(KeyPoolTilingData* tilingData)
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::GenTilingKey() const
+ge::graphStatus KeyPoolNormTiling::GenTilingKey() const
 {
     // 0: BSH 1:TH
     uint8_t layout = 0;
     uint8_t templateId = static_cast<uint8_t>(context_->templateId);
     auto hiddenStatesDimNum = context_->hidden_states.shape->GetStorageShape().GetDimNum();
-    if (hiddenStatesDimNum == KEY_POOL_DIM_NUM_3) {
+    if (hiddenStatesDimNum == KEY_POOL_NORM_DIM_NUM_3) {
         layout = 0;
     } else {
         layout = 1;
     }
 
     context_->tilingKey = GET_TPL_TILING_KEY(layout, templateId);
-    OP_LOGI(context_->opName, "KeyPool layout:%hhu template_id:%hhu", layout, templateId);
-    OP_LOGI(context_->opName, "KeyPool tilingKey:%lu", context_->tilingKey);
+    OP_LOGI(context_->opName, "KeyPoolNorm layout:%hhu template_id:%hhu", layout, templateId);
+    OP_LOGI(context_->opName, "KeyPoolNorm tilingKey:%lu", context_->tilingKey);
 
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckSinglePara() const
+ge::graphStatus KeyPoolNormTiling::CheckSinglePara() const
 {
     if (ge::GRAPH_SUCCESS != CheckSingleParaHiddenStates() || ge::GRAPH_SUCCESS != CheckSingleParaWk() ||
         ge::GRAPH_SUCCESS != CheckSingleParaGateWeight() || ge::GRAPH_SUCCESS != CheckSingleParaStateCache() ||
@@ -366,9 +376,9 @@ ge::graphStatus KeyPoolTiling::CheckSinglePara() const
 }
 
 template <typename T>
-ge::graphStatus KeyPoolTiling::CheckFeatureValueSupport(const T* featureValue,
-                                                        const std::vector<T>& expectFeatureValList,
-                                                        const std::string& name) const
+ge::graphStatus KeyPoolNormTiling::CheckFeatureValueSupport(const T* featureValue,
+                                                            const std::vector<T>& expectFeatureValList,
+                                                            const std::string& name) const
 {
     if (std::find(expectFeatureValList.begin(), expectFeatureValList.end(), *featureValue) ==
         expectFeatureValList.end()) {
@@ -379,8 +389,8 @@ ge::graphStatus KeyPoolTiling::CheckFeatureValueSupport(const T* featureValue,
 }
 
 template <typename T>
-ge::graphStatus KeyPoolTiling::CheckAttrValueSupport(const T* attrValue, const std::vector<T>& expectAttrValList,
-                                                     const std::string& name) const
+ge::graphStatus KeyPoolNormTiling::CheckAttrValueSupport(const T* attrValue, const std::vector<T>& expectAttrValList,
+                                                         const std::string& name) const
 {
     if (attrValue == nullptr) {
         return ge::GRAPH_SUCCESS;
@@ -405,8 +415,8 @@ std::string to_string(const T& value)
 }
 
 template <typename T>
-void KeyPoolTiling::LogErrorNumberSupport(const std::vector<T>& expectNumberList, const T& actualValue,
-                                          const std::string& name, const std::string subName) const
+void KeyPoolNormTiling::LogErrorNumberSupport(const std::vector<T>& expectNumberList, const T& actualValue,
+                                              const std::string& name, const std::string subName) const
 {
     std::ostringstream oss;
     for (size_t i = 0; i < expectNumberList.size(); ++i) {
@@ -432,8 +442,9 @@ static std::string LayoutTypeToStr(LayoutType layout)
     }
 }
 
-ge::graphStatus KeyPoolTiling::CheckDimNumInLayoutSupport(const std::string& layout, const gert::StorageShape* shape,
-                                                          const std::string& name) const
+ge::graphStatus KeyPoolNormTiling::CheckDimNumInLayoutSupport(const std::string& layout,
+                                                              const gert::StorageShape* shape,
+                                                              const std::string& name) const
 {
     const auto& dimIt = LAYOUT_DIM_MAP.find(layout);
     OP_CHECK_IF(shape->GetStorageShape().GetDimNum() != dimIt->second,
@@ -443,7 +454,8 @@ ge::graphStatus KeyPoolTiling::CheckDimNumInLayoutSupport(const std::string& lay
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckDtypeSupport(const gert::CompileTimeTensorDesc* desc, const std::string& name) const
+ge::graphStatus KeyPoolNormTiling::CheckDtypeSupport(const gert::CompileTimeTensorDesc* desc,
+                                                     const std::string& name) const
 {
     if (desc != nullptr) {
         const auto& it = DTYPE_SUPPORT_MAP.find(name);
@@ -459,8 +471,8 @@ ge::graphStatus KeyPoolTiling::CheckDtypeSupport(const gert::CompileTimeTensorDe
     return ge::GRAPH_SUCCESS;
 }
 
-void KeyPoolTiling::LogErrorDtypeSupport(const std::vector<ge::DataType>& expectDtypeList,
-                                         const ge::DataType& actualDtype, const std::string& name) const
+void KeyPoolNormTiling::LogErrorDtypeSupport(const std::vector<ge::DataType>& expectDtypeList,
+                                             const ge::DataType& actualDtype, const std::string& name) const
 {
     std::ostringstream oss;
     for (size_t i = 0; i < expectDtypeList.size(); ++i) {
@@ -479,12 +491,12 @@ static std::string DataTypeToSerialString(ge::DataType type)
     if (it != DATATYPE_TO_STRING_MAP.end()) {
         return it->second;
     } else {
-        OP_LOGE("KeyPool", "datatype %d not support", type);
+        OP_LOGE("KeyPoolNorm", "datatype %d not support", type);
         return "UNDEFINED";
     }
 }
 
-ge::graphStatus KeyPoolTiling::CheckDimNumSupport(const gert::StorageShape* shape, const std::string& name) const
+ge::graphStatus KeyPoolNormTiling::CheckDimNumSupport(const gert::StorageShape* shape, const std::string& name) const
 {
     if (shape == nullptr) {
         return ge::GRAPH_SUCCESS;
@@ -502,7 +514,7 @@ ge::graphStatus KeyPoolTiling::CheckDimNumSupport(const gert::StorageShape* shap
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckSingleParaHiddenStates() const
+ge::graphStatus KeyPoolNormTiling::CheckSingleParaHiddenStates() const
 {
     if (ge::GRAPH_SUCCESS != CheckDtypeSupport(context_->hidden_states.desc, HIDDEN_STATES_NAME) ||
         ge::GRAPH_SUCCESS != CheckDimNumSupport(context_->hidden_states.shape, HIDDEN_STATES_NAME) ||
@@ -513,7 +525,7 @@ ge::graphStatus KeyPoolTiling::CheckSingleParaHiddenStates() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckSingleParaWk() const
+ge::graphStatus KeyPoolNormTiling::CheckSingleParaWk() const
 {
     if (ge::GRAPH_SUCCESS != CheckDtypeSupport(context_->wk.desc, WK_NAME) ||
         ge::GRAPH_SUCCESS != CheckDimNumSupport(context_->wk.shape, WK_NAME)) {
@@ -522,7 +534,7 @@ ge::graphStatus KeyPoolTiling::CheckSingleParaWk() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckSingleParaGateWeight() const
+ge::graphStatus KeyPoolNormTiling::CheckSingleParaGateWeight() const
 {
     if (ge::GRAPH_SUCCESS != CheckDtypeSupport(context_->gate_weight.desc, GATE_WEIGHT_NAME) ||
         ge::GRAPH_SUCCESS != CheckDimNumSupport(context_->gate_weight.shape, GATE_WEIGHT_NAME)) {
@@ -531,7 +543,7 @@ ge::graphStatus KeyPoolTiling::CheckSingleParaGateWeight() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckSingleParaStateCache() const
+ge::graphStatus KeyPoolNormTiling::CheckSingleParaStateCache() const
 {
     if (ge::GRAPH_SUCCESS != CheckDtypeSupport(context_->stateCache.desc, STATE_CACHE_NAME) ||
         ge::GRAPH_SUCCESS != CheckDimNumSupport(context_->stateCache.shape, STATE_CACHE_NAME)) {
@@ -540,7 +552,7 @@ ge::graphStatus KeyPoolTiling::CheckSingleParaStateCache() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckSingleParaApe() const
+ge::graphStatus KeyPoolNormTiling::CheckSingleParaApe() const
 {
     if (ge::GRAPH_SUCCESS != CheckDtypeSupport(context_->ape.desc, APE_NAME) ||
         ge::GRAPH_SUCCESS != CheckDimNumSupport(context_->ape.shape, APE_NAME)) {
@@ -549,7 +561,7 @@ ge::graphStatus KeyPoolTiling::CheckSingleParaApe() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckSingleParaCacheBlockTable() const
+ge::graphStatus KeyPoolNormTiling::CheckSingleParaCacheBlockTable() const
 {
     if (context_->cacheBlockTable.desc == nullptr) {
         return ge::GRAPH_SUCCESS;
@@ -561,7 +573,7 @@ ge::graphStatus KeyPoolTiling::CheckSingleParaCacheBlockTable() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckSingleParaSeqLens() const
+ge::graphStatus KeyPoolNormTiling::CheckSingleParaSeqLens() const
 {
     if (context_->seqLens.desc == nullptr) {
         return ge::GRAPH_SUCCESS;
@@ -573,7 +585,7 @@ ge::graphStatus KeyPoolTiling::CheckSingleParaSeqLens() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckSingleParaStartPos() const
+ge::graphStatus KeyPoolNormTiling::CheckSingleParaStartPos() const
 {
     if (context_->startPos.desc == nullptr) {
         return ge::GRAPH_SUCCESS;
@@ -585,7 +597,7 @@ ge::graphStatus KeyPoolTiling::CheckSingleParaStartPos() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckSingleParaPooledKey() const
+ge::graphStatus KeyPoolNormTiling::CheckSingleParaPooledKey() const
 {
     if (context_->pooledKey.desc == nullptr) {
         return ge::GRAPH_SUCCESS;
@@ -597,7 +609,7 @@ ge::graphStatus KeyPoolTiling::CheckSingleParaPooledKey() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckSingleParaCmpRatio() const
+ge::graphStatus KeyPoolNormTiling::CheckSingleParaCmpRatio() const
 {
     uint32_t cmpRatio = static_cast<uint32_t>(*context_->cmpRatio);
     OP_CHECK_IF(cmpRatio > MAX_CMPRATIO_SIZE || cmpRatio < MIN_CMPRATIO_SIZE,
@@ -607,7 +619,7 @@ ge::graphStatus KeyPoolTiling::CheckSingleParaCmpRatio() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckRequiredParaExistence() const
+ge::graphStatus KeyPoolNormTiling::CheckRequiredParaExistence() const
 {
     if (CheckRequiredInOutExistence() != ge::GRAPH_SUCCESS || CheckRequiredAttrExistence() != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
@@ -615,7 +627,7 @@ ge::graphStatus KeyPoolTiling::CheckRequiredParaExistence() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckRequiredInOutExistence() const
+ge::graphStatus KeyPoolNormTiling::CheckRequiredInOutExistence() const
 {
     OP_CHECK_IF(context_->hidden_states.shape == nullptr, OP_LOGE(context_->opName, "tensor hidden_states is nullptr"),
                 return ge::GRAPH_FAILED);
@@ -667,14 +679,14 @@ ge::graphStatus KeyPoolTiling::CheckRequiredInOutExistence() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckRequiredAttrExistence() const
+ge::graphStatus KeyPoolNormTiling::CheckRequiredAttrExistence() const
 {
     OP_CHECK_IF(context_->cmpRatio == nullptr, OP_LOGE(context_->opName, "attr cmpRatio is nullptr"),
                 return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckFeature() const
+ge::graphStatus KeyPoolNormTiling::CheckFeature() const
 {
     if (ge::GRAPH_SUCCESS != CheckFeatureValueSupport(&baseParams_->headDim, HEAD_DIM, "headDim")) {
         return ge::GRAPH_FAILED;
@@ -697,15 +709,15 @@ ge::graphStatus KeyPoolTiling::CheckFeature() const
                 OP_LOGE(context_->opName, "blockSize should be within [%u, %u], but got %u", MIN_BLOCK_SIZE,
                         MAX_BLOCK_SIZE, pageAttentionParams_->blockSize),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(context_->cacheBlockTable.shape->GetStorageShape().GetDimNum() != KEY_POOL_DIM_NUM_2,
+    OP_CHECK_IF(context_->cacheBlockTable.shape->GetStorageShape().GetDimNum() != KEY_POOL_NORM_DIM_NUM_2,
                 OP_LOGE(context_->opName, "cacheBlockTable dimension should be 2 for linear cache"),
                 return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::LogErrorShapeConsistency(const std::string& name, const gert::StorageShape* shape,
-                                                        const uint32_t& dimNum, const std::string& subName,
-                                                        const uint32_t& expectNum) const
+ge::graphStatus KeyPoolNormTiling::LogErrorShapeConsistency(const std::string& name, const gert::StorageShape* shape,
+                                                            const uint32_t& dimNum, const std::string& subName,
+                                                            const uint32_t& expectNum) const
 {
     if (shape == nullptr) {
         return ge::GRAPH_SUCCESS;
@@ -720,42 +732,46 @@ ge::graphStatus KeyPoolTiling::LogErrorShapeConsistency(const std::string& name,
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckShapeConsistency() const
+ge::graphStatus KeyPoolNormTiling::CheckShapeConsistency() const
 {
     uint32_t stateNum = 2;
     if (ge::GRAPH_SUCCESS != LogErrorShapeConsistency("cacheBlockTable", context_->cacheBlockTable.shape,
-                                                      KEY_POOL_DIM_INDEX_0, "batchSize", baseParams_->batchSize) ||
-        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("seqLens", context_->seqLens.shape, KEY_POOL_DIM_INDEX_0,
+                                                      KEY_POOL_NORM_DIM_INDEX_0, "batchSize", baseParams_->batchSize) ||
+        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("seqLens", context_->seqLens.shape, KEY_POOL_NORM_DIM_INDEX_0,
                                                       "batchSize+1", baseParams_->batchSize + 1) ||
-        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("startPos", context_->startPos.shape, KEY_POOL_DIM_INDEX_0,
+        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("startPos", context_->startPos.shape, KEY_POOL_NORM_DIM_INDEX_0,
                                                       "batchSize", baseParams_->batchSize) ||
-        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("wk", context_->wk.shape, KEY_POOL_DIM_INDEX_1, "hiddenSize",
+        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("wk", context_->wk.shape, KEY_POOL_NORM_DIM_INDEX_1, "hiddenSize",
                                                       baseParams_->hiddenSize) ||
-        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("gate_weight", context_->gate_weight.shape, KEY_POOL_DIM_INDEX_1,
-                                                      "hiddenSize", baseParams_->hiddenSize) ||
-        ge::GRAPH_SUCCESS !=
-            LogErrorShapeConsistency("wk", context_->wk.shape, KEY_POOL_DIM_INDEX_0, "headDim", baseParams_->headDim) ||
-        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("gate_weight", context_->gate_weight.shape, KEY_POOL_DIM_INDEX_0,
-                                                      "headDim", baseParams_->headDim) ||
-        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("stateCache", context_->stateCache.shape, KEY_POOL_DIM_INDEX_2,
-                                                      "2*headDim", stateNum * baseParams_->headDim) ||
-        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("ape", context_->ape.shape, KEY_POOL_DIM_INDEX_1, "headDim",
+        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("gate_weight", context_->gate_weight.shape,
+                                                      KEY_POOL_NORM_DIM_INDEX_1, "hiddenSize",
+                                                      baseParams_->hiddenSize) ||
+        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("wk", context_->wk.shape, KEY_POOL_NORM_DIM_INDEX_0, "headDim",
                                                       baseParams_->headDim) ||
-        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("ape", context_->ape.shape, KEY_POOL_DIM_INDEX_0, "cmpRatio",
+        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("gate_weight", context_->gate_weight.shape,
+                                                      KEY_POOL_NORM_DIM_INDEX_0, "headDim", baseParams_->headDim) ||
+        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("stateCache", context_->stateCache.shape,
+                                                      KEY_POOL_NORM_DIM_INDEX_2, "2*headDim",
+                                                      stateNum * baseParams_->headDim) ||
+        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("ape", context_->ape.shape, KEY_POOL_NORM_DIM_INDEX_1, "headDim",
+                                                      baseParams_->headDim) ||
+        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("ape", context_->ape.shape, KEY_POOL_NORM_DIM_INDEX_0, "cmpRatio",
                                                       baseParams_->cmpRatio)) {
         return ge::GRAPH_FAILED;
     }
-    if (ge::GRAPH_SUCCESS != LogErrorShapeConsistency("stateCache", context_->stateCache.shape, KEY_POOL_DIM_INDEX_0,
-                                                      "blockNum", pageAttentionParams_->blockNum) ||
-        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("stateCache", context_->stateCache.shape, KEY_POOL_DIM_INDEX_1,
-                                                      "blockSize", pageAttentionParams_->blockSize)) {
+    if (ge::GRAPH_SUCCESS != LogErrorShapeConsistency("stateCache", context_->stateCache.shape,
+                                                      KEY_POOL_NORM_DIM_INDEX_0, "blockNum",
+                                                      pageAttentionParams_->blockNum) ||
+        ge::GRAPH_SUCCESS != LogErrorShapeConsistency("stateCache", context_->stateCache.shape,
+                                                      KEY_POOL_NORM_DIM_INDEX_1, "blockSize",
+                                                      pageAttentionParams_->blockSize)) {
         return ge::GRAPH_FAILED;
     }
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckDtypeConsistencyHiddenStates(const gert::CompileTimeTensorDesc* desc,
-                                                                 const std::string& name) const
+ge::graphStatus KeyPoolNormTiling::CheckDtypeConsistencyHiddenStates(const gert::CompileTimeTensorDesc* desc,
+                                                                     const std::string& name) const
 {
     const auto actualDtype = desc->GetDataType();
     OP_CHECK_IF(actualDtype != context_->dtype,
@@ -765,7 +781,7 @@ ge::graphStatus KeyPoolTiling::CheckDtypeConsistencyHiddenStates(const gert::Com
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckDtypeConsistency() const
+ge::graphStatus KeyPoolNormTiling::CheckDtypeConsistency() const
 {
     if (CheckDtypeConsistencyHiddenStates(context_->wk.desc, WK_NAME) != ge::GRAPH_SUCCESS ||
         CheckDtypeConsistencyHiddenStates(context_->gate_weight.desc, GATE_WEIGHT_NAME) != ge::GRAPH_SUCCESS ||
@@ -775,15 +791,15 @@ ge::graphStatus KeyPoolTiling::CheckDtypeConsistency() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckDimNumConsistency() const
+ge::graphStatus KeyPoolNormTiling::CheckDimNumConsistency() const
 {
     const auto& outputShape = context_->pooledKey.shape->GetStorageShape();
     const bool isBsh = context_->layout == LayoutType::LAYOUT_BSH;
-    const uint32_t rank = isBsh ? KEY_POOL_DIM_NUM_3 : KEY_POOL_DIM_NUM_2;
+    const uint32_t rank = isBsh ? KEY_POOL_NORM_DIM_NUM_3 : KEY_POOL_NORM_DIM_NUM_2;
     OP_CHECK_IF(outputShape.GetDimNum() != rank,
                 OP_LOGE(context_->opName, "pooledKey rank must match hidden_states rank"), return ge::GRAPH_FAILED);
-    const uint32_t capacity = isBsh ? (baseParams_->seqSize + baseParams_->cmpRatio - 1) / baseParams_->cmpRatio :
-                                      std::min(baseParams_->tokenSize,
+    const uint32_t capacity = isBsh ? (baseParams_->seqSize + baseParams_->cmpRatio - 1) / baseParams_->cmpRatio
+                                    : std::min(baseParams_->tokenSize,
                                                baseParams_->tokenSize / baseParams_->cmpRatio + baseParams_->batchSize);
     OP_CHECK_IF(outputShape.GetDim(rank - 1) != baseParams_->headDim || outputShape.GetDim(rank - 2) != capacity ||
                     (isBsh && outputShape.GetDim(0) != baseParams_->batchSize),
@@ -791,16 +807,16 @@ ge::graphStatus KeyPoolTiling::CheckDimNumConsistency() const
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckBlockDimConstrain() const
+ge::graphStatus KeyPoolNormTiling::CheckBlockDimConstrain() const
 {
-    uint32_t minBlockNum = baseParams_->headDim / 64; // 64 is the largest dBaseSize
+    uint32_t minBlockNum = baseParams_->headDim / 64;  // 64 is the largest dBaseSize
     OP_CHECK_IF(aicNum_ < minBlockNum,
                 OP_LOGE(context_->opName, "aicNum is %u, which should not be less than %u", aicNum_, minBlockNum),
                 return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus KeyPoolTiling::CheckMultiParaConsistency() const
+ge::graphStatus KeyPoolNormTiling::CheckMultiParaConsistency() const
 {
     if (CheckShapeConsistency() != ge::GRAPH_SUCCESS || CheckDtypeConsistency() != ge::GRAPH_SUCCESS ||
         CheckDimNumConsistency() != ge::GRAPH_SUCCESS) {
@@ -809,16 +825,15 @@ ge::graphStatus KeyPoolTiling::CheckMultiParaConsistency() const
     return ge::GRAPH_SUCCESS;
 }
 
-static ge::graphStatus TileNoCache(gert::TilingContext* context, const KeyPoolContext& params)
+static ge::graphStatus TileNoCache(gert::TilingContext* context, const KeyPoolNormContext& params)
 {
     const auto& x = params.hidden_states.shape->GetStorageShape();
     const auto* rms = context->GetOptionalInputShape(RMS_NORM_WEIGHT_INPUT_INDEX);
-    auto* data = context->GetTilingData<KeyPoolTilingData>();
+    auto* data = context->GetTilingData<KeyPoolNormTilingData>();
     auto* workspace = context->GetWorkspaceSizes(1);
-    if (!data || !workspace || !params.platformInfo || !params.cmpRatio || *params.cmpRatio != 4 ||
-        !params.normEps || !(*params.normEps > 0) || x.GetDimNum() != 3 || x.GetDim(2) != 128 ||
-        x.GetDim(0) <= 0 || x.GetDim(1) < 4 || x.GetDim(0) > UINT32_MAX / 128 / x.GetDim(1) ||
-        params.seqLens.desc || params.dtype != ge::DT_FLOAT) {
+    if (!data || !workspace || !params.platformInfo || !params.cmpRatio || *params.cmpRatio != 4 || !params.normEps ||
+        !(*params.normEps > 0) || x.GetDimNum() != 3 || x.GetDim(2) != 128 || x.GetDim(0) <= 0 || x.GetDim(1) < 4 ||
+        x.GetDim(0) > UINT32_MAX / 128 / x.GetDim(1) || params.seqLens.desc || params.dtype != ge::DT_FLOAT) {
         return ge::GRAPH_FAILED;
     }
     for (size_t index = 1; index <= 3; ++index) {
@@ -852,49 +867,52 @@ static ge::graphStatus TileNoCache(gert::TilingContext* context, const KeyPoolCo
     return ge::GRAPH_SUCCESS;
 }
 
-CMP_EXTERN_C ge::graphStatus TilingKeyPool(gert::TilingContext* context)
+CMP_EXTERN_C ge::graphStatus TilingKeyPoolNorm(gert::TilingContext* context)
 {
-    OP_CHECK_IF(context == nullptr, OPS_REPORT_VECTOR_INNER_ERR("KeyPool", "Context is nullptr."),
+    OP_CHECK_IF(context == nullptr, OPS_REPORT_VECTOR_INNER_ERR("KeyPoolNorm", "Context is nullptr."),
                 return ge::GRAPH_FAILED);
 
     OP_LOGI("Getting Tiling");
 
-    KeyPoolContext key_poolContext{};
-    if (KeyPoolTiling::ConvertContext(*context, key_poolContext) != ge::GRAPH_SUCCESS) {
-        OP_LOGE(context->GetNodeName(), "Error occurred while converting tilingContext to KeyPool context");
+    KeyPoolNormContext key_pool_normContext{};
+    if (KeyPoolNormTiling::ConvertContext(*context, key_pool_normContext) != ge::GRAPH_SUCCESS) {
+        OP_LOGE(context->GetNodeName(), "Error occurred while converting tilingContext to KeyPoolNorm context");
         return ge::GRAPH_FAILED;
     }
-    const bool noCache = key_poolContext.stateCache.desc == nullptr;
-    if ((key_poolContext.startPos.desc == nullptr) != noCache ||
-        (key_poolContext.cacheBlockTable.desc == nullptr) != noCache) {
+    const bool noCache = key_pool_normContext.stateCache.desc == nullptr;
+    if ((key_pool_normContext.startPos.desc == nullptr) != noCache ||
+        (key_pool_normContext.cacheBlockTable.desc == nullptr) != noCache) {
         return ge::GRAPH_FAILED;
     }
     if (noCache) {
-        return TileNoCache(context, key_poolContext);
+        return TileNoCache(context, key_pool_normContext);
     }
     if (context->GetOptionalInputDesc(RMS_NORM_WEIGHT_INPUT_INDEX)) {
         return ge::GRAPH_FAILED;
     }
-    KeyPoolTiling key_poolTiling(&key_poolContext);
-    KeyPoolTilingData* tilingData = context->GetTilingData<KeyPoolTilingData>();
-    OP_CHECK_IF(tilingData == nullptr, OPS_REPORT_VECTOR_INNER_ERR(key_poolContext.opName, "TilingData is nullptr."),
+    KeyPoolNormTiling key_pool_normTiling(&key_pool_normContext);
+    KeyPoolNormTilingData* tilingData = context->GetTilingData<KeyPoolNormTilingData>();
+    OP_CHECK_IF(tilingData == nullptr,
+                OPS_REPORT_VECTOR_INNER_ERR(key_pool_normContext.opName, "TilingData is nullptr."),
                 return ge::GRAPH_FAILED);
     // 使用SyncAll，需要设置为batchmode模式，所有核同时启动，否则多流方式下执行可能会卡死
     context->SetScheduleMode(BATCH_MODE_SCHEDULE);
-    if (key_poolTiling.RunBigKernelTiling(tilingData) != ge::GRAPH_SUCCESS) {
+    if (key_pool_normTiling.RunBigKernelTiling(tilingData) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
-    context->SetTilingKey(key_poolContext.tilingKey);
-    context->SetBlockDim(key_poolContext.blockDim);
-    OP_LOGI(key_poolContext.opName, "block dim: %u.", key_poolContext.blockDim);
+    context->SetTilingKey(key_pool_normContext.tilingKey);
+    context->SetBlockDim(key_pool_normContext.blockDim);
+    OP_LOGI(key_pool_normContext.opName, "block dim: %u.", key_pool_normContext.blockDim);
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus TilingPrepareForKeyPool(gert::TilingParseContext* context)
+ge::graphStatus TilingPrepareForKeyPoolNorm(gert::TilingParseContext* context)
 {
     (void)context;
     return ge::GRAPH_SUCCESS;
 }
 
-IMPL_OP_OPTILING(Hy4KeyPool).Tiling(TilingKeyPool).TilingParse<KeyPoolCompileInfo>(TilingPrepareForKeyPool);
-} // namespace optiling
+IMPL_OP_OPTILING(Hy4KeyPool)
+    .Tiling(TilingKeyPoolNorm)
+    .TilingParse<KeyPoolNormCompileInfo>(TilingPrepareForKeyPoolNorm);
+}  // namespace optiling

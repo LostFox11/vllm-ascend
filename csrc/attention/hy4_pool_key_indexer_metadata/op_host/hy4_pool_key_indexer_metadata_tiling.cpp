@@ -25,10 +25,9 @@ ge::graphStatus Hy4PkiMetadataTiling(gert::TilingContext* ctx)
         auto p = (*mask >> wire::PoolShift) & wire::PoolMask, slots = (*mask >> wire::SlotShift) & wire::SlotMask;
         if (!p || p > 128 || (slots != 512 / p && slots != 1024 / p && slots != 2048 / p)) return ge::GRAPH_FAILED;
     } else if ((*mask & wire::FlagMask) > (wire::HasQ | wire::HasK) ||
-               (dense
-                    ? false
-                    : (*rows != wire::DecodeRows ||
-                       (s.GetDim(0) != wire::DecodeBatch && s.GetDim(0) != wire::LargeBatch) || !(*mask & wire::HasK))))
+               (!dense &&
+                (*rows < wire::DecodeRows || (*rows != wire::DecodeRows && !(*mask & wire::HasQ)) ||
+                 (s.GetDim(0) != wire::DecodeBatch && s.GetDim(0) != wire::LargeBatch) || !(*mask & wire::HasK))))
         return ge::GRAPH_FAILED;
     uint32_t wide = 0;
     for (unsigned i = 0; i < 3; ++i) {

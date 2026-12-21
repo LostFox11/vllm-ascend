@@ -31,8 +31,8 @@ ge::graphStatus Hy4PkiTiling(gert::TilingContext* ctx)
         ctx->GetOutputShape(0)->GetStorageShape().GetShapeSize() != b * s * top)
         return ge::GRAPH_FAILED;
     const bool prefill = mode == wire::PoolTokens && b == 1;
-    const bool decode = mode == wire::DecodeMode && (b == wire::DecodeBatch || b == wire::LargeBatch) &&
-                        s == wire::DecodeRows && (p == wire::PagePools || p == wire::LargePage);
+    const bool decode =
+        mode == wire::DecodeMode && (b == wire::DecodeBatch || b == wire::LargeBatch) && s >= wire::DecodeRows;
     const bool fast = h == wire::FastHeads && top == wire::FastTokens && (prefill || decode);
     *data = {uint32_t(batch), uint32_t(s),    uint32_t(n),   uint32_t(c),     uint32_t(pa ? c * p : p), uint32_t(h),
              uint32_t(p),     uint32_t(mode), uint32_t(top), uint32_t(!fast), uint32_t(emptyKey)};

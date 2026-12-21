@@ -1,29 +1,36 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
 // Adapted from vllm-ascend c47d861a, attention/key_pool.
 
-
 /*!
- * \file key_pool_block_cube_full_load.h
+ * \file key_pool_norm_block_cube_full_load.h
  * \brief
  */
 
-#ifndef KEY_POOL_BLOCK_CUBE_FULL_LOAD_H
-#define KEY_POOL_BLOCK_CUBE_FULL_LOAD_H
+#ifndef KEY_POOL_NORM_BLOCK_CUBE_FULL_LOAD_H
+#define KEY_POOL_NORM_BLOCK_CUBE_FULL_LOAD_H
 
 #include "key_pool_comm_arch35.h"
 #include "key_pool_tools.h"
 
 using namespace AscendC;
 
-namespace KeyPool {
+namespace KeyPoolNorm {
 
 template <typename COMP>
-class KeyPoolBlockCubeFullLoad {
+class KeyPoolNormBlockCubeFullLoad {
     using MM1_OUT_T = float;
 
 public:
-    __aicore__ inline KeyPoolBlockCubeFullLoad(){};
-    __aicore__ inline void InitParams(const ConstInfo& constInfo, const KeyPoolTools<COMP>& tools);
+    __aicore__ inline KeyPoolNormBlockCubeFullLoad(){};
+    __aicore__ inline void InitParams(const ConstInfo& constInfo, const KeyPoolNormTools<COMP>& tools);
     __aicore__ inline void Init(__gm__ uint8_t* hidden_states, __gm__ uint8_t* wk, __gm__ uint8_t* gateWeight);
     __aicore__ inline void InitBuffers(TPipe* pipe);
     __aicore__ inline void InitGlobalBuffers(const GlobalTensor<MM1_OUT_T>& kvMm1ResGm,
@@ -51,7 +58,7 @@ private:
                                          uint32_t mStart, uint32_t mDealSize, uint32_t nStart, uint32_t nDealSize);
 
     ConstInfo constInfo_ = {};
-    KeyPoolTools<COMP> tools_;
+    KeyPoolNormTools<COMP> tools_;
 
     // GM
     GlobalTensor<HIDDEN_STATES_T> hiddenStatesGm_;
@@ -68,9 +75,9 @@ private:
     TBuf<TPosition::A1> wBufL1;
     // =================================L0 Buffer=================================
     // L0 buffer size
-    static constexpr uint32_t L0A_PP_SIZE = BUFFER_SIZE_BYTE_32K; // 128 * 128 * 2 = 32k
-    static constexpr uint32_t L0B_PP_SIZE = BUFFER_SIZE_BYTE_32K; // 128 * 128 * 2 = 32k
-    static constexpr uint32_t L0C_PP_SIZE = BUFFER_SIZE_BYTE_64K; // (128 * 2) * 64 * 4 = 64k
+    static constexpr uint32_t L0A_PP_SIZE = BUFFER_SIZE_BYTE_32K;  // 128 * 128 * 2 = 32k
+    static constexpr uint32_t L0B_PP_SIZE = BUFFER_SIZE_BYTE_32K;  // 128 * 128 * 2 = 32k
+    static constexpr uint32_t L0C_PP_SIZE = BUFFER_SIZE_BYTE_64K;  // (128 * 2) * 64 * 4 = 64k
     // L0_A
     TBuf<TPosition::A2> tmpBufL0A;
     // L0_B
@@ -81,18 +88,18 @@ private:
     // mte2 <> mte1 EventID
     static constexpr uint32_t X_EVENT0 = EVENT_ID0;
     static constexpr uint32_t X_EVENT1 = EVENT_ID1;
-    uint32_t xBufId = 0; // 用于DB计数
+    uint32_t xBufId = 0;  // 用于DB计数
     static constexpr uint32_t W_EVENT0 = EVENT_ID4;
     static constexpr uint32_t W_EVENT1 = EVENT_ID5;
     static constexpr uint32_t W_EVENT2 = EVENT_ID6;
     static constexpr uint32_t W_EVENT3 = EVENT_ID7;
-    uint32_t wBufId = 0; // 用于DB计数
+    uint32_t wBufId = 0;  // 用于DB计数
     // mte1 <> mmad EventID
     static constexpr uint32_t L0AB_EVENT0 = EVENT_ID3;
     static constexpr uint32_t L0AB_EVENT1 = EVENT_ID4;
     uint32_t l0abBufId = 0;
     // mmad <> fixpipe EventID
-    static constexpr uint32_t L0C_EVENT0 = EVENT_ID0; // 每块L0C单独分配EVENT_ID
+    static constexpr uint32_t L0C_EVENT0 = EVENT_ID0;  // 每块L0C单独分配EVENT_ID
     static constexpr uint32_t L0C_EVENT1 = EVENT_ID1;
     static constexpr uint32_t L0C_EVENT2 = EVENT_ID2;
     static constexpr uint32_t L0C_EVENT3 = EVENT_ID3;
@@ -104,16 +111,16 @@ private:
 };
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::InitParams(const ConstInfo& constInfo,
-                                                                  const KeyPoolTools<COMP>& tools)
+__aicore__ inline void KeyPoolNormBlockCubeFullLoad<COMP>::InitParams(const ConstInfo& constInfo,
+                                                                      const KeyPoolNormTools<COMP>& tools)
 {
     this->constInfo_ = constInfo;
     this->tools_ = tools;
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::Init(__gm__ uint8_t* hidden_states, __gm__ uint8_t* wk,
-                                                            __gm__ uint8_t* gateWeight)
+__aicore__ inline void KeyPoolNormBlockCubeFullLoad<COMP>::Init(__gm__ uint8_t* hidden_states, __gm__ uint8_t* wk,
+                                                                __gm__ uint8_t* gateWeight)
 {
     hiddenStatesGm_.SetGlobalBuffer((__gm__ HIDDEN_STATES_T*)hidden_states);
     wkvGm_.SetGlobalBuffer((__gm__ HIDDEN_STATES_T*)wk);
@@ -121,7 +128,7 @@ __aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::Init(__gm__ uint8_t* hidd
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::InitBuffers(TPipe* pipe)
+__aicore__ inline void KeyPoolNormBlockCubeFullLoad<COMP>::InitBuffers(TPipe* pipe)
 {
     // L1
     // 1. coff=1时, mBase=256, kL1=256, X单次拷贝到L1的数据量最大为mBase*kL1*sizeof(BF16/FP16)=256*256*2=128K
@@ -138,15 +145,15 @@ __aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::InitBuffers(TPipe* pipe)
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::InitGlobalBuffers(const GlobalTensor<MM1_OUT_T>& kvMm1ResGm,
-                                                                         const GlobalTensor<MM1_OUT_T>& scoreMm1ResGm)
+__aicore__ inline void KeyPoolNormBlockCubeFullLoad<COMP>::InitGlobalBuffers(
+    const GlobalTensor<MM1_OUT_T>& kvMm1ResGm, const GlobalTensor<MM1_OUT_T>& scoreMm1ResGm)
 {
     this->kvMm1ResGm = kvMm1ResGm;
     this->scoreMm1ResGm = scoreMm1ResGm;
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::AllocEventID(TPipe* pipe)
+__aicore__ inline void KeyPoolNormBlockCubeFullLoad<COMP>::AllocEventID(TPipe* pipe)
 {
     SetFlag<HardEvent::MTE1_MTE2>(X_EVENT0);
     SetFlag<HardEvent::MTE1_MTE2>(X_EVENT1);
@@ -166,7 +173,7 @@ __aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::AllocEventID(TPipe* pipe)
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::FreeEventID(TPipe* pipe)
+__aicore__ inline void KeyPoolNormBlockCubeFullLoad<COMP>::FreeEventID(TPipe* pipe)
 {
     WaitFlag<HardEvent::MTE1_MTE2>(X_EVENT0);
     WaitFlag<HardEvent::MTE1_MTE2>(X_EVENT1);
@@ -186,43 +193,44 @@ __aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::FreeEventID(TPipe* pipe)
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::CopyXGmToL1(LocalTensor<HIDDEN_STATES_T> xL1Tensor,
-                                                                   uint32_t hIdx, uint32_t kBase)
+__aicore__ inline void KeyPoolNormBlockCubeFullLoad<COMP>::CopyXGmToL1(LocalTensor<HIDDEN_STATES_T> xL1Tensor,
+                                                                       uint32_t hIdx, uint32_t kBase)
 {
-    uint32_t copySeqCnt = constInfo_.mEnd - constInfo_.mStart; // info.dealSeqCnt; // 此基本块处理的长度
+    uint32_t copySeqCnt = constInfo_.mEnd - constInfo_.mStart;  // info.dealSeqCnt; // 此基本块处理的长度
 
     uint32_t xL1Offset = 0 * BlockElementNum<HIDDEN_STATES_T>();
-    uint64_t sIdx = constInfo_.mStart; // 起始s在整个T的起始点
+    uint64_t sIdx = constInfo_.mStart;  // 起始s在整个T的起始点
     uint64_t gmOffset = sIdx * constInfo_.hSize + hIdx;
     uint32_t nValue = copySeqCnt;
-    uint32_t dValue = kBase; // 拷贝的列数kBase
+    uint32_t dValue = kBase;  // 拷贝的列数kBase
     uint32_t srcDValue = constInfo_.hSize;
-    uint32_t dstNzC0Stride = Align(copySeqCnt, NZ_FRACTAL_DIM); // 1行变2行的行方向的偏移，需要16对齐
+    uint32_t dstNzC0Stride = Align(copySeqCnt, NZ_FRACTAL_DIM);  // 1行变2行的行方向的偏移，需要16对齐
     CopySingleMatrixNDToNZ(xL1Tensor[xL1Offset], hiddenStatesGm_[gmOffset], nValue, dValue, srcDValue, dstNzC0Stride);
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::CopyWeightGmToL1(LocalTensor<HIDDEN_STATES_T> wL1Tensor,
-                                                                        uint32_t hIdx, uint32_t kBase, uint32_t coffId)
+__aicore__ inline void KeyPoolNormBlockCubeFullLoad<COMP>::CopyWeightGmToL1(LocalTensor<HIDDEN_STATES_T> wL1Tensor,
+                                                                            uint32_t hIdx, uint32_t kBase,
+                                                                            uint32_t coffId)
 {
     uint64_t gmOffset = coffId * constInfo_.headDim * constInfo_.hSize + constInfo_.nStart * constInfo_.hSize + hIdx;
     uint32_t wkvL1Offset = 0;
     uint32_t wgateL1Offset =
-        constInfo_.dBaseSize * BlockElementNum<HIDDEN_STATES_T>(); // wgate与wkv的起始点相隔dBaseSize个32B
+        constInfo_.dBaseSize * BlockElementNum<HIDDEN_STATES_T>();  // wgate与wkv的起始点相隔dBaseSize个32B
     uint32_t nValue = constInfo_.dBaseSize;
     uint32_t dValue = kBase;
     uint32_t srcDValue = constInfo_.hSize;
     uint32_t dstNzC0Stride =
-        WEIGHT_MATRIX_NUM * constInfo_.dBaseSize; // 2: wkv和wgate各搬运dBaseSize行, dBaseSize需保证8的倍数
+        WEIGHT_MATRIX_NUM * constInfo_.dBaseSize;  // 2: wkv和wgate各搬运dBaseSize行, dBaseSize需保证8的倍数
     CopySingleMatrixNDToNZ(wL1Tensor[wkvL1Offset], wkvGm_[gmOffset], nValue, dValue, srcDValue, dstNzC0Stride);
     CopySingleMatrixNDToNZ(wL1Tensor[wgateL1Offset], wgateGm_[gmOffset], nValue, dValue, srcDValue, dstNzC0Stride);
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::LoadAToL0(LocalTensor<HIDDEN_STATES_T> aL0Tensor,
-                                                                 LocalTensor<HIDDEN_STATES_T> xL1Tensor,
-                                                                 uint32_t kStart, uint32_t kBase, uint32_t mStart,
-                                                                 uint32_t mDealSize)
+__aicore__ inline void KeyPoolNormBlockCubeFullLoad<COMP>::LoadAToL0(LocalTensor<HIDDEN_STATES_T> aL0Tensor,
+                                                                     LocalTensor<HIDDEN_STATES_T> xL1Tensor,
+                                                                     uint32_t kStart, uint32_t kBase, uint32_t mStart,
+                                                                     uint32_t mDealSize)
 {
     uint32_t mSize = constInfo_.mEnd - constInfo_.mStart;
 
@@ -242,10 +250,10 @@ __aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::LoadAToL0(LocalTensor<HID
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::LoadBToL0(LocalTensor<HIDDEN_STATES_T> bL0Tensor,
-                                                                 LocalTensor<HIDDEN_STATES_T> wL1Tensor,
-                                                                 uint32_t kStart, uint32_t kBase, uint32_t nStart,
-                                                                 uint32_t nDealSize)
+__aicore__ inline void KeyPoolNormBlockCubeFullLoad<COMP>::LoadBToL0(LocalTensor<HIDDEN_STATES_T> bL0Tensor,
+                                                                     LocalTensor<HIDDEN_STATES_T> wL1Tensor,
+                                                                     uint32_t kStart, uint32_t kBase, uint32_t nStart,
+                                                                     uint32_t nDealSize)
 {
     uint32_t nSize = WEIGHT_MATRIX_NUM * constInfo_.dBaseSize;
 
@@ -265,11 +273,11 @@ __aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::LoadBToL0(LocalTensor<HID
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::MatrixMmad(LocalTensor<T> cL0Tensor,
-                                                                  LocalTensor<HIDDEN_STATES_T> aL0Tensor,
-                                                                  LocalTensor<HIDDEN_STATES_T> bL0Tensor,
-                                                                  uint32_t mActSize, uint32_t nDealSize,
-                                                                  uint32_t kActSize, bool isInitL0C)
+__aicore__ inline void KeyPoolNormBlockCubeFullLoad<COMP>::MatrixMmad(LocalTensor<T> cL0Tensor,
+                                                                      LocalTensor<HIDDEN_STATES_T> aL0Tensor,
+                                                                      LocalTensor<HIDDEN_STATES_T> bL0Tensor,
+                                                                      uint32_t mActSize, uint32_t nDealSize,
+                                                                      uint32_t kActSize, bool isInitL0C)
 {
     MmadParams mmadParams;
     mmadParams.m = mActSize < 16 ? 16 : mActSize;
@@ -281,15 +289,15 @@ __aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::MatrixMmad(LocalTensor<T>
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::CopyOutMm1Res(const RunInfo& info, LocalTensor<T> cL0Tensor,
-                                                                     uint32_t coffId, uint32_t mStart,
-                                                                     uint32_t mDealSize, uint32_t nStart,
-                                                                     uint32_t nDealSize)
+__aicore__ inline void KeyPoolNormBlockCubeFullLoad<COMP>::CopyOutMm1Res(const RunInfo& info, LocalTensor<T> cL0Tensor,
+                                                                         uint32_t coffId, uint32_t mStart,
+                                                                         uint32_t mDealSize, uint32_t nStart,
+                                                                         uint32_t nDealSize)
 {
     // coffId=0, 存左矩阵的数据; coffId=1, 存右矩阵的数据
     FixpipeParamsV220 fixParams;
     fixParams.mSize = mDealSize;
-    fixParams.srcStride = Align(mDealSize, NZ_FRACTAL_DIM); // 需要16对齐
+    fixParams.srcStride = Align(mDealSize, NZ_FRACTAL_DIM);  // 需要16对齐
     fixParams.dstStride = constInfo_.headDim;
     fixParams.ndNum = 1;
 
@@ -310,13 +318,13 @@ __aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::CopyOutMm1Res(const RunIn
 }
 
 template <typename COMP>
-__aicore__ inline uint32_t KeyPoolBlockCubeFullLoad<COMP>::GetMSize(const RunInfo& info, uint32_t coffId)
+__aicore__ inline uint32_t KeyPoolNormBlockCubeFullLoad<COMP>::GetMSize(const RunInfo& info, uint32_t coffId)
 {
     return info.dealSeqCnt;
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::ComputeMm1(const RunInfo& info)
+__aicore__ inline void KeyPoolNormBlockCubeFullLoad<COMP>::ComputeMm1(const RunInfo& info)
 {
     uint32_t mSize = info.dealSeqCnt;
     if (mSize == 0) {
@@ -331,7 +339,7 @@ __aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::ComputeMm1(const RunInfo&
     // hSize为K_SIZE=512的倍数
     uint32_t hStart = constInfo_.kStart;
     uint32_t hSize = constInfo_.kEnd - constInfo_.kStart;
-    uint32_t hIdxStart = (constInfo_.aiCoreIdx % constInfo_.dBasicBlockNum) * K_L1_BASE; // 每组核内的h循环起始不同
+    uint32_t hIdxStart = (constInfo_.aiCoreIdx % constInfo_.dBasicBlockNum) * K_L1_BASE;  // 每组核内的h循环起始不同
     uint32_t kSize = K_L1_BASE;
     for (uint32_t h = 0; h < hSize; h += K_L1_BASE) {
         // h方向错位搬运
@@ -365,7 +373,7 @@ __aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::ComputeMm1(const RunInfo&
                     actMDealSize = mSize - mL0;
                 }
                 uint32_t nDealSize =
-                    WEIGHT_MATRIX_NUM * constInfo_.dBaseSize; // 2: wkv和wgate各搬运dBaseSize行, dBaseSize需保证8的倍数
+                    WEIGHT_MATRIX_NUM * constInfo_.dBaseSize;  // 2: wkv和wgate各搬运dBaseSize行, dBaseSize需保证8的倍数
                 uint32_t actNDealSize = N_L0_BASE;
                 for (uint32_t nL0 = 0; nL0 < nDealSize; nL0 += N_L0_BASE) {
                     if (nL0 + N_L0_BASE > nDealSize) {
@@ -413,6 +421,6 @@ __aicore__ inline void KeyPoolBlockCubeFullLoad<COMP>::ComputeMm1(const RunInfo&
     }
 }
 
-} // namespace KeyPool
+}  // namespace KeyPoolNorm
 
-#endif // KEY_POOL_BLOCK_CUBE_FULL_LOAD_H
+#endif  // KEY_POOL_NORM_BLOCK_CUBE_FULL_LOAD_H

@@ -1,6 +1,14 @@
-// Copyright (c) 2026 Huawei Technologies Co., Ltd.
-// Adapted from vllm-ascend c47d861a, attention/key_pool.
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
 
+// Adapted from vllm-ascend c47d861a, attention/key_pool.
 
 #include "register/op_def_registry.h"
 
@@ -12,8 +20,7 @@ public:
     static constexpr uint32_t ROTARY_MODE_VALUE = 1;
     static constexpr uint32_t STATE_CACHE_STRIDE_DIM0 = 0;
 
-    explicit Hy4KeyPool(const char *name)
-        : OpDef(name)
+    explicit Hy4KeyPool(const char* name) : OpDef(name)
     {
         this->Input("hidden_states")
             .ParamType(REQUIRED)
@@ -39,7 +46,7 @@ public:
             .ParamType(OPTIONAL)
             .DataTypeList({ge::DT_FLOAT})
             .FormatList({ge::FORMAT_ND})
-            .IgnoreContiguous(); // state_cache需要支持非连续，不使能aclnn自动转连续的功能
+            .IgnoreContiguous();  // state_cache需要支持非连续，不使能aclnn自动转连续的功能
         this->Input("cache_block_table")
             .ParamType(OPTIONAL)
             .DataTypeList({ge::DT_INT32})
@@ -73,9 +80,9 @@ public:
             .DynamicShapeSupportFlag(true)
             .NeedCheckSupportFlag(false)
             .PrecisionReduceFlag(true)
-            .ExtendCfgInfo("aclnnSupport.value", "support_aclnn"); // set value of aclnn support
+            .ExtendCfgInfo("aclnnSupport.value", "support_aclnn");  // set value of aclnn support
         this->AICore().AddConfig("ascend950", aicore_config);
     }
 };
-OP_ADD(Hy4KeyPool, optiling::KeyPoolCompileInfo);
-} // namespace ops
+OP_ADD(Hy4KeyPool, optiling::KeyPoolNormCompileInfo);
+}  // namespace ops

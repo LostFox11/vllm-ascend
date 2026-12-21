@@ -1,14 +1,21 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
 // Adapted from vllm-ascend c47d861a, attention/key_pool.
 
-
 /*!
- * \file key_pool_kernel_full_load.h
+ * \file key_pool_norm_kernel_full_load.h
  * \brief
  */
 
-#ifndef KEY_POOL_KERNEL_FULL_LOAD_H
-#define KEY_POOL_KERNEL_FULL_LOAD_H
+#ifndef KEY_POOL_NORM_KERNEL_FULL_LOAD_H
+#define KEY_POOL_NORM_KERNEL_FULL_LOAD_H
 
 #include "key_pool_comm_arch35.h"
 #include "key_pool_template_tiling_key.h"
@@ -19,14 +26,15 @@
 
 using namespace AscendC;
 
-namespace KeyPool {
+namespace KeyPoolNorm {
 template <typename COMP>
-class KeyPoolKernelFullLoad {
+class KeyPoolNormKernelFullLoad {
 public:
-    __aicore__ inline KeyPoolKernelFullLoad(TPipe* pipe, const optiling::KeyPoolTilingData* __restrict tilingData)
-        : pipe_(pipe),
-          tilingData_(tilingData)
-    {}
+    __aicore__ inline KeyPoolNormKernelFullLoad(TPipe* pipe,
+                                                const optiling::KeyPoolNormTilingData* __restrict tilingData)
+        : pipe_(pipe), tilingData_(tilingData)
+    {
+    }
 
     __aicore__ inline void Init(__gm__ uint8_t* hidden_states, __gm__ uint8_t* wk, __gm__ uint8_t* gateWeight,
                                 __gm__ uint8_t* stateCache, __gm__ uint8_t* ape, __gm__ uint8_t* cacheBlockTable,
@@ -66,7 +74,7 @@ private:
 
     // ==============================TilingData&TPipe==============================
     TPipe* pipe_;
-    const optiling::KeyPoolTilingData* __restrict tilingData_;
+    const optiling::KeyPoolNormTilingData* __restrict tilingData_;
     // ===========================Workspace Global Tensor===========================
     GlobalTensor<MM1_OUT_T> mm1KvResGm;
     GlobalTensor<MM1_OUT_T> mm1ScoreResGm;
@@ -75,13 +83,13 @@ private:
     GlobalTensor<MM1_OUT_T> Vec1InputKvGm;
     GlobalTensor<MM1_OUT_T> Vec1InputScoreGm;
     // ================================Task Info====================================
-    KeyPoolTools<COMP> tools_;
+    KeyPoolNormTools<COMP> tools_;
     ConstInfo constInfo{};
     uint32_t aiCoreIdx = 0;
 
     // ==============================Service Define==============================
-    KeyPoolBlockCubeFullLoad<COMP> blockCube_;
-    KeyPoolBlockVectorFullLoad<COMP> blockVec_;
+    KeyPoolNormBlockCubeFullLoad<COMP> blockCube_;
+    KeyPoolNormBlockVectorFullLoad<COMP> blockVec_;
 
     uint32_t loopTimes = 0;
     uint32_t cubeLoop = 0;
@@ -89,11 +97,11 @@ private:
 };
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernelFullLoad<COMP>::Init(__gm__ uint8_t* hidden_states, __gm__ uint8_t* wk,
-                                                         __gm__ uint8_t* gateWeight, __gm__ uint8_t* stateCache,
-                                                         __gm__ uint8_t* ape, __gm__ uint8_t* cacheBlockTable,
-                                                         __gm__ uint8_t* seqLens, __gm__ uint8_t* startPos,
-                                                         __gm__ uint8_t* pooledKeyOut, __gm__ uint8_t* workspace)
+__aicore__ inline void KeyPoolNormKernelFullLoad<COMP>::Init(__gm__ uint8_t* hidden_states, __gm__ uint8_t* wk,
+                                                             __gm__ uint8_t* gateWeight, __gm__ uint8_t* stateCache,
+                                                             __gm__ uint8_t* ape, __gm__ uint8_t* cacheBlockTable,
+                                                             __gm__ uint8_t* seqLens, __gm__ uint8_t* startPos,
+                                                             __gm__ uint8_t* pooledKeyOut, __gm__ uint8_t* workspace)
 {
     if ASCEND_IS_AIV {
         constInfo.aiCoreIdx = GetBlockIdx() / KP_AIV_PER_AIC;
@@ -144,7 +152,7 @@ __aicore__ inline void KeyPoolKernelFullLoad<COMP>::Init(__gm__ uint8_t* hidden_
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernelFullLoad<COMP>::InitTilingData()
+__aicore__ inline void KeyPoolNormKernelFullLoad<COMP>::InitTilingData()
 {
     constInfo.cmpRatio = tilingData_->baseParams.cmpRatio;
     constInfo.batchSize = tilingData_->baseParams.batchSize;
@@ -176,7 +184,7 @@ __aicore__ inline void KeyPoolKernelFullLoad<COMP>::InitTilingData()
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernelFullLoad<COMP>::CalcSplitCoreInfo()
+__aicore__ inline void KeyPoolNormKernelFullLoad<COMP>::CalcSplitCoreInfo()
 {
     // D方向的基本块数量
     constInfo.dBasicBlockNum = constInfo.headDim / constInfo.dBaseSize;
@@ -195,7 +203,7 @@ __aicore__ inline void KeyPoolKernelFullLoad<COMP>::CalcSplitCoreInfo()
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernelFullLoad<COMP>::InitWorkspace(__gm__ uint8_t* workspace)
+__aicore__ inline void KeyPoolNormKernelFullLoad<COMP>::InitWorkspace(__gm__ uint8_t* workspace)
 {
     uint64_t offset = 0;
     uint64_t mm1KvResStartOffset = offset;
@@ -226,7 +234,7 @@ __aicore__ inline void KeyPoolKernelFullLoad<COMP>::InitWorkspace(__gm__ uint8_t
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernelFullLoad<COMP>::ComputeMm1(const RunInfo& info)
+__aicore__ inline void KeyPoolNormKernelFullLoad<COMP>::ComputeMm1(const RunInfo& info)
 {
     CrossCoreWaitFlag<SYNC_MODE2, PIPE_FIX>(SYNC_V1_C1_FLAG + info.cubeDbIdx);
     blockCube_.ComputeMm1(info);
@@ -236,7 +244,7 @@ __aicore__ inline void KeyPoolKernelFullLoad<COMP>::ComputeMm1(const RunInfo& in
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernelFullLoad<COMP>::ComputeVec1(const Vec1RunInfo& info)
+__aicore__ inline void KeyPoolNormKernelFullLoad<COMP>::ComputeVec1(const Vec1RunInfo& info)
 {
     CrossCoreWaitFlag<SYNC_MODE2, PIPE_MTE2>(SYNC_C1_V1_FLAG + info.c1v1DbIdx);
     CrossCoreWaitFlag<SYNC_MODE0, PIPE_MTE2>(SYNC_V1_FLAG2 + info.c1v1DbIdx);
@@ -248,7 +256,7 @@ __aicore__ inline void KeyPoolKernelFullLoad<COMP>::ComputeVec1(const Vec1RunInf
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernelFullLoad<COMP>::AllocEventID()
+__aicore__ inline void KeyPoolNormKernelFullLoad<COMP>::AllocEventID()
 {
     if ASCEND_IS_AIC {
         blockCube_.AllocEventID(pipe_);
@@ -262,7 +270,7 @@ __aicore__ inline void KeyPoolKernelFullLoad<COMP>::AllocEventID()
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernelFullLoad<COMP>::FreeEventID()
+__aicore__ inline void KeyPoolNormKernelFullLoad<COMP>::FreeEventID()
 {
     if ASCEND_IS_AIC {
         for (int i = 0; i < constInfo.dbWorkspaceRatio; ++i) {
@@ -276,14 +284,14 @@ __aicore__ inline void KeyPoolKernelFullLoad<COMP>::FreeEventID()
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernelFullLoad<COMP>::CalcCubeParams(RunInfo& info)
+__aicore__ inline void KeyPoolNormKernelFullLoad<COMP>::CalcCubeParams(RunInfo& info)
 {
     info.cubeDbIdx = (cubeLoop++ & (constInfo.dbWorkspaceRatio - 1));
     info.dealSeqCnt = constInfo.mEnd - constInfo.mStart;
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernelFullLoad<COMP>::CalcV1Params(Vec1RunInfo& vec1Info)
+__aicore__ inline void KeyPoolNormKernelFullLoad<COMP>::CalcV1Params(Vec1RunInfo& vec1Info)
 {
     vec1Info.c1v1DbIdx = (vec1Loop++ & (constInfo.dbWorkspaceRatio - 1));
     for (uint32_t bIdx = 0; bIdx < constInfo.batchSize; ++bIdx) {
@@ -297,7 +305,7 @@ __aicore__ inline void KeyPoolKernelFullLoad<COMP>::CalcV1Params(Vec1RunInfo& ve
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernelFullLoad<COMP>::Process()
+__aicore__ inline void KeyPoolNormKernelFullLoad<COMP>::Process()
 {
     // 所有batch的有效序列都为0时, 直接退出
     if (constInfo.batchSize == 0) {
@@ -323,6 +331,6 @@ __aicore__ inline void KeyPoolKernelFullLoad<COMP>::Process()
     FreeEventID();
 }
 
-} // namespace KeyPool
+}  // namespace KeyPoolNorm
 
-#endif // KEY_POOL_KERNEL_FULL_LOAD_H
+#endif  // KEY_POOL_NORM_KERNEL_FULL_LOAD_H

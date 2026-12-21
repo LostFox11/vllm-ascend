@@ -5,7 +5,8 @@
 
 #include <stdint.h>
 
-// Shared by the metadata producer, compute kernel and host protocol tests.
+// The device producer and host tests share scheduling code. Only the wire
+// format in pool_key_indexer_plan.h is needed by the compute kernel.
 #ifdef PKI_HOST_TEST
 #define PKI_INLINE inline
 #else
@@ -13,12 +14,7 @@
 #endif
 
 namespace pki {
-constexpr uint32_t kVersion = 4;
-constexpr uint32_t kRows = 16;
-constexpr uint32_t kPools = 256;
-constexpr uint32_t kCandidates = 512;
-constexpr uint32_t kPairBytes = 8;
-constexpr uint32_t kMaxCores = 64;
+constexpr uint32_t CandidateScoreBytes = sizeof(float), CandidateIdBytes = sizeof(uint32_t);
 constexpr uint32_t kNoMerge = UINT32_MAX;
 
 struct Header {
@@ -57,29 +53,50 @@ PKI_INLINE uint32_t Min(uint32_t a, uint32_t b)
 }
 PKI_INLINE uint32_t History(uint32_t position)
 {
-    return position >> 2;
+    return position / pki_plan::PoolTokens;
 }
 PKI_INLINE uint32_t CurrentCount(uint32_t position)
 {
-    return (position & 3U) + 1;
+    return position % pki_plan::PoolTokens + 1;
 }
 PKI_INLINE uint32_t CurrentOffset(uint32_t position)
 {
-    return 4 * Min(History(position), 511);
+    return pki_plan::PoolTokens * Min(History(position), pki_plan::Slots - 1);
+}
+
+// Assign the incomplete wave to the shortest histories. The final shard
+// absorbs the residue after aligning the other shards to the Cube tile.
+template <class JobPtr>
+PKI_INLINE void ScheduleWave(JobPtr jobs, uint32_t groups, uint32_t parts, uint32_t start)
+{
+    for (uint32_t group = 0; group < groups; ++group) {
+        const uint32_t row = group * pki_plan::LaunchRows;
+        const uint32_t end = History(start + row + pki_plan::LaunchRows - 1);
+        const uint32_t stride = end / (parts * pki_plan::ShardAlignment) * pki_plan::ShardAlignment;
+        for (uint32_t part = 0; part < parts; ++part) {
+            const uint32_t core = group * parts + part;
+            jobs[core].row = row;
+            jobs[core].begin = part * stride;
+            jobs[core].count = part + 1 == parts ? end - part * stride : stride;
+        }
+    }
+    for (uint32_t core = 0; core < pki_plan::CoreGroups; ++core)
+        jobs[core].mergeRow = pki_plan::VectorLanesPerCore * core;
 }
 
 // Inputs are normalized lengths, never cumulative endpoints or physical PA capacity.
 // The caller supplies physical row offsets (packed, padded or paged).
 PKI_INLINE bool Normalize(Batch& b, int64_t rows, int64_t pools, int64_t tail, uint64_t qOffset, uint64_t poolOffset)
 {
-    if (rows < 0 || pools < 0 || pools > INT32_MAX / 4 || tail < 0 || tail > 3 || rows > 4 * pools + tail) {
+    if (rows < 0 || pools < 0 || pools > pki_plan::MaxPools || tail < 0 || tail >= pki_plan::PoolTokens ||
+        rows > pki_plan::PoolTokens * pools + tail) {
         return false;
     }
     b = {qOffset,
          poolOffset,
          static_cast<uint32_t>(rows),
          static_cast<uint32_t>(pools),
-         static_cast<uint32_t>(4 * pools + tail - rows),
+         static_cast<uint32_t>(pki_plan::PoolTokens * pools + tail - rows),
          1};
     return true;
 }
@@ -89,7 +106,7 @@ PKI_INLINE bool Normalize(Batch& b, int64_t rows, int64_t pools, int64_t tail, u
 PKI_INLINE uint32_t SplitCount(uint32_t tiles, uint32_t budget, uint32_t minTiles)
 {
     uint32_t splits = 1;
-    while (splits < 8 && splits * 2 <= budget && splits * 2 <= tiles / minTiles) {
+    while (splits < pki_plan::MaxWaveParts && splits * 2 <= budget && splits * 2 <= tiles / minTiles) {
         splits *= 2;
     }
     return splits;
@@ -101,11 +118,11 @@ PKI_INLINE void Schedule(HeaderPtr h, BatchPtr batches, OffsetPtr offsets, TaskP
                          uint32_t minTiles)
 {
     const uint32_t cores = h->cores;
-    if (!cores || cores > kMaxCores || !minTiles || !h->batches) {
+    if (!cores || cores > pki_plan::CoreGroups || !minTiles || !h->batches) {
         h->status = BadConfig;
         return;
     }
-    const uint32_t tile = h->qTile ? h->qTile : kRows;
+    const uint32_t tile = h->qTile ? h->qTile : pki_plan::PrefillTile;
     uint64_t tiles = 0;
     for (uint32_t i = 0; i < h->batches; ++i) {
         tiles += CeilDiv(batches[i].rows, tile);
@@ -118,7 +135,7 @@ PKI_INLINE void Schedule(HeaderPtr h, BatchPtr batches, OffsetPtr offsets, TaskP
         uint32_t splits = 1;
         if (rows && rows <= tile && budget > 1) {
             const uint32_t end = History(batches[i].start + rows - 1);
-            splits = SplitCount(CeilDiv(end, kPools), budget, minTiles);
+            splits = SplitCount(CeilDiv(end, pki_plan::TilePools), budget, minTiles);
         }
         batches[i].splits = splits;
         count += static_cast<uint64_t>(CeilDiv(rows, tile)) * splits;
@@ -141,7 +158,7 @@ PKI_INLINE void Schedule(HeaderPtr h, BatchPtr batches, OffsetPtr offsets, TaskP
         for (uint32_t q = 0; q < batches[i].rows; q += tile) {
             const uint32_t rows = Min(tile, batches[i].rows - q);
             const uint32_t end = History(batches[i].start + q + rows - 1);
-            const uint32_t units = CeilDiv(end, kPools);
+            const uint32_t units = CeilDiv(end, pki_plan::TilePools);
             if (splits > 1) {
                 merges[group].partialOffset = bytes;
                 merges[group].outputRow = batches[i].qOffset + q;
@@ -149,15 +166,16 @@ PKI_INLINE void Schedule(HeaderPtr h, BatchPtr batches, OffsetPtr offsets, TaskP
                 merges[group].rows = rows;
                 merges[group].batch = i;
                 merges[group].reserved = 0;
-                bytes += static_cast<uint64_t>(rows) * splits * kCandidates * kPairBytes;
+                bytes +=
+                    static_cast<uint64_t>(rows) * splits * pki_plan::Slots * (CandidateScoreBytes + CandidateIdBytes);
             }
             for (uint32_t j = 0; j < splits; ++j, ++issued) {
                 const uint32_t slot = offsets[issued % cores] + issued / cores;
                 tasks[slot].batch = i;
                 tasks[slot].qBegin = q;
                 tasks[slot].rows = rows;
-                tasks[slot].kBegin = (units * j / splits) * kPools;
-                tasks[slot].kEnd = Min(end, (units * (j + 1) / splits) * kPools);
+                tasks[slot].kBegin = (units * j / splits) * pki_plan::TilePools;
+                tasks[slot].kEnd = Min(end, (units * (j + 1) / splits) * pki_plan::TilePools);
                 tasks[slot].split = j;
                 tasks[slot].merge = splits > 1 ? group : kNoMerge;
                 uint32_t policy = 0;

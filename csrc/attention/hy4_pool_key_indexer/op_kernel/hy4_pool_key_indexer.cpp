@@ -1,6 +1,5 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
 // Licensed under CANN Open Software License Agreement Version 2.0.
-// Copyright (c) 2026 Huawei Technologies Co., Ltd.
 // FP8 NZ loads and mode-4 handoff derived from ops-transformer QLIV2 Fast arch35.
 #include "kernel_operator.h"
 #include "pool_key_indexer_tiling.h"
@@ -27,8 +26,26 @@ constexpr FixpipeConfig handoff{CO2Layout::ROW_MAJOR, true};
 // Stage one tile in scalar registers and combine consecutive physical runs.
 struct PageTile {
     uint32_t id[8];
-    __aicore__ inline void Fetch(__gm__ int32_t* pages, uint32_t col, uint32_t end, uint32_t page)
+    __aicore__ inline void Fetch(__gm__ int32_t* pages, uint32_t col, uint32_t end, uint32_t page, uint32_t origin)
     {
+        // K and its scale share virtual 16-pool addresses. A shard may start
+        // inside a physical page. Do not read a page past the shard's last tile.
+        col += origin;
+        end += origin;
+        if (page != wire::PagePools && page != wire::LargePage) {
+            const uint32_t units = page / wire::PagePools;
+            uint32_t logical = col / page, offset = (col % page) / wire::PagePools;
+            uint32_t physical = uint32_t(pages[logical]) * units;
+#pragma unroll
+            for (uint32_t i = 0; i < 8; ++i) {
+                if (offset == units && col + i * wire::PagePools < end) {
+                    physical = uint32_t(pages[++logical]) * units;
+                    offset = 0;
+                }
+                id[i] = physical + offset++;
+            }
+            return;
+        }
         // A 128-pool block covers exactly one tile. Present eight virtual
         // 16-pool pages to the existing contiguous DMA and tail paths.
         if (page == wire::LargePage) {
@@ -82,7 +99,9 @@ __aicore__ inline void Cube(GlobalTensor<F8> q, GlobalTensor<F8> k, __gm__ int32
     load.srcStride = 8;
     load.dstStride = 8;
     PageTile tile;
-    if constexpr (!Single && !Pair && Rows < 4) tile.Fetch(pages, 0, end, page);
+    if constexpr (!Single && !Pair && Rows < 4) {
+        if (end && page != storage::Tile) tile.Fetch(pages, 0, end, page, origin);
+    }
     for (uint32_t g = 0; g < end; g += 128) {
         uint16_t slot = (g / 128) & 1;
         if (g >= 256) WaitFlag<HardEvent::MTE1_MTE2>(slot);
@@ -102,7 +121,13 @@ __aicore__ inline void Cube(GlobalTensor<F8> q, GlobalTensor<F8> k, __gm__ int32
             nd.nValue = end - g < 128 ? end - g : 128;
             DataCopy(ka[slot * keyTile], k[g * storage::Dimension], nd);
         } else {
-            if (g + 128 <= end) {
+            // Shard starts are tile aligned. A tile-sized page needs just one
+            // physical address, even for the final partial tile.
+            if (page == storage::Tile) {
+                const uint64_t physical = pages[(origin + g) / storage::Tile];
+                nd.nValue = end - g < storage::Tile ? end - g : storage::Tile;
+                DataCopy(ka[slot * keyTile], k[physical * keyTile], nd);
+            } else if (g + 128 <= end) {
                 if (tile.Continuous()) {
                     nd.nValue = 128;
                     DataCopy(ka[slot * keyTile], k[uint64_t(tile.id[0]) * wire::PagePools * storage::Dimension], nd);
@@ -122,7 +147,7 @@ __aicore__ inline void Cube(GlobalTensor<F8> q, GlobalTensor<F8> k, __gm__ int32
                              k[uint64_t(tile.id[j / wire::PagePools]) * wire::PagePools * storage::Dimension], nd);
                 }
             }
-            if (g + 128 < end) tile.Fetch(pages, g + 128, end, page);
+            if (page != storage::Tile && g + 128 < end) tile.Fetch(pages, g + 128, end, page, origin);
         }
         Fence<HardEvent::MTE2_MTE1>();
         if (g >= 256) WaitFlag<HardEvent::M_MTE1>(slot);
@@ -139,7 +164,7 @@ __aicore__ inline void Cube(GlobalTensor<F8> q, GlobalTensor<F8> k, __gm__ int32
         if (g >= 128 * depth) WaitFlag<HardEvent::FIX_M>(dstSlot);
         Mmad(c[dstSlot * Layout::accum], a, b[slot * keyTile], mm);
         if (g + 256 < end) SetFlag<HardEvent::M_MTE1>(slot);
-        // 16Q uses one 64 KiB dot slot per AIV; L1 and L0B stay double buffered.
+        // Each consumer releases its own ping-pong slot before FIX overwrites it.
         slot = dstSlot;
         Fence<HardEvent::M_FIX>();
         CrossCoreWaitFlag<4, PIPE_FIX>(slot);
@@ -275,35 +300,6 @@ __simd_vf__ inline void Quantile(__ubuf__ uint16_t* keys, __ubuf__ uint32_t* sta
     }
 }
 
-// Single bounded stream; retain every threshold tie in original order.
-__simd_vf__ inline void Filter(__ubuf__ uint16_t* keys, __ubuf__ uint32_t* ids, __ubuf__ uint32_t* count, uint16_t n,
-                               uint16_t threshold)
-{
-    Reg::RegTensor<uint16_t> key, packed, total, next;
-    Reg::RegTensor<int16_t> index;
-    Reg::RegTensor<uint32_t> sum;
-    auto m = Reg::CreateMask<uint16_t, Reg::MaskPattern::ALL>();
-    auto w = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
-    Reg::Duplicate(total, uint16_t(0));
-    Reg::ClearSpr<SpecialPurposeReg::AR>();
-    Reg::UnalignRegForStore cache;
-    auto ptr = reinterpret_cast<__ubuf__ uint16_t*>(ids);
-    for (uint16_t j = 0; j < n; j += 128) {
-        Reg::MaskReg keep;
-        Reg::LoadAlign(key, keys + j);
-        Reg::Arange(index, int16_t(j));
-        Reg::Compares<uint16_t, CMPMODE::GE>(keep, key, threshold, m);
-        Reg::Adds(next, total, uint16_t(1), m);
-        Reg::Select(total, next, total, keep);
-        Reg::Squeeze<uint16_t, Reg::GatherMaskMode::STORE_REG>(
-            packed, reinterpret_cast<Reg::RegTensor<uint16_t>&>(index), keep);
-        Reg::StoreUnAlign<uint16_t, Reg::PostLiteral::POST_MODE_UPDATE>(ptr, packed, cache);
-    }
-    Reg::StoreUnAlignPost(ptr, cache);
-    Reg::Reduce<Reg::ReduceType::SUM>(sum, total, m);
-    Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_FIRST_ELEMENT_B32>(count, sum, w);
-}
-
 // Stable within each stream. Truncating the concatenation only drops ties.
 __simd_vf__ inline void SelectStable(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* stream, uint16_t n,
                                      __ubuf__ uint32_t* state)
@@ -400,41 +396,23 @@ __simd_vf__ inline void Carry511(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* sel
     }
 }
 
-template <bool Filtered>
-__simd_vf__ inline void Collect(__ubuf__ uint16_t* src, __ubuf__ float* dst, __ubuf__ uint32_t* ids,
-                                __ubuf__ uint16_t* selected, uint16_t n, uint32_t base)
+// Zero history has no valid source for a gather, even if its result is masked.
+__simd_vf__ inline void CurrentPrefix(__ubuf__ int32_t* dst, int32_t visible)
 {
-    auto m = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
-    // Encode as finite FP32 1.key for Sort/MrgSort; identical across windows.
-    Reg::RegTensor<uint16_t> idx, value, high, zero;
-    Reg::RegTensor<uint32_t> a, b;
-    Reg::Duplicate(high, uint16_t(0x3f80));
-    Reg::Duplicate(zero, uint16_t(0));
-    auto& lo = reinterpret_cast<Reg::RegTensor<uint16_t>&>(a);
-    auto& hi = reinterpret_cast<Reg::RegTensor<uint16_t>&>(b);
-    for (uint16_t j = 0; j < n; j += 128) {
-        if constexpr (Filtered) {
-            Reg::LoadAlign(idx, selected + j);
-            uint32_t left = n - j;
-            auto live = Reg::UpdateMask<uint16_t>(left);
-            Reg::Gather(value, src, idx, live);
-            Reg::Interleave(lo, hi, idx, zero);
-            Reg::Adds(a, a, base, m);
-            Reg::Adds(b, b, base, m);
-            Reg::StoreAlign(ids + j, a, m);
-            Reg::StoreAlign(ids + j + 64, b, m);
-        } else
-            Reg::LoadAlign(value, src + j);
-        Reg::Interleave(lo, hi, value, high);
-        Reg::StoreAlign(reinterpret_cast<__ubuf__ uint32_t*>(dst + j), a, m);
-        Reg::StoreAlign(reinterpret_cast<__ubuf__ uint32_t*>(dst + j + 64), b, m);
-    }
+    constexpr uint16_t lanes = storage::Register / sizeof(int32_t);
+    auto all = Reg::CreateMask<int32_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<int32_t> lane, pad, first;
+    Reg::MaskReg active;
+    Reg::Arange(lane, int32_t(0));
+    Reg::Duplicate(pad, int32_t(-1), all);
+    Reg::Compares<int32_t, CMPMODE::LT>(active, lane, visible, all);
+    Reg::Select(first, lane, pad, active);
+    Reg::StoreAlign(dst, first, all);
+    for (uint16_t j = lanes; j < wire::FastTokens; j += lanes) Reg::StoreAlign(dst + j, pad, all);
 }
 
-// Gather uses element offsets. Generate all four token lanes per pair and
-// select the causal prefix in registers, without a scalar UB round trip.
-template <bool Dense = false>
-__simd_vf__ inline void Expand(__ubuf__ int32_t* dst, __ubuf__ int32_t* pairs, int32_t count, int32_t history,
+// Each selected logical pool ID produces four consecutive token indices.
+__simd_vf__ inline void Expand(__ubuf__ int32_t* dst, __ubuf__ int32_t* ids, int32_t count, int32_t history,
                                int32_t tail)
 {
     auto all = Reg::CreateMask<int32_t, Reg::MaskPattern::ALL>();
@@ -446,13 +424,11 @@ __simd_vf__ inline void Expand(__ubuf__ int32_t* dst, __ubuf__ int32_t* pairs, i
     Reg::Duplicate(pad, int32_t(-1), all);
     Reg::Arange(lane, int32_t(0));
     Reg::ShiftRights(group, lane, int16_t(2), all);
-    Reg::ShiftLefts(offset, group, int16_t(1), all);
-    Reg::Adds(offset, offset, int32_t(1), all);
-    if constexpr (Dense) offset = group;
+    offset = group;
     Reg::ShiftLefts(group, group, int16_t(2), all);
     Reg::Sub(group, lane, group, all);
     for (uint16_t j = 0; j < 32; ++j) {
-        Reg::Gather(token, pairs + (Dense ? 16 : 32) * j, (Reg::RegTensor<uint32_t>&)offset, all);
+        Reg::Gather(token, ids + 16 * j, (Reg::RegTensor<uint32_t>&)offset, all);
         Reg::ShiftLefts(token, token, int16_t(2), all);
         Reg::Add(token, token, group, all);
         Reg::Adds(last, lane, history - count, all);
@@ -483,14 +459,14 @@ __simd_vf__ inline void PadScan(__ubuf__ uint16_t* keys, uint16_t valid)
 template <uint32_t Rows, bool Long = false>
 __aicore__ inline void Vector(__gm__ float* w, __gm__ float* qs, GlobalTensor<float> ks, __gm__ int32_t* pages,
                               uint32_t end, uint32_t t, GlobalTensor<int32_t> out, __gm__ uint16_t* partial = nullptr,
-                              uint32_t origin = 0, __gm__ uint16_t* raw = nullptr, uint32_t page = wire::PagePools)
+                              uint32_t origin = 0, __gm__ uint16_t* raw = nullptr, uint32_t page = wire::PagePools,
+                              uint32_t listPitch = storage::RowWords)
 {
-    // BSND: finish the full row before selection. After the final FIX
-    // handoff, recycle dots and scales for sort and merge scratch.
+    // Compact prefill fits in a single window. Streaming and split tasks
+    // publish selected IDs or carry their 511 winners to the next window.
     using Layout = storage::VectorLayout<Rows, Long>;
     constexpr uint32_t Window = Layout::window;
     LocalTensor<uint16_t> allKeys(TPosition::VECCALC, Layout::Keys::offset, Layout::Keys::count);
-    LocalTensor<float> scores(TPosition::VECCALC, Layout::Scores::offset, Window);
     LocalTensor<float> keyScale(TPosition::VECCALC, Layout::Scales::offset, Window);
     LocalTensor<uint32_t> ids(TPosition::VECCALC, Layout::Ids::offset, Layout::Ids::count);
     LocalTensor<float> pairs(TPosition::VECCALC, Layout::Pairs::offset, Layout::Pairs::count);
@@ -504,23 +480,26 @@ __aicore__ inline void Vector(__gm__ float* w, __gm__ float* qs, GlobalTensor<fl
     DataCopy(params, weights, interleaved);
     DataCopy(params[16], scales, interleaved);
     CrossCoreSetFlag<4, PIPE_V>(0);
-    if constexpr (Rows != 8) CrossCoreSetFlag<4, PIPE_V>(1);
+    CrossCoreSetFlag<4, PIPE_V>(1);
     Fence<HardEvent::MTE2_V>();
     PrepareWeights<Rows>(reinterpret_cast<__ubuf__ float*>(params.GetPhyAddr()));
     PipeBarrier<PIPE_V>();
-    auto order = pairs.ReinterpretCast<int32_t>();
-    uint32_t savedList[Rows];
-    for (uint32_t i = 0; i < Rows; ++i) savedList[i] = 2 * Window + 1024 * i;
     for (uint32_t g = 0; g < end; g += 128) {
-        uint16_t slot = Rows == 8 ? 0 : (g / 128) & 1;
+        uint16_t slot = (g / 128) & 1;
         LocalTensor<float> dots(TPosition::VECCALC, slot * sizeof(float) * Layout::dots, Layout::dots);
         // PA: issue the next page set before waiting for this one. Drain on
         // the window boundary before V_MTE2 allows reuse of the scale buffer.
         if constexpr (Rows < 4) {
             for (uint32_t col = g + (g % Window ? 128 : 0); col <= g + 128 && col < end; col += 128) {
                 if (col != g && col % Window == 0) break;
+                if (page == storage::Tile) {
+                    const uint64_t physical = pages[(origin + col) / storage::Tile];
+                    DataCopy(keyScale[col % Window], ks[physical * storage::Tile], storage::Tile);
+                    SetFlag<HardEvent::MTE2_V>((col / storage::Tile) & 1);
+                    continue;
+                }
                 PageTile tile;
-                tile.Fetch(pages, col, end, page);
+                tile.Fetch(pages, col, end, page, origin);
                 if (col + 128 <= end) {
                     if (tile.Continuous())
                         DataCopy(keyScale[col % Window], ks[uint64_t(tile.id[0]) * 16], 128);
@@ -576,10 +555,12 @@ __aicore__ inline void Vector(__gm__ float* w, __gm__ float* qs, GlobalTensor<fl
             if (raw) {
                 GlobalTensor<uint16_t> shard;
                 shard.SetGlobalBuffer(raw);
-                uint16_t blocks = (end + 15) / 16;
+                constexpr uint32_t poolsPerBlock = storage::Block / sizeof(uint16_t);
+                uint16_t blocks = (end + poolsPerBlock - 1) / poolsPerBlock;
                 Fence<HardEvent::V_MTE3>();
                 DataCopy(shard, allKeys,
-                         DataCopyParams{3, blocks, uint16_t(Window / 16 - blocks), uint16_t(1536 - blocks)});
+                         DataCopyParams{Rows, blocks, uint16_t(Window / poolsPerBlock - blocks),
+                                        uint16_t(wire::RawPoolsPerRow / poolsPerBlock - blocks)});
                 return;
             }
             // Short shards need no carry. Keep the three CDF states separate
@@ -588,7 +569,7 @@ __aicore__ inline void Vector(__gm__ float* w, __gm__ float* qs, GlobalTensor<fl
                 LocalTensor<uint16_t> winners(TPosition::VECCALC, Layout::carryBase, Rows * storage::ShardWords);
                 auto buf = reinterpret_cast<__ubuf__ uint16_t*>(allKeys.GetPhyAddr());
                 auto state = reinterpret_cast<__ubuf__ uint32_t*>(tmp.GetPhyAddr());
-                auto stream = reinterpret_cast<__ubuf__ uint16_t*>(pairs.GetPhyAddr());
+                auto stream = reinterpret_cast<__ubuf__ uint16_t*>(ids.GetPhyAddr());
                 uint32_t scan = (end + 255) & ~255U;
                 PipeBarrier<PIPE_V>();
 #pragma unroll
@@ -611,17 +592,17 @@ __aicore__ inline void Vector(__gm__ float* w, __gm__ float* qs, GlobalTensor<fl
                     Quantile<true>(buf + r * Window, state + r * storage::StatePitch, scan);
                 PipeBarrier<PIPE_V>();
 #pragma unroll
-                for (uint32_t r = 0; r < 3; ++r)
-                    SelectStable(buf + r * Window, stream + r * Window, scan, state + r * storage::StatePitch);
-                PipeBarrier<PIPE_V>();
-#pragma unroll
-                for (uint32_t r = 0; r < 3; ++r)
-                    Carry511<true>(buf + r * Window, stream + r * Window, nullptr,
+                for (uint32_t r = 0; r < 3; ++r) {
+                    SelectStable(buf + r * Window, stream, scan, state + r * storage::StatePitch);
+                    PipeBarrier<PIPE_V>();
+                    Carry511<true>(buf + r * Window, stream, nullptr,
                                    reinterpret_cast<__ubuf__ uint16_t*>(winners.GetPhyAddr()) + r * 1024, origin);
+                    PipeBarrier<PIPE_V>();
+                }
                 GlobalTensor<uint16_t> shard;
                 shard.SetGlobalBuffer(partial);
                 Fence<HardEvent::V_MTE3>();
-                DataCopy(shard, winners, DataCopyParams{3, 64, 0, 192});
+                DataCopy(shard, winners, DataCopyParams{3, 64, 0, uint16_t((listPitch - storage::ShardWords) / 16)});
                 return;
             }
         }
@@ -629,10 +610,8 @@ __aicore__ inline void Vector(__gm__ float* w, __gm__ float* qs, GlobalTensor<fl
         for (uint32_t i = 0; i < Rows; ++i) {
             uint32_t history = (t + i) / 4;
             if (partial && history > end) history = end;
-            uint32_t saved = savedList[i];
             if (history <= base) continue;
             uint32_t valid = history - base > Window ? Window : history - base;
-            bool filtered = false;
             auto keys =
                 reinterpret_cast<__ubuf__ uint16_t*>(allKeys[keyPitch * i + (Long ? wire::Slots : 0)].GetPhyAddr());
             // Wide single-window selection must not widen in place over the
@@ -645,9 +624,8 @@ __aicore__ inline void Vector(__gm__ float* w, __gm__ float* qs, GlobalTensor<fl
             PipeBarrier<PIPE_V>();
             // arch35/vf/vf_fast_topk.h RepairPadding / FindThresholdMxVF:
             // pad below all finite ordered keys before the two CDF passes.
-            bool single = !partial && !base && g + 128 >= end;
             if constexpr (Rows < 4 || Long) {
-                if (!single) {
+                if (partial || base || g + storage::Tile < end) {
                     LocalTensor<uint16_t> work(
                         TPosition::VECCALC,
                         Long ? Layout::Keys::offset + i * keyPitch * sizeof(uint16_t) : Layout::Pairs::offset,
@@ -658,7 +636,10 @@ __aicore__ inline void Vector(__gm__ float* w, __gm__ float* qs, GlobalTensor<fl
                     auto prev = carry[(base / Window % 2) * 1024];
                     auto next = carry[(1 - base / Window % 2) * 1024];
                     uint32_t prefix = base ? 512 : 0;
-                    if (base) Adds(work.ReinterpretCast<int16_t>(), prev.ReinterpretCast<int16_t>(), int16_t(0), 512);
+                    // Long prefill reserves a prefix before each row's scores.
+                    // Stage it at the end of selection, outside the next scan.
+                    if (base && !Long)
+                        Adds(work.ReinterpretCast<int16_t>(), prev.ReinterpretCast<int16_t>(), int16_t(0), 512);
                     if (base && !Long)
                         Adds(work[prefix].ReinterpretCast<int16_t>(), allKeys[Window * i].ReinterpretCast<int16_t>(),
                              int16_t(0), Window);
@@ -688,36 +669,39 @@ __aicore__ inline void Vector(__gm__ float* w, __gm__ float* qs, GlobalTensor<fl
                     else
                         Carry511<false>(buf, stream, prior, winners, origin + base - prefix);
                     PipeBarrier<PIPE_V>();
+                    if constexpr (Long) {
+                        if (history > base + Window)
+                            Adds(work.ReinterpretCast<int16_t>(), next.ReinterpretCast<int16_t>(), int16_t(0),
+                                 wire::Slots);
+                    }
                     if (history <= base + Window) {
                         if (partial) {
                             GlobalTensor<uint16_t> shard;
-                            shard.SetGlobalBuffer(partial + (Long ? wire::WaveListWords : storage::RowWords) * i);
+                            shard.SetGlobalBuffer(partial + (Long ? wire::WaveListWords : listPitch) * i);
                             Fence<HardEvent::V_MTE3>();
                             DataCopy(shard, next, 1024);
                             // Each row has its own carry; the caller drains MTE3
                             // before the shard barrier and UB reuse.
-                            savedList[i] = 0;
                             continue;
                         }
                         if (!finalIds) {
                             Widen511(winners + 512, reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()));
                             PipeBarrier<PIPE_V>();
                         }
-                        Expand<true>(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
-                                     finalIds ? reinterpret_cast<__ubuf__ int32_t*>(winners)
-                                              : reinterpret_cast<__ubuf__ int32_t*>(ids.GetPhyAddr()),
-                                     2044, 4 * history, 2045 + (t + i) % 4);
+                        Expand(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
+                               finalIds ? reinterpret_cast<__ubuf__ int32_t*>(winners)
+                                        : reinterpret_cast<__ubuf__ int32_t*>(ids.GetPhyAddr()),
+                               2044, 4 * history, 2045 + (t + i) % 4);
                         Fence<HardEvent::V_MTE3>();
                         DataCopy(out[i * 2048], dst, 2048);
                         Fence<HardEvent::MTE3_V>();
-                        savedList[i] = 0;
                     }
                     continue;
                 }
             }
-            if (single && valid <= 511) {
+            if (valid < wire::Slots) {
                 ArithProgression<int32_t>(ids.ReinterpretCast<int32_t>(), 0, 1, 512);
-            } else if (valid >= 768 || single) {
+            } else {
                 uint32_t scan = (valid + 255) & ~255U;
                 if (scan != valid) {
                     PadScan(keys + scan - 256, valid % 256);
@@ -727,100 +711,19 @@ __aicore__ inline void Vector(__gm__ float* w, __gm__ float* qs, GlobalTensor<fl
                 Quantile<false>(keys, state, scan);
                 PipeBarrier<PIPE_V>();
                 Quantile<true>(keys, state, scan);
-                if (single) {
-                    PipeBarrier<PIPE_V>();
-                    auto stream = reinterpret_cast<__ubuf__ uint16_t*>(selected);
-                    SelectStable(keys, stream, scan, state);
-                    PipeBarrier<PIPE_V>();
-                    Widen511(stream, reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()));
-                } else {
-                    Fence<HardEvent::V_S>();
-                    auto words = tmp.ReinterpretCast<uint32_t>();
-                    uint32_t threshold = words.GetValue(0) * 256 + words.GetValue(storage::LowWord);
-                    Fence<HardEvent::S_V>();
-                    Filter(keys, selected, state, scan, threshold);
-                    Fence<HardEvent::V_S>();
-                    uint32_t count = words.GetValue(0);
-                    Fence<HardEvent::S_V>();
-                    if (count >= 511 && count < valid) {
-                        valid = count;
-                        filtered = true;
-                    }
-                }
-            }
-            if (single) {
                 PipeBarrier<PIPE_V>();
-                uint32_t n = history < 511 ? history : 511;
-                Expand<true>(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
-                             reinterpret_cast<__ubuf__ int32_t*>(ids.GetPhyAddr()), 4 * n, 4 * history,
-                             4 * n + 1 + (t + i) % 4);
-                Fence<HardEvent::V_MTE3>();
-                DataCopy(out[i * 2048], dst, 2048);
-                Fence<HardEvent::MTE3_V>();
-                savedList[i] = 0;
-                continue;
-            }
-            auto dstScores = reinterpret_cast<__ubuf__ float*>(scores.GetPhyAddr());
-            auto dstIds = reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr());
-            auto indices = reinterpret_cast<__ubuf__ uint16_t*>(selected);
-            if (filtered)
-                Collect<true>(keys, dstScores, dstIds, indices, valid, base);
-            else {
-                Collect<false>(keys, dstScores, dstIds, indices, valid, base);
-                ArithProgression<int32_t>(ids.ReinterpretCast<int32_t>(), int32_t(base), 1, Window);
-            }
-            uint32_t size = (valid + 31) & ~31U;
-            PipeBarrier<PIPE_V>();
-            if (valid < size) {
-                uint32_t aligned = (valid + 7) & ~7U;
-                if (aligned < size) Duplicate(scores[aligned], -__builtin_inff(), size - aligned);
-                if (valid < aligned) {
-                    Fence<HardEvent::V_S>();
-                    for (uint32_t j = valid; j < aligned; ++j) scores.SetValue(j, -__builtin_inff());
-                    Fence<HardEvent::S_V>();
-                }
-            }
-            PipeBarrier<PIPE_V>();
-            Sort<float, true>(pairs, scores, ids, tmp, size / 32);
-            PipeBarrier<PIPE_V>();
-            if (!base && g + 128 >= end) {
-                uint32_t n = history < 511 ? history : 511;
-                Expand(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
-                       reinterpret_cast<__ubuf__ int32_t*>(order.GetPhyAddr()), 4 * n, 4 * history,
-                       4 * n + 1 + (t + i) % 4);
-                Fence<HardEvent::V_MTE3>();
-                DataCopy(out[i * 2048], dst, 2048);
-                Fence<HardEvent::MTE3_V>();
-                savedList[i] = 0;
-            } else if (!base) {
-                Adds(order[saved], order, 0, size < 512 ? size * 2 : 1024);
-            } else {
-                MrgSort4Info info{};
-                info.elementLengths[0] = 512;
-                info.elementLengths[1] = size < 512 ? size : 512;
-                info.validBit = 3;
-                info.repeatTimes = 1;
-                info.ifExhaustedSuspension = false;
-                MrgSortSrcList<float> src;
-                src.src1 = pairs[saved];
-                src.src2 = pairs;
-                src.src3 = pairs;
-                src.src4 = pairs;
-                // Consume the final merge directly before reusing its scratch.
-                MrgSort<float>(tmp, src, info);
+                auto stream = reinterpret_cast<__ubuf__ uint16_t*>(selected);
+                SelectStable(keys, stream, scan, state);
                 PipeBarrier<PIPE_V>();
-                if (g + 128 >= end) {
-                    Expand(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
-                           reinterpret_cast<__ubuf__ int32_t*>(tmp.GetPhyAddr()), 2044, 4 * history,
-                           2045 + (t + i) % 4);
-                    Fence<HardEvent::V_MTE3>();
-                    DataCopy(out[i * 2048], dst, 2048);
-                    Fence<HardEvent::MTE3_V>();
-                    savedList[i] = 0;
-                } else
-                    Adds(order[saved], tmp.ReinterpretCast<int32_t>(), 0, 1024);
+                Widen511(stream, reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()));
             }
             PipeBarrier<PIPE_V>();
+            uint32_t n = history < wire::Slots ? history : wire::Slots - 1;
+            Expand(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
+                   reinterpret_cast<__ubuf__ int32_t*>(ids.GetPhyAddr()), 4 * n, 4 * history, 4 * n + 1 + (t + i) % 4);
+            Fence<HardEvent::V_MTE3>();
+            DataCopy(out[i * wire::FastTokens], dst, wire::FastTokens);
+            Fence<HardEvent::MTE3_V>();
         }
         if constexpr (Long) {
             if (g + storage::Tile < end) WaitFlag<HardEvent::MTE2_V>(2);
@@ -828,14 +731,11 @@ __aicore__ inline void Vector(__gm__ float* w, __gm__ float* qs, GlobalTensor<fl
             Fence<HardEvent::V_MTE2>();
         }
     }
-    for (uint32_t i = 0; i < Rows; ++i) {
-        uint32_t history = (t + i) / 4, n = history < 511 ? history : 511;
-        if (!savedList[i]) continue;
-        Expand(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
-               reinterpret_cast<__ubuf__ int32_t*>(order[savedList[i]].GetPhyAddr()), 4 * n, 4 * history,
-               4 * n + (t + i) % 4 + 1);
+    // Empty histories are skipped in the selection loop, including end == 0.
+    for (uint32_t i = 0; i < Rows && t + i < wire::PoolTokens; ++i) {
+        CurrentPrefix(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()), t + i + 1);
         Fence<HardEvent::V_MTE3>();
-        DataCopy(out[i * 2048], dst, 2048);
+        DataCopy(out[i * wire::FastTokens], dst, wire::FastTokens);
         Fence<HardEvent::MTE3_V>();
     }
 }
@@ -885,15 +785,15 @@ __aicore__ inline bool MergeShards(__gm__ uint16_t* partial, GlobalTensor<int32_
     PipeBarrier<PIPE_V>();
     GatherMerge(values, list, reinterpret_cast<__ubuf__ uint32_t*>(wide.GetPhyAddr()));
     PipeBarrier<PIPE_V>();
-    Expand<true>(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
-                 reinterpret_cast<__ubuf__ int32_t*>(wide.GetPhyAddr()), 2044, t / 4 * 4, 2045 + t % 4);
+    Expand(reinterpret_cast<__ubuf__ int32_t*>(dst.GetPhyAddr()),
+           reinterpret_cast<__ubuf__ int32_t*>(wide.GetPhyAddr()), 2044, t / 4 * 4, 2045 + t % 4);
     Fence<HardEvent::V_MTE3>();
     // Carry511 clears the final key. Read the DMA copy after vector work
     // so the error check doesn't stall threshold selection.
     Fence<HardEvent::MTE2_S>();
     uint16_t error = keys.GetValue(511) | keys.GetValue(1023);
     if (parts >= 3) error |= keys.GetValue(1535);
-    if (parts == 4) error |= keys.GetValue(2047);
+    for (uint32_t i = 4; i <= parts; ++i) error |= keys.GetValue(i * wire::Slots - 1);
     if (error) return false;
     DataCopy(out, dst, 2048);
     Fence<HardEvent::MTE3_V>();
@@ -930,7 +830,7 @@ __aicore__ inline bool MergeRaw(__gm__ uint16_t* raw, GlobalTensor<int32_t> out,
     PipeBarrier<PIPE_V>();
     Widen511(Ptr(list), Ptr(wide));
     PipeBarrier<PIPE_V>();
-    Expand<true>(Ptr(dst), reinterpret_cast<__ubuf__ int32_t*>(Ptr(wide)), 2044, n * 4, 2045 + pos % 4);
+    Expand(Ptr(dst), reinterpret_cast<__ubuf__ int32_t*>(Ptr(wide)), 2044, n * 4, 2045 + pos % 4);
     Fence<HardEvent::MTE2_S>();
     bool failed = false;
     for (uint32_t i = 0; i < parts; ++i) failed |= keys.GetValue(i * stride) == 0;
@@ -979,7 +879,8 @@ extern "C" __global__ __aicore__ void hy4_pool_key_indexer(GM_ADDR query, GM_ADD
                            (header[wire::PrefillRowLimit] && header[wire::PrefillRowLimit] != t.rows) ||
                            header[wire::HeaderWords + wire::FastPools] > t.capacity ||
                            (header[wire::PrefillCapacity] && header[wire::PrefillCapacity] != t.capacity + 1))
-                        : header[largeBatch ? wire::LargeCapacity : wire::DecodeCapacity] > t.capacity + 1)) {
+                        : ((header[wire::DecodeRowLimit] && header[wire::DecodeRowLimit] != t.rows) ||
+                           header[largeBatch ? wire::LargeCapacity : wire::DecodeCapacity] > t.capacity + 1))) {
         pki_general::Run(t, query, pool_key, weights, q_descale, k_descale, block_table,
                          reinterpret_cast<__gm__ uint32_t*>(metadata), indices, slot);
         return;
@@ -997,10 +898,22 @@ extern "C" __global__ __aicore__ void hy4_pool_key_indexer(GM_ADDR query, GM_ADD
     auto tasks = plan + (largeBatch ? wire::LargeTasks : wire::TaskBase);
     auto batches = plan + wire::HeaderWords;
     bool pa = t.batches != 1;
+    // The plan uses logical rows. BSND strides and output padding come from Q.
+    if (pa && t.rows > wire::DecodeRows) {
+        if ASCEND_IS_AIV {
+            LocalTensor<int32_t> padding(TPosition::VECCALC, 0, wire::FastTokens);
+            Duplicate(padding, int32_t(-1), wire::FastTokens);
+            Fence<HardEvent::V_MTE3>();
+            const uint32_t unused = t.rows - wire::DecodeRows;
+            for (uint32_t i = 2 * core + GetSubBlockIdx(); i < unused * t.batches; i += 2 * wire::CoreGroups) {
+                const uint32_t row = i / unused * t.rows + wire::DecodeRows + i % unused;
+                DataCopy(out[row * wire::FastTokens], padding, wire::FastTokens);
+            }
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
     if (pa && plan[wire::RowTile] == wire::DecodeRows && plan[wire::Tasks] == wire::CoreGroups &&
         plan[wire::Cores] == wire::CoreGroups) {
-        // One 8192-byte row holds up to four 2048-byte shard lists.
-        auto scratch = reinterpret_cast<__gm__ uint16_t*>(indices);
         auto job = tasks + core * wire::TaskWords;
         uint32_t batchId = job[wire::Request], stride = job[wire::PoolStride], lo = job[wire::ShardBegin],
                  hi = job[wire::ShardEnd];
@@ -1009,50 +922,85 @@ extern "C" __global__ __aicore__ void hy4_pool_key_indexer(GM_ADDR query, GM_ADD
         uint32_t pools = batch[wire::FastPools], start = batch[wire::FastStart];
         bool active = shard < parts;
         auto pages = reinterpret_cast<__gm__ int32_t*>(block_table) + batchId * t.width;
-        uint32_t row = wire::DecodeRows * batchId;
+        const uint32_t row = t.rows * batchId;
+        if (largeBatch && parts == 1) {
+            const uint32_t partner = plan[wire::LargeCapacity + 1 + batchId];
+            if (partner && partner <= t.batches) {
+                const uint32_t other = partner - 1, firstRow = other * t.rows;
+                auto record = batches + wire::BatchWords * other;
+                auto map = reinterpret_cast<__gm__ int32_t*>(block_table) + other * t.width;
+                const uint32_t length = record[wire::FastPools], pos = record[wire::FastStart];
+                const uint32_t end = (pos + wire::DecodeRows - 1) / wire::PoolTokens;
+                bool valid = length <= t.capacity && end <= length;
+                for (uint32_t j = 0; valid && j < (length + t.block - 1) / t.block; ++j)
+                    valid = uint32_t(map[j]) < t.pages;
+                if (!valid) {
+                    PageError(slot, indices, firstRow, wire::DecodeRows);
+                } else if ASCEND_IS_AIC {
+                    Cube<3>(q[firstRow * 2048], k, map, end, 0, t.block);
+                } else {
+                    const uint32_t sub = 3 * GetSubBlockIdx();
+                    Vector<3>(reinterpret_cast<__gm__ float*>(weights) + (firstRow + sub) * 16,
+                              reinterpret_cast<__gm__ float*>(q_descale) + (firstRow + sub) * 16, ks, map, end,
+                              pos + sub, out[(firstRow + sub) * 2048], nullptr, 0, nullptr, t.block);
+                }
+                PipeBarrier<PIPE_ALL>();
+            }
+        }
         bool failed = false;
         if (active) {
             uint32_t bad =
                 pools > t.capacity || hi > pools || hi <= lo || start > 4 * pools || start + 6 - 4 * pools > 3;
-            uint32_t count = bad ? 0 : ((shard + 1 == parts ? pools : hi) - lo + t.block - 1) / t.block;
-            if (!bad) pages += lo / t.block;
+            const uint32_t firstPage = lo / t.block;
+            const uint32_t limit = bad ? firstPage : ((shard + 1 == parts ? pools : hi) + t.block - 1) / t.block;
 #pragma unroll 8
-            for (uint32_t j = 0; j < count; ++j) bad |= uint32_t(pages[j]) >= t.pages;
-            bad |= batch[wire::FastRows] != wire::DecodeRows || batch[wire::QueryLow] != row;
+            for (uint32_t j = firstPage; j < limit; ++j) bad |= uint32_t(pages[j]) >= t.pages;
+            bad |= batch[wire::FastRows] != wire::DecodeRows || batch[wire::QueryLow] != batchId * wire::DecodeRows;
             failed = bad;
             active = !bad;
         }
         if ASCEND_IS_AIC {
-            if (active) Cube<3>(q[row * 2048], k, pages, hi - lo, 0, t.block);
+            if (active) Cube<3>(q[row * 2048], k, pages, hi - lo, 0, t.block, lo);
         } else {
             uint32_t sub = 3 * GetSubBlockIdx();
-            auto raw = job[wire::RawKeys] ? reinterpret_cast<__gm__ uint16_t*>(GetUserWorkspace(workspace)) +
-                                                row * wire::RawPoolsPerRow
-                                          : nullptr;
+            // Up to four lists fit in a physical output row. The workspace
+            // instead reserves exactly six logical rows per request, even
+            // for padded Q. All offsets below are relative to this request.
+            constexpr uint32_t extendedPitch = wire::MaxWaveParts * wire::WaveListWords;
+            static_assert(extendedPitch <= wire::RawPoolsPerRow, "workspace row");
+            auto requestSpace = reinterpret_cast<__gm__ uint16_t*>(GetUserWorkspace(workspace)) +
+                                batchId * wire::DecodeRows * wire::RawPoolsPerRow;
+            auto raw = job[wire::RawKeys] ? requestSpace : nullptr;
+            const bool extended = parts > storage::LocalShards && !raw;
+            const uint32_t listPitch = extended ? extendedPitch : storage::RowWords;
+            auto scratch =
+                extended ? requestSpace : reinterpret_cast<__gm__ uint16_t*>(indices) + row * storage::RowWords;
             if (active)
                 Vector<3>(reinterpret_cast<__gm__ float*>(weights) + (row + sub) * 16,
                           reinterpret_cast<__gm__ float*>(q_descale) + (row + sub) * 16, ks, pages, hi - lo,
                           start + sub - 4 * lo, out[(row + sub) * 2048],
-                          parts > 1 && !raw ? scratch + (row + sub) * 4096 + shard * 1024 : nullptr, lo,
-                          raw ? raw + sub * wire::RawPoolsPerRow + lo : nullptr, t.block);
+                          parts > 1 && !raw ? scratch + sub * listPitch + shard * storage::ShardWords : nullptr, lo,
+                          raw ? raw + sub * wire::RawPoolsPerRow + lo : nullptr, t.block, listPitch);
             if (failed && parts > 1) {
                 for (uint32_t r = sub; r < sub + 3; ++r) {
                     if (raw) {
                         raw[r * wire::RawPoolsPerRow + lo] = 0;
                         continue;
                     }
-                    auto dst = scratch + (row + r) * 4096 + shard * 1024;
-                    for (uint32_t i = 0; i < 1024; ++i) dst[i] = 65535;
+                    auto dst = scratch + r * listPitch + shard * storage::ShardWords;
+                    for (uint32_t i = 0; i < storage::ShardWords; ++i) dst[i] = UINT16_MAX;
                 }
                 DataCacheCleanAndInvalid<int32_t, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(out);
             }
-            PipeBarrier<PIPE_ALL>();
+            // Direct rows are disjoint from all shard buffers. Only the
+            // publishing cores need a pipeline drain before the common barrier.
+            if (parts > 1) PipeBarrier<PIPE_ALL>();
             SyncAll<true>();
             if (failed && parts == 1) PageError(slot, indices, row, 6);
             // Two shards have four AIVs for six rows; the first pair owns rows 4/5 too.
             for (; (active || failed) && mergeRow < 6; mergeRow += parts * wire::DecodeTile) {
                 uint32_t r = mergeRow + GetSubBlockIdx();
-                auto partial = scratch + (row + r) * 4096;
+                auto partial = scratch + r * listPitch;
                 bool good =
                     raw ? MergeRaw(raw + r * wire::RawPoolsPerRow, out[(row + r) * 2048], start + r, stride, parts)
                         : MergeShards(partial, out[(row + r) * 2048], start + r, parts);
@@ -1064,19 +1012,17 @@ extern "C" __global__ __aicore__ void hy4_pool_key_indexer(GM_ADDR query, GM_ADD
         }
         return;
     }
-    const uint32_t activeRows = pa ? t.rows : plan[wire::RowsLow];
+    const uint32_t activeRows = pa ? wire::DecodeRows : plan[wire::RowsLow];
     uint32_t tile = pa ? wire::DecodeTile : plan[wire::RowTile];
     if (!pa) {
         const uint32_t parts = plan[wire::WaveParts];
         if (parts) {
-            const uint32_t group = core / parts, part = core % parts;
-            const uint32_t row = group * wire::LaunchRows;
+            auto wave = reinterpret_cast<__gm__ wire::WaveJob*>(plan + wire::WaveBase) + core;
+            const uint32_t row = wave->row;
             const uint32_t start = batches[wire::FastStart] + row;
-            const uint32_t end = (start + wire::LaunchRows - 1) / wire::PoolTokens;
-            const uint32_t stride = end / (parts * storage::Tile) * storage::Tile;
-            const uint32_t lo = part * stride, size = part + 1 == parts ? end - lo : stride;
+            const uint32_t lo = wave->begin, size = wave->count;
             auto lists = reinterpret_cast<__gm__ uint16_t*>(GetUserWorkspace(workspace));
-            if (row < plan[wire::WaveRows]) {
+            if (size) {
                 if ASCEND_IS_AIC {
                     Cube<4>(q[row * 2048], k[uint64_t(lo) * storage::Dimension], nullptr, size);
                 } else {
@@ -1090,7 +1036,7 @@ extern "C" __global__ __aicore__ void hy4_pool_key_indexer(GM_ADDR query, GM_ADD
             if ASCEND_IS_AIV {
                 PipeBarrier<PIPE_ALL>();
                 SyncAll<true>();
-                const uint32_t mergeRow = 2 * core + GetSubBlockIdx();
+                const uint32_t mergeRow = wave->mergeRow + GetSubBlockIdx();
                 if (mergeRow < plan[wire::WaveRows]) {
                     pki_general::Selector sel;
                     GlobalTensor<uint16_t> src;
@@ -1155,7 +1101,7 @@ extern "C" __global__ __aicore__ void hy4_pool_key_indexer(GM_ADDR query, GM_ADD
     if (b >= t.batches) return;
     auto batch = batches + wire::BatchWords * b;
     uint32_t pools = batch[wire::FastPools], start = batch[wire::FastStart];
-    if (batch[wire::QueryLow] != b * t.rows || batch[wire::QueryHigh] || batch[wire::FastRows] != activeRows ||
+    if (batch[wire::QueryLow] != b * activeRows || batch[wire::QueryHigh] || batch[wire::FastRows] != activeRows ||
         batch[wire::Splits] != 1 || (!pa && pools > t.capacity) || start > 4 * pools + 3 ||
         start + activeRows < 4 * pools || start + activeRows > 4 * pools + 3)
         return;
@@ -1166,8 +1112,7 @@ extern "C" __global__ __aicore__ void hy4_pool_key_indexer(GM_ADDR query, GM_ADD
 #pragma unroll 8
         for (uint32_t j = 0; j < count; ++j) invalid |= uint32_t(pages[j]) >= t.pages;
         if (invalid) {
-            PageError(slot, indices, b * wire::DecodeRows + tasks[wire::TaskWords * first + wire::BeginRow],
-                      wire::DecodeTile);
+            PageError(slot, indices, b * t.rows + tasks[wire::TaskWords * first + wire::BeginRow], wire::DecodeTile);
             return;
         }
     }
@@ -1175,14 +1120,15 @@ extern "C" __global__ __aicore__ void hy4_pool_key_indexer(GM_ADDR query, GM_ADD
         auto task = tasks + wire::TaskWords * slot;
         uint32_t begin = task[wire::BeginRow], count = task[wire::RowCount];
         uint32_t step = pa ? wire::DecodeTile : wire::LaunchRows;
-        uint32_t stride = pa ? step : step * wire::CoreGroups;
+        const auto rowStride = task[wire::BeginPool];  // unused K origin in dense tasks
+        uint32_t stride = pa ? step : (rowStride ? rowStride : step * wire::CoreGroups);
         if (!count || count > tile || count % step || begin % step || task[wire::Request] != b ||
-            begin + (count / step - 1) * stride + step > activeRows || task[wire::BeginPool] || task[wire::Split] ||
-            task[wire::Merge] != UINT32_MAX)
+            stride > step * wire::CoreGroups || begin + (count / step - 1) * stride + step > activeRows ||
+            (pa && rowStride) || task[wire::Split] || task[wire::Merge] != UINT32_MAX)
             return;
         for (uint32_t launch = 0; launch < count / step; ++launch) {
             uint32_t r = begin + launch * stride;
-            uint32_t row = batch[wire::QueryLow] + r, end = (start + r + step - 1) / wire::PoolTokens;
+            uint32_t row = b * t.rows + r, end = (start + r + step - 1) / wire::PoolTokens;
             if ASCEND_IS_AIC {
                 if (pa)
                     Cube<1>(q[row * 2048], k, pages, end, 0, t.block);

@@ -1,14 +1,21 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
 // Adapted from vllm-ascend c47d861a, attention/key_pool.
 
-
 /*!
- * \file key_pool_vf_softmax.h
+ * \file key_pool_norm_vf_softmax.h
  * \brief
  */
 
-#ifndef KEY_POOL_VF_SOFTMAX_H
-#define KEY_POOL_VF_SOFTMAX_H
+#ifndef KEY_POOL_NORM_VF_SOFTMAX_H
+#define KEY_POOL_NORM_VF_SOFTMAX_H
 #include "kernel_tensor.h"
 
 constexpr uint32_t BASE_DEAL_SIZE = 4;
@@ -2095,5 +2102,5 @@ __aicore__ inline void SoftmaxDnVF(const LocalTensor<T>& dstTensor, const LocalT
         SoftmaxDndBase512<T>(inputAddr, outputAddr, RowSize, ReduceSize, vScRealSize, minValue);
     }
 }
-} // namespace FaVectorApi
-#endif // KEY_POOL_VF_SOFTMAX_H
+}  // namespace FaVectorApi
+#endif  // KEY_POOL_NORM_VF_SOFTMAX_H

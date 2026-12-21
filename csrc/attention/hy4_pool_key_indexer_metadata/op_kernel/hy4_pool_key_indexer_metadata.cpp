@@ -13,16 +13,15 @@ __aicore__ inline int64_t ReadLength(GM_ADDR x, uint32_t i, uint32_t wide)
 {
     return wide ? reinterpret_cast<__gm__ int64_t*>(x)[i] : reinterpret_cast<__gm__ int32_t*>(x)[i];
 }
-// The last 96 words fit even after 256 batch records. PA also needs this
-// fallback schedule: page size is known only to the consumer.
-__aicore__ inline void RowPlan(__gm__ uint32_t* words, uint32_t total, uint32_t group, bool general)
+// The final 96 words are reserved for the general schedule.
+__aicore__ inline void RowPlan(__gm__ uint32_t* words, uint32_t total, uint32_t group)
 {
     bool sync = false;
     uint32_t b = 0;
     for (uint32_t core = 0; core < wire::CoreGroups; ++core) {
         auto job = words + wire::JobBase + wire::JobWords * core;
         uint32_t row = core * group, part = 0, merge = 0;
-        if (general && total && total <= wire::CoreGroups / 2) {
+        if (total && total <= wire::CoreGroups / 2) {
             row = core % total;
             part = core / total;
             if (!row) b = 0;
@@ -144,23 +143,20 @@ extern "C" __global__ __aicore__ void hy4_pool_key_indexer_metadata(GM_ADDR sequ
         // Unknown BSND stride: issue cyclic physical rows, never split or pair.
         bool pair = words[wire::Heads] <= wire::MaxPairHeads && !(flags & (wire::HasQ | wire::Packed | wire::Paged)) &&
                     !(t.rows & 1) && total >= 2 * wire::CoreGroups;
-        RowPlan(words, total, pair ? 2 : 1, true);
+        RowPlan(words, total, pair ? 2 : 1);
         words[wire::Status] = pki::Ready;
         return;
     }
     auto h = reinterpret_cast<__gm__ pki::Header*>(header);
     auto b = reinterpret_cast<__gm__ pki::Batch*>(batches);
-    static_assert(
-        pki::kVersion == wire::FastVersion && pki::kRows == wire::PrefillTile && pki::kPools == wire::TilePools,
-        "scheduler ABI");
     h->version = wire::FastVersion;
     h->status = pki::Building;
     h->cores = cores;
     h->batches = batchCount;
     h->maxTasks = maxTasks;
     h->maxMerges = maxMerges;
-    h->qTile = batchCount == 1 ? pki::kRows : wire::DecodeTile;
-    h->kTile = pki::kPools;
+    h->qTile = batchCount == 1 ? wire::PrefillTile : wire::DecodeTile;
+    h->kTile = wire::TilePools;
     h->tasks = 0;
     h->merges = 0;
     h->partialBytes = 0;
@@ -195,24 +191,37 @@ extern "C" __global__ __aicore__ void hy4_pool_key_indexer_metadata(GM_ADDR sequ
         const uint32_t groups = total / wire::LaunchRows;
         const uint32_t spare = groups % wire::CoreGroups;
         // Split the shortest histories only when every shard can supply a full list.
-        const uint32_t parts = spare ? pki::Min(wire::MaxWaveParts, wire::CoreGroups / spare) : 1;
-        const bool split = groups >= wire::CoreGroups && parts >= 4 && b[0].start / wire::PoolTokens >= parts * 640;
+        const uint32_t parts = spare ? pki::Min(pki::Min(wire::MaxWaveParts, wire::CoreGroups / spare),
+                                                b[0].start / (wire::PoolTokens * wire::WaveMinPools))
+                                     : 1;
+        const bool split = groups >= wire::CoreGroups && parts >= wire::MinWaveParts;
         const uint32_t launches = groups - (split ? spare : 0);
         words[wire::WaveParts] = split ? parts : 0;
         words[wire::WaveRows] = split ? spare * wire::LaunchRows : 0;
+        if (split) {
+            auto wave = reinterpret_cast<__gm__ wire::WaveJob*>(words + wire::WaveBase);
+            pki::ScheduleWave(wave, spare, parts, b[0].start);
+        }
         const uint32_t perTask = launches <= wire::MaxTasks ? 1 : (launches <= 2 * wire::MaxTasks ? 2 : 4);
         h->qTile = perTask * wire::LaunchRows;
+        // When a core gets one extra launch, give it shorter histories.
+        // On a nearly full wave this also reduces long-context tail latency.
+        const uint32_t extra = launches % wire::CoreGroups;
+        const bool skew = extra && (extra >= wire::CoreGroups / 2 ||
+                                    uint64_t(b[0].pools) * wire::PoolTokens < wire::SkewContextRatio * total);
         uint32_t issued = 0;
         for (uint32_t core = 0; core < wire::CoreGroups; ++core) {
             offsets[core] = issued;
-            const uint32_t rowsOnCore = launches / wire::CoreGroups + (core < launches % wire::CoreGroups);
-            for (uint32_t j = 0; j < rowsOnCore; j += perTask) {
+            const uint32_t launchesOnCore = launches / wire::CoreGroups + (core < extra);
+            const uint32_t width = !skew ? wire::CoreGroups : (core < extra ? extra : wire::CoreGroups - extra);
+            const uint32_t shift = skew && core >= extra ? extra * (launches / wire::CoreGroups) : 0;
+            for (uint32_t j = 0; j < launchesOnCore; j += perTask) {
                 auto dst = tasks + issued++ * wire::TaskWords;
-                const uint32_t count = pki::Min(rowsOnCore - j, perTask);
-                const uint32_t first = (split ? spare : 0) + core + j * wire::CoreGroups;
+                const uint32_t count = pki::Min(launchesOnCore - j, perTask);
+                const uint32_t first = (split ? spare : 0) + core + shift + j * width;
                 uint32_t policy = 0;
                 for (uint32_t l = 0; l < count; ++l) {
-                    const uint32_t row = (first + l * wire::CoreGroups) * wire::LaunchRows;
+                    const uint32_t row = (first + l * width) * wire::LaunchRows;
                     const uint32_t end = pki::History(b[0].start + row + wire::LaunchRows - 1);
                     policy |= (end <= wire::MaxPrefillPools ? wire::Compact
                                                             : (end <= wire::LongWindow ? wire::Wide : wire::Streaming))
@@ -220,6 +229,7 @@ extern "C" __global__ __aicore__ void hy4_pool_key_indexer_metadata(GM_ADDR sequ
                     dst[wire::EndPool] = end;
                 }
                 dst[wire::BeginRow] = first * wire::LaunchRows;
+                dst[wire::BeginPool] = skew ? width * wire::LaunchRows : 0;
                 dst[wire::RowCount] = count * wire::LaunchRows;
                 dst[wire::Merge] = UINT32_MAX;
                 dst[wire::Reserved] = policy;
@@ -231,31 +241,51 @@ extern "C" __global__ __aicore__ void hy4_pool_key_indexer_metadata(GM_ADDR sequ
         return;
     }
     const bool large = batchCount == wire::LargeBatch;
-    if (batchCount != 1) {
-        RowPlan(words, batchCount * wire::DecodeRows, 1, false);
-        words[large ? wire::LargeCapacity : wire::DecodeCapacity] = encodedLimit;
-        if (large) tasks = words + wire::LargeTasks;
-    }
+    words[wire::DecodeRowLimit] = (t.mask & wire::UnknownRows) ? 0 : t.rows;
+    words[large ? wire::LargeCapacity : wire::DecodeCapacity] = encodedLimit;
+    if (large) tasks = words + wire::LargeTasks;
     constexpr uint32_t splitThreshold = 6144, shortPools = 4096, rawFourWayLimit = 8192;
     // B16: reserve one core per request, then spend the remaining cores on
     // the longest shards. A four-way list fits exactly in one output row.
-    if (large) {
+    if (large || longest > wire::RawPoolsPerRow) {
         h->cores = wire::CoreGroups;
         h->tasks = wire::CoreGroups;
         h->qTile = wire::DecodeRows;
         uint32_t parts[wire::LargeBatch];
         for (uint32_t i = 0; i < batchCount; ++i) parts[i] = 1;
-        for (uint32_t free = batchCount; free < wire::CoreGroups; ++free) {
+        // Pack pairs of short requests onto one core only when a long shard
+        // dominates the wave. Extra tasks follow the capacity word.
+        uint32_t paired = 0;
+        if (large && longest > rawFourWayLimit) {
+            // Two serial requests must fit below one normal shard. For
+            // shorter waves include only requests near the direct-write limit.
+            const uint32_t pairLimit = longest > wire::RawPoolsPerRow ? shortPools / 2 : 2 * wire::Slots;
+            uint32_t pending = batchCount;
+            for (uint32_t i = 0; i < batchCount; ++i) {
+                if (b[i].pools > pairLimit) continue;
+                if (pending == batchCount) {
+                    pending = i;
+                    continue;
+                }
+                words[wire::LargeCapacity + 1 + pending] = i + 1;
+                parts[i] = 0;
+                ++paired;
+                pending = batchCount;
+            }
+        }
+        for (uint32_t free = batchCount - paired; free < wire::CoreGroups; ++free) {
             uint32_t best = batchCount, cost = 0;
             for (uint32_t i = 0; i < batchCount; ++i) {
                 const uint32_t pools = b[i].pools;
                 // Raw keys need no output-row scratch. A fifth core avoids a
                 // second window on the last shard just above 16K pools.
                 const bool rawFive = pools > 4 * 4096 && pools <= 5 * (4096 - wire::ShardAlignment);
-                if (parts[i] >= (rawFive ? 5 : 4) || pools < shortPools) continue;
-                if (pools > cost * parts[i]) {
+                const uint32_t maxParts = pools > wire::RawPoolsPerRow ? wire::MaxWaveParts : (rawFive ? 5 : 4);
+                if (parts[i] >= maxParts || pools < shortPools) continue;
+                const uint32_t tiles = pki::CeilDiv(pools, parts[i] * wire::ShardAlignment);
+                if (tiles > cost) {
                     best = i;
-                    cost = pools / parts[i];
+                    cost = tiles;
                 }
             }
             if (best == batchCount) break;
@@ -264,12 +294,16 @@ extern "C" __global__ __aicore__ void hy4_pool_key_indexer_metadata(GM_ADDR sequ
         uint32_t core = 0;
         for (uint32_t i = 0; i < batchCount; ++i) {
             const uint32_t count = parts[i], pools = b[i].pools;
-            const uint32_t stride = pools / (count * wire::ShardAlignment) * wire::ShardAlignment;
+            if (!count) {
+                b[i].splits = 1;
+                continue;
+            }
+            const uint32_t stride = pki::CeilDiv(pools, count * wire::ShardAlignment) * wire::ShardAlignment;
             b[i].splits = count;
             for (uint32_t s = 0; s < count; ++s) {
                 auto dst = tasks + wire::TaskWords * core++;
                 dst[wire::Request] = i;
-                dst[wire::RawKeys] = count > 1 && pools - stride * (count - 1) <= 4096;
+                dst[wire::RawKeys] = count > 1 && stride <= 4096 && pools <= wire::RawPoolsPerRow;
                 dst[wire::PoolStride] = stride;
                 dst[wire::ShardBegin] = s * stride;
                 dst[wire::ShardEnd] =

@@ -1432,7 +1432,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and selected.dtype in (torch.int32, torch.int64)
             and table.ndim == 2
             and table.shape[0] == batch
-            and 0 < table.shape[1] <= 8192
+            and 0 < table.shape[1] <= 16384
             and table.dtype == torch.int32
             and seq_lens.shape == (batch,)
             and sink is not None
@@ -1443,10 +1443,12 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             return None
         # select_pages already encoded causal visibility and padding in the IDs. Passing
         # sequence lengths as compact lengths would incorrectly discard live slots after holes.
+        if selected.dtype == torch.int64:  # Legacy selection only. PKI already returns INT32.
+            selected = selected.int()
         context = torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
             query.reshape(batch, slots, 32, 576),
             cache.view(-1, block_size, 1, 1000),
-            selected.long().unsqueeze(2),
+            selected.unsqueeze(2),
             sink,
             self.scale,
             None,

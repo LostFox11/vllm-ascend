@@ -1,14 +1,21 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
 // Adapted from vllm-ascend c47d861a, attention/key_pool.
 
-
 /*!
- * \file key_pool_block_vec_full_load.h
+ * \file key_pool_norm_block_vec_full_load.h
  * \brief
  */
 
-#ifndef KEY_POOL_BLOCK_VEC_FULL_LOAD_H
-#define KEY_POOL_BLOCK_VEC_FULL_LOAD_H
+#ifndef KEY_POOL_NORM_BLOCK_VEC_FULL_LOAD_H
+#define KEY_POOL_NORM_BLOCK_VEC_FULL_LOAD_H
 
 #include "key_pool_comm_arch35.h"
 #include "key_pool_tools.h"
@@ -19,12 +26,12 @@
 
 using namespace AscendC;
 
-namespace KeyPool {
+namespace KeyPoolNorm {
 using AscendC::CrossCoreSetFlag;
 using AscendC::CrossCoreWaitFlag;
 
 template <typename COMP>
-class KeyPoolBlockVectorFullLoad {
+class KeyPoolNormBlockVectorFullLoad {
 public:
     using HIDDEN_STATES_T = typename COMP::hiddenStatesType;
     static constexpr float FLOAT_ZERO = 0;
@@ -33,11 +40,11 @@ public:
     // 中间计算数据类型为float，高精度模式
     using T = float;
 
-    __aicore__ inline KeyPoolBlockVectorFullLoad(){};
+    __aicore__ inline KeyPoolNormBlockVectorFullLoad(){};
     // =================================设置参数=================================
-    __aicore__ inline void InitParams(const ConstInfo& constInfo, const KeyPoolTools<COMP>& tools);
-    __aicore__ inline void Init(__gm__ uint8_t* stateCache, __gm__ uint8_t* ape,
-                                __gm__ uint8_t* cacheBlockTable, __gm__ uint8_t* pooledKeyOut);
+    __aicore__ inline void InitParams(const ConstInfo& constInfo, const KeyPoolNormTools<COMP>& tools);
+    __aicore__ inline void Init(__gm__ uint8_t* stateCache, __gm__ uint8_t* ape, __gm__ uint8_t* cacheBlockTable,
+                                __gm__ uint8_t* pooledKeyOut);
     // =================================资源管理=================================
     __aicore__ inline void InitBuffers(TPipe* pipe);
     __aicore__ inline void AllocEventID();
@@ -137,9 +144,9 @@ private:
                                             const LocalTensor<T>& dstLocal, uint32_t tcDealSize, uint32_t dDealSize);
     __aicore__ inline void CopyOutVec1ResToOutput(const LocalTensor<T>& comperssoredUb, const Vec1SliceInfo& sliceInfo,
                                                   uint32_t compressTcSize, uint32_t dStartIdx, uint32_t dDealSize);
-    __aicore__ inline void DealVec1BaseBlock(KeyPoolVec1SliceIterator<COMP>& sliceIterator, const LoopInfo& loopInfo,
-                                             uint32_t dStartIdx, uint32_t dBaseOffset, uint32_t dDealSize,
-                                             uint32_t dBaseSize, uint32_t dealSeqStartIdx);
+    __aicore__ inline void DealVec1BaseBlock(KeyPoolNormVec1SliceIterator<COMP>& sliceIterator,
+                                             const LoopInfo& loopInfo, uint32_t dStartIdx, uint32_t dBaseOffset,
+                                             uint32_t dDealSize, uint32_t dBaseSize, uint32_t dealSeqStartIdx);
     __aicore__ inline void CalcGroupInfo(Vec1SplitInfo& splitInfo);
     __aicore__ inline void CalcTaskDistribution(Vec1SplitInfo& splitInfo);
     __aicore__ inline void UpdateIteratorState(Vec1SplitInfo& splitInfo);
@@ -150,7 +157,7 @@ private:
     uint32_t compressedCnt_ = 0;
     uint32_t kvStateIdx_ = 0;
     uint32_t scoreStateIdx_ = 1;
-    KeyPoolTools<COMP> tools_;
+    KeyPoolNormTools<COMP> tools_;
     ConstInfo constInfo_ = {};
     GlobalTensor<int32_t> stateBlockTableGm_;
     GlobalTensor<T> stateCacheGm_;
@@ -177,8 +184,8 @@ private:
 };
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::InitParams(const ConstInfo& constInfo,
-                                                                    const KeyPoolTools<COMP>& tools)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::InitParams(const ConstInfo& constInfo,
+                                                                        const KeyPoolNormTools<COMP>& tools)
 {
     this->constInfo_ = constInfo;
     this->tools_ = tools;
@@ -187,9 +194,9 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::InitParams(const ConstI
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::Init(__gm__ uint8_t* stateCache, __gm__ uint8_t* ape,
-                                                              __gm__ uint8_t* cacheBlockTable,
-                                                              __gm__ uint8_t* pooledKeyOut)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::Init(__gm__ uint8_t* stateCache, __gm__ uint8_t* ape,
+                                                                  __gm__ uint8_t* cacheBlockTable,
+                                                                  __gm__ uint8_t* pooledKeyOut)
 {
     stateBlockTableGm_.SetGlobalBuffer((__gm__ int32_t*)cacheBlockTable);
     stateCacheGm_.SetGlobalBuffer((__gm__ T*)stateCache);
@@ -198,7 +205,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::Init(__gm__ uint8_t* st
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::InitBuffers(TPipe* pipe)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::InitBuffers(TPipe* pipe)
 {
     pipe->InitBuffer(inputQue1, 1, BUFFER_SIZE_BYTE_32K);
     pipe->InitBuffer(inputQue2, 1, BUFFER_SIZE_BYTE_32K);
@@ -213,18 +220,20 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::InitBuffers(TPipe* pipe
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::AllocEventID()
-{}
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::AllocEventID()
+{
+}
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::FreeEventID()
-{}
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::FreeEventID()
+{
+}
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::InitVec1GlobalTensor(GlobalTensor<T> kvMm1ResGm,
-                                                                              GlobalTensor<T> scoreMm1ResGm,
-                                                                              GlobalTensor<T> kvCacheTcGm,
-                                                                              GlobalTensor<T> scoreCacheTcGm)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::InitVec1GlobalTensor(GlobalTensor<T> kvMm1ResGm,
+                                                                                  GlobalTensor<T> scoreMm1ResGm,
+                                                                                  GlobalTensor<T> kvCacheTcGm,
+                                                                                  GlobalTensor<T> scoreCacheTcGm)
 {
     this->kvMm1ResGm_ = kvMm1ResGm;
     this->scoreMm1ResGm_ = scoreMm1ResGm;
@@ -234,7 +243,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::InitVec1GlobalTensor(Gl
 
 template <typename COMP>
 template <typename O>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::DataCopyAlignUbToUb(
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::DataCopyAlignUbToUb(
     const LocalTensor<O>& dstLocal, const LocalTensor<O>& srcLocal, uint32_t copyRowCount, uint32_t copyColCount,
     uint32_t srcSingleRowCount, uint32_t dstSingleRowCount)
 {
@@ -251,7 +260,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::DataCopyAlignUbToUb(
 
 template <typename COMP>
 template <typename O>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::DataCopyAlignGmToUb(
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::DataCopyAlignGmToUb(
     const LocalTensor<O>& dstLocal, const GlobalTensor<O>& srcGm, uint32_t copyRowCount, uint32_t copyColCount,
     uint32_t srcSingleRowCount, uint32_t dstSingleRowCount)
 {
@@ -268,7 +277,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::DataCopyAlignGmToUb(
 
 template <typename COMP>
 template <typename O>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::DataCopyAlignUbToGm(
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::DataCopyAlignUbToGm(
     const GlobalTensor<O>& dstGm, const LocalTensor<O>& srcLocal, uint32_t copyRowCount, uint32_t copyColCount,
     uint32_t srcSingleRowCount, uint32_t dstSingleRowCount)
 {
@@ -285,7 +294,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::DataCopyAlignUbToGm(
 
 template <typename COMP>
 template <typename O>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::DataCopyWithOutputQue(
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::DataCopyWithOutputQue(
     const GlobalTensor<O>& dstGm, const LocalTensor<O>& srcLocal, uint32_t copyRowCount, uint32_t copyColCount,
     uint32_t srcSingleRowCount, uint32_t dstSingleRowCount)
 {
@@ -314,7 +323,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::DataCopyWithOutputQue(
 
 template <typename COMP>
 template <typename O>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::DataCopyWithInputQue(
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::DataCopyWithInputQue(
     const LocalTensor<O>& dstLocal, const GlobalTensor<O>& srcGm, uint32_t copyRowCount, uint32_t copyColCount,
     uint32_t srcSingleRowCount, uint32_t dstSingleRowCount)
 {
@@ -342,7 +351,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::DataCopyWithInputQue(
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::CopyInApe(uint32_t dStartIdx, uint32_t dDealSize)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::CopyInApe(uint32_t dStartIdx, uint32_t dDealSize)
 {
     apeUb = apeBuf.Get<T>();
 
@@ -359,7 +368,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::CopyInApe(uint32_t dSta
 
 template <typename COMP>
 template <typename O>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::AddMultiDataToUb(
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::AddMultiDataToUb(
     const LocalTensor<O>& dstLocal, const GlobalTensor<O>& srcGm, uint32_t dealRowCount, uint32_t dealColCount,
     uint32_t srcSingleRowCount, uint32_t dstSingleRowCount, uint32_t repeatTimes, uint64_t offset)
 {
@@ -403,10 +412,11 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::AddMultiDataToUb(
 
 template <typename COMP>
 template <bool IS_FULLLOAD>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::AddApe(const LocalTensor<T>& scoreLocal, uint32_t dealRowCount,
-                                                                uint32_t dealColCount, uint32_t scoreSingleRowCount,
-                                                                uint32_t apeSingleRowCount, uint64_t scoreOffset,
-                                                                uint64_t apeOffset)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::AddApe(const LocalTensor<T>& scoreLocal,
+                                                                    uint32_t dealRowCount, uint32_t dealColCount,
+                                                                    uint32_t scoreSingleRowCount,
+                                                                    uint32_t apeSingleRowCount, uint64_t scoreOffset,
+                                                                    uint64_t apeOffset)
 {
     if constexpr (IS_FULLLOAD) {
         AddVF(scoreLocal[scoreOffset], apeUb[apeOffset], coff_ * dealRowCount, dealColCount, scoreSingleRowCount,
@@ -424,10 +434,10 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::AddApe(const LocalTenso
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::AddApeToScore(const LocalTensor<T>& scoreLocal,
-                                                                       const Vec1SliceInfo& sliceInfo,
-                                                                       uint32_t dDealSize, uint32_t dBaseSize,
-                                                                       uint32_t dStartIdx, bool isApeFullLoad)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::AddApeToScore(const LocalTensor<T>& scoreLocal,
+                                                                           const Vec1SliceInfo& sliceInfo,
+                                                                           uint32_t dDealSize, uint32_t dBaseSize,
+                                                                           uint32_t dStartIdx, bool isApeFullLoad)
 {
     uint32_t singleUbRowElemNum = dBaseSize * coff_;
     uint32_t singleApeRowElemNum = isApeFullLoad ? singleUbRowElemNum : constInfo_.headDim * coff_;
@@ -478,10 +488,11 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::AddApeToScore(const Loc
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::FromWokrSpaceToUb(const LocalTensor<T>& dstLocal,
-                                                                           const GlobalTensor<T>& srcGm,
-                                                                           uint32_t preDealSeqCnt, uint32_t dealSeqCnt,
-                                                                           uint32_t dStartIdx, uint32_t dDealSize)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::FromWokrSpaceToUb(const LocalTensor<T>& dstLocal,
+                                                                               const GlobalTensor<T>& srcGm,
+                                                                               uint32_t preDealSeqCnt,
+                                                                               uint32_t dealSeqCnt, uint32_t dStartIdx,
+                                                                               uint32_t dDealSize)
 {
     uint32_t srcSingleRowElemNum = constInfo_.headDim;
     uint32_t copyRowCount = dealSeqCnt * coff_;
@@ -499,10 +510,11 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::FromWokrSpaceToUb(const
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::PadAlign(const LocalTensor<T>& dstLocal,
-                                                                  const LocalTensor<T>& srcLocal,
-                                                                  const Vec1SliceInfo& sliceInfo, uint32_t dBaseOffset,
-                                                                  uint32_t dDealSize, uint32_t dBaseSize)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::PadAlign(const LocalTensor<T>& dstLocal,
+                                                                      const LocalTensor<T>& srcLocal,
+                                                                      const Vec1SliceInfo& sliceInfo,
+                                                                      uint32_t dBaseOffset, uint32_t dDealSize,
+                                                                      uint32_t dBaseSize)
 {
     // Ub data layout after overlap when r = 4 and coff = 2:
     //  Tc0_seq01: |--- --D_L--- -|------D_R-----|
@@ -517,7 +529,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::PadAlign(const LocalTen
     uint32_t copyRowCount = sliceInfo.compressTcSize * cmpRatio_ - sliceInfo.headHolderSeqCnt;
     uint32_t copyColCount = dDealSize;
     uint32_t srcSingleRowCount = srcSingleRowElemNum;
-    uint32_t dstSingleRowCount = dDealSize * coff_; // left和right在seq方向是交错存储的
+    uint32_t dstSingleRowCount = dDealSize * coff_;  // left和right在seq方向是交错存储的
     uint64_t srcLocalOffset = sliceInfo.dealedSeqCnt * srcSingleRowElemNum + dBaseOffset;
 
     uint64_t dstUbOffset = sliceInfo.key_pooledScCnt * cmpRatio_ * dstSingleRowCount;
@@ -538,12 +550,10 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::PadAlign(const LocalTen
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::WriteToCacheState(const GlobalTensor<T>& state,
-                                                                           const GlobalTensor<int32_t>& blockTableGm,
-                                                                           const LocalTensor<T>& input,
-                                                                           uint32_t batchIdx, uint32_t startSeqIdx,
-                                                                           uint32_t endSeqIdx, uint32_t dDealSize,
-                                                                           uint32_t dBaseSize, uint32_t stateIdx)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::WriteToCacheState(
+    const GlobalTensor<T>& state, const GlobalTensor<int32_t>& blockTableGm, const LocalTensor<T>& input,
+    uint32_t batchIdx, uint32_t startSeqIdx, uint32_t endSeqIdx, uint32_t dDealSize, uint32_t dBaseSize,
+    uint32_t stateIdx)
 {
     if constexpr (COMP::cacheMode == CACHE_MODE::LINEAR_BUFFER) {
         uint64_t blockTablebaseOffset = batchIdx * constInfo_.maxBlockNumPerBatch;
@@ -559,7 +569,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::WriteToCacheState(const
                 copyRowCount = seqCnt - copyFinishRowCnt;
             }
             // copyRowCount *= coff_;
-            if (idInBlockTable != 0) { // 32
+            if (idInBlockTable != 0) {  // 32
                 uint64_t stateOffset = idInBlockTable * constInfo_.stateCacheStrideDim0 +
                                        remainRowCnt * STATE_INTERLEAVE_FACTOR * coff_ * constInfo_.headDim +
                                        stateIdx * coff_ * constInfo_.headDim;
@@ -596,12 +606,10 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::WriteToCacheState(const
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::ReadFromCacheState(const LocalTensor<T>& output,
-                                                                            const GlobalTensor<T>& state,
-                                                                            const GlobalTensor<int32_t>& blockTableGm,
-                                                                            uint32_t batchIdx, uint32_t startSeqIdx,
-                                                                            uint32_t endSeqIdx, uint32_t dStartIdx,
-                                                                            uint32_t dDealSize, uint32_t stateIdx)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::ReadFromCacheState(
+    const LocalTensor<T>& output, const GlobalTensor<T>& state, const GlobalTensor<int32_t>& blockTableGm,
+    uint32_t batchIdx, uint32_t startSeqIdx, uint32_t endSeqIdx, uint32_t dStartIdx, uint32_t dDealSize,
+    uint32_t stateIdx)
 {
     if constexpr (COMP::cacheMode == CACHE_MODE::LINEAR_BUFFER) {
         uint64_t blockTablebaseOffset = batchIdx * constInfo_.maxBlockNumPerBatch;
@@ -650,10 +658,10 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::ReadFromCacheState(cons
 
 template <typename COMP>
 template <bool IS_SCORE>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::DuplicateFirstBlock(const LocalTensor<T>& dstLocal,
-                                                                             uint32_t duplicateRowCount,
-                                                                             uint32_t duplicateColCount,
-                                                                             uint32_t singleRowCount)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::DuplicateFirstBlock(const LocalTensor<T>& dstLocal,
+                                                                                 uint32_t duplicateRowCount,
+                                                                                 uint32_t duplicateColCount,
+                                                                                 uint32_t singleRowCount)
 {
     for (uint32_t offset = 0; offset < duplicateColCount; offset += FP32_REPEAT_ELEMENT_NUM) {
         uint32_t curDuplicateColCount = min(duplicateColCount - offset, FP32_REPEAT_ELEMENT_NUM);
@@ -668,7 +676,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::DuplicateFirstBlock(con
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::SaveState(
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::SaveState(
     const LocalTensor<T>& srcLocal, const GlobalTensor<T>& stateGm, const GlobalTensor<int32_t>& blockTableGm,
     const Vec1SliceInfo& sliceInfo, uint32_t dStartIdx, uint32_t dDealSize, uint32_t dBaseSize, uint32_t stateIdx)
 {
@@ -717,11 +725,9 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::SaveState(
 
 template <typename COMP>
 template <bool IS_SCORE>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::ReadState(const LocalTensor<T>& dstLocal,
-                                                                   const GlobalTensor<T>& stateGm,
-                                                                   const GlobalTensor<int32_t>& blockTableGm,
-                                                                   const Vec1SliceInfo& sliceInfo, uint32_t dStartIdx,
-                                                                   uint32_t dDealSize, uint32_t stateIdx)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::ReadState(
+    const LocalTensor<T>& dstLocal, const GlobalTensor<T>& stateGm, const GlobalTensor<int32_t>& blockTableGm,
+    const Vec1SliceInfo& sliceInfo, uint32_t dStartIdx, uint32_t dDealSize, uint32_t stateIdx)
 {
     // 没有需要压缩的块时, 不需要读state的信息
     if (sliceInfo.compressTcSize == 0) {
@@ -733,7 +739,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::ReadState(const LocalTe
         uint64_t startSeqIdx = Trunc(sliceInfo.bStartPos + sliceInfo.sIdx, (uint64_t)cmpRatio_);
         uint32_t endSeqIdx = sliceInfo.bStartPos;
         uint64_t dstBaseOffset = sliceInfo.key_pooledScCnt * cmpRatio_ * coff_ * dDealSize;
-        if constexpr (COMP::coff == KeyPool::COFF::OVERLAP) {
+        if constexpr (COMP::coff == KeyPoolNorm::COFF::OVERLAP) {
             dstBaseOffset += (coff_ - 1) * dDealSize;
         }
         ReadFromCacheState(dstLocal[dstBaseOffset], stateGm, blockTableGm, sliceInfo.bIdx, startSeqIdx, endSeqIdx,
@@ -741,7 +747,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::ReadState(const LocalTe
     }
 
     // 填充左边
-    if constexpr (COMP::coff == KeyPool::COFF::OVERLAP) {
+    if constexpr (COMP::coff == KeyPoolNorm::COFF::OVERLAP) {
         bool isFirst = sliceInfo.bStartPos + sliceInfo.sIdx < cmpRatio_;
         if (isFirst) {
             // 无历史数据
@@ -750,9 +756,9 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::ReadState(const LocalTe
             DuplicateFirstBlock<IS_SCORE>(dstLocal[dstBaseOffset], cmpRatio_, dDealSize, coff_ * dDealSize);
         }
         if (sliceInfo.sIdx < cmpRatio_ && (!isFirst || sliceInfo.compressTcSize > 1)) {
-            uint32_t startSeqIdx = sliceInfo.bStartPos < cmpRatio_ ?
-                                       0 :
-                                       Trunc(sliceInfo.bStartPos + sliceInfo.sIdx, (uint64_t)cmpRatio_) - cmpRatio_;
+            uint32_t startSeqIdx = sliceInfo.bStartPos < cmpRatio_
+                                       ? 0
+                                       : Trunc(sliceInfo.bStartPos + sliceInfo.sIdx, (uint64_t)cmpRatio_) - cmpRatio_;
             uint32_t endSeqIdx = min(
                 Trunc(sliceInfo.bStartPos + sliceInfo.sIdx + sliceInfo.validSeqCnt, (uint64_t)cmpRatio_) - cmpRatio_,
                 sliceInfo.bStartPos);
@@ -768,7 +774,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::ReadState(const LocalTe
 
 template <typename COMP>
 template <bool IS_SCORE>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::OverLap(
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::OverLap(
     const LocalTensor<T>& dstLocal, const LocalTensor<T>& srcLocal, const GlobalTensor<T>& srcGm,
     const GlobalTensor<T>& stateGm, const GlobalTensor<int32_t>& blockTableGm, const GlobalTensor<T>& cacheTcGm,
     const Vec1SliceInfo& sliceInfo, const LoopInfo& loopInfo, uint32_t dStartIdx, uint32_t dBaseOffset,
@@ -792,11 +798,11 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::OverLap(
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::SaveToWorkSpace(const LocalTensor<T>& srcLocal,
-                                                                         const GlobalTensor<T>& cacheTcGm,
-                                                                         const Vec1SliceInfo& sliceInfo,
-                                                                         const LoopInfo& loopInfo, uint32_t dStartIdx,
-                                                                         uint32_t dDealSize)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::SaveToWorkSpace(const LocalTensor<T>& srcLocal,
+                                                                             const GlobalTensor<T>& cacheTcGm,
+                                                                             const Vec1SliceInfo& sliceInfo,
+                                                                             const LoopInfo& loopInfo,
+                                                                             uint32_t dStartIdx, uint32_t dDealSize)
 {
     uint64_t curSeqLen = sliceInfo.bStartPos + sliceInfo.sIdx + sliceInfo.validSeqCnt;
     uint64_t totalSeqLen = sliceInfo.bStartPos + sliceInfo.sIdx + sliceInfo.bSeqLength;
@@ -813,7 +819,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::SaveToWorkSpace(const L
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::LoadFromWorkSpace(
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::LoadFromWorkSpace(
     const LocalTensor<T>& dstLocal, const GlobalTensor<T>& cacheTcGm, const GlobalTensor<T>& srcGm,
     const LocalTensor<T>& srcLocal, const Vec1SliceInfo& sliceInfo, const LoopInfo& loopInfo, uint32_t dStartIdx,
     uint32_t globalSeqIdx, uint32_t dDealSize)
@@ -824,13 +830,13 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::LoadFromWorkSpace(
     uint32_t dstSingleRowElemNum = dDealSize * coff_;
     uint32_t copyRowCount = min(sliceInfo.sIdx, cmpRatio_);
     uint64_t dstLocalOffset = (sliceInfo.key_pooledScCnt * cmpRatio_ + cmpRatio_ - copyRowCount) * dstSingleRowElemNum;
-    if (loopInfo.isCoreRowFirst && loopInfo.isCoreLoopFirst && sliceInfo.isFirst) { // 从cacheGm获取
+    if (loopInfo.isCoreRowFirst && loopInfo.isCoreLoopFirst && sliceInfo.isFirst) {  // 从cacheGm获取
         uint32_t srcSingleRowElemNum = constInfo_.headDim;
         uint64_t srcLocalOffset = dStartIdx;
 
         DataCopyWithInputQue(dstLocal[dstLocalOffset], cacheTcGm[srcLocalOffset], copyRowCount, dDealSize,
                              srcSingleRowElemNum, coff_ * dDealSize);
-    } else if (sliceInfo.isFirst) { // 从存放MatMul结果的WorkSpace中获取
+    } else if (sliceInfo.isFirst) {  // 从存放MatMul结果的WorkSpace中获取
         uint32_t srcSingleRowElemNum = constInfo_.headDim * coff_;
         uint64_t srcLocalOffset =
             (globalSeqIdx + sliceInfo.dealedSeqCnt - copyRowCount) * srcSingleRowElemNum + dStartIdx;
@@ -842,7 +848,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::LoadFromWorkSpace(
             AddMultiDataToUb(dstLocal[dstLocalOffset], srcGm[srcLocalOffset], copyRowCount, dDealSize,
                              srcSingleRowElemNum, coff_ * dDealSize, constInfo_.kBaseNum, constInfo_.mm1KvResSize);
         }
-    } else { // 从UB中获取
+    } else {  // 从UB中获取
         uint32_t srcSingleRowElemNum = dDealSize * coff_;
         uint64_t srcLocalOffset = (sliceInfo.dealedSeqCnt - copyRowCount) * srcSingleRowElemNum;
         DataCopyAlignUbToUb(dstLocal[dstLocalOffset], srcLocal[srcLocalOffset], copyRowCount, dDealSize,
@@ -851,12 +857,12 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::LoadFromWorkSpace(
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::OverLapScoreKv(
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::OverLapScoreKv(
     const LocalTensor<T>& scoreLocal, const LocalTensor<T>& kvLocal, const LoopInfo& loopInfo,
     const StatisticInfo& statisticInfo, const Vec1SliceInfo& originSliceInfo, uint32_t dStartIdx, uint32_t dBaseOffset,
     uint32_t dDealSize, uint32_t dBaseSize, uint32_t dealSeqStartIdx, uint32_t needDealTcSize)
 {
-    KeyPoolVec1SliceIterator overLapSliceIterator(tools_);
+    KeyPoolNormVec1SliceIterator overLapSliceIterator(tools_);
     overLapSliceIterator.SetMaxBatchSize(constInfo_.batchSize);
     Vec1SliceInfo& overLapSliceInfo = overLapSliceIterator.GetSlice();
 
@@ -887,16 +893,16 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::OverLapScoreKv(
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::SoftmaxDN(const LocalTensor<T>& scoreLocal,
-                                                                   uint32_t tcDealSize, uint32_t dDealSize)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::SoftmaxDN(const LocalTensor<T>& scoreLocal,
+                                                                       uint32_t tcDealSize, uint32_t dDealSize)
 {
     uint32_t ReduceSize = coff_ * cmpRatio_;
     FaVectorApi::SoftmaxDnVF<T>(scoreLocal, scoreLocal, dDealSize, ReduceSize, tcDealSize, SOFTMAX_MIN_NUM, dDealSize);
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::RoundToHiddenDtype(const LocalTensor<T>& srcLocal,
-                                                                            uint32_t elementCount)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::RoundToHiddenDtype(const LocalTensor<T>& srcLocal,
+                                                                                uint32_t elementCount)
 {
     constexpr uint32_t maxRoundCount = BUFFER_SIZE_BYTE_16K / sizeof(HIDDEN_STATES_T);
     for (uint32_t offset = 0; offset < elementCount; offset += maxRoundCount) {
@@ -911,9 +917,9 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::RoundToHiddenDtype(cons
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::AddApeToPooledScore(const LocalTensor<T>& scoreLocal,
-                                                                             uint32_t poolCount, uint32_t dDealSize,
-                                                                             uint32_t dStartIdx, bool isApeFullLoad)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::AddApeToPooledScore(const LocalTensor<T>& scoreLocal,
+                                                                                 uint32_t poolCount, uint32_t dDealSize,
+                                                                                 uint32_t dStartIdx, bool isApeFullLoad)
 {
     uint32_t poolElementCount = cmpRatio_ * dDealSize;
     for (uint32_t pool = 0; pool < poolCount; pool++) {
@@ -931,19 +937,18 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::AddApeToPooledScore(con
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::KvMulReduceScore(const LocalTensor<T>& kvLocal,
-                                                                          const LocalTensor<T>& scoreLocal,
-                                                                          const LocalTensor<T>& dstLocal,
-                                                                          uint32_t tcDealSize, uint32_t dDealSize)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::KvMulReduceScore(const LocalTensor<T>& kvLocal,
+                                                                              const LocalTensor<T>& scoreLocal,
+                                                                              const LocalTensor<T>& dstLocal,
+                                                                              uint32_t tcDealSize, uint32_t dDealSize)
 {
     MulReduceSumbaseVF(kvLocal, scoreLocal, dstLocal, coff_, cmpRatio_, dDealSize, tcDealSize);
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::CopyOutVec1ResToOutput(const LocalTensor<T>& comperssoredUb,
-                                                                                const Vec1SliceInfo& sliceInfo,
-                                                                                uint32_t compressTcSize,
-                                                                                uint32_t dStartIdx, uint32_t dDealSize)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::CopyOutVec1ResToOutput(
+    const LocalTensor<T>& comperssoredUb, const Vec1SliceInfo& sliceInfo, uint32_t compressTcSize, uint32_t dStartIdx,
+    uint32_t dDealSize)
 {
     LocalTensor<HIDDEN_STATES_T> outputUb = outputQue2.AllocTensor<HIDDEN_STATES_T>();
     Cast(outputUb, comperssoredUb, RoundMode::CAST_ROUND, compressTcSize * dDealSize);
@@ -980,9 +985,9 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::CopyOutVec1ResToOutput(
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::DealVec1BaseBlock(
-    KeyPoolVec1SliceIterator<COMP>& sliceIterator, const LoopInfo& loopInfo, uint32_t dStartIdx, uint32_t dBaseOffset,
-    uint32_t dDealSize, uint32_t dBaseSize, uint32_t dealSeqStartIdx)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::DealVec1BaseBlock(
+    KeyPoolNormVec1SliceIterator<COMP>& sliceIterator, const LoopInfo& loopInfo, uint32_t dStartIdx,
+    uint32_t dBaseOffset, uint32_t dDealSize, uint32_t dBaseSize, uint32_t dealSeqStartIdx)
 {
     Vec1SliceInfo originSliceInfo = sliceIterator.GetSlice();
     uint32_t needDealTcSize = sliceIterator.GetNeedDealTcSize();
@@ -1012,7 +1017,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::DealVec1BaseBlock(
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::CalcGroupInfo(Vec1SplitInfo& splitInfo)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::CalcGroupInfo(Vec1SplitInfo& splitInfo)
 {
     uint32_t aiCoreNum = constInfo_.usedCoreNum * KP_AIV_PER_AIC;
     splitInfo.dBaseSize =
@@ -1027,7 +1032,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::CalcGroupInfo(Vec1Split
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::CalcTaskDistribution(Vec1SplitInfo& splitInfo)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::CalcTaskDistribution(Vec1SplitInfo& splitInfo)
 {
     uint32_t blockIdx = GetBlockIdx();
     uint32_t groupSize = splitInfo.vec1GroupSize;
@@ -1047,7 +1052,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::CalcTaskDistribution(Ve
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::UpdateIteratorState(Vec1SplitInfo& splitInfo)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::UpdateIteratorState(Vec1SplitInfo& splitInfo)
 {
     splitInfo.preCompressedCnt = 0;
     splitInfo.dealSeqStartIdx = splitInfo.preDealBatchNum * constInfo_.sSize;
@@ -1064,7 +1069,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::UpdateIteratorState(Vec
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::CalcTilingStrategy(Vec1SplitInfo& splitInfo)
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::CalcTilingStrategy(Vec1SplitInfo& splitInfo)
 {
     // 计算headDim和Tc方向切分大小
     uint32_t maxDealColNum = BUFFER_SIZE_BYTE_32K / (cmpRatio_ * coff_ * sizeof(T));
@@ -1076,13 +1081,13 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::CalcTilingStrategy(Vec1
         splitInfo.dSplitSize = splitInfo.dBaseSize / splitInfo.dLoopCount;
     } else {
         splitInfo.dSplitSize = splitInfo.dBaseSize;
-        splitInfo.dLoopCount = splitInfo.dBaseSize / splitInfo.dSplitSize; // 此处常等于1，保留原逻辑
+        splitInfo.dLoopCount = splitInfo.dBaseSize / splitInfo.dSplitSize;  // 此处常等于1，保留原逻辑
         splitInfo.tcSplitSize = maxDealColNum / splitInfo.dBaseSize;
     }
 }
 
 template <typename COMP>
-__aicore__ inline Vec1SplitInfo KeyPoolBlockVectorFullLoad<COMP>::SplitCoreV1()
+__aicore__ inline Vec1SplitInfo KeyPoolNormBlockVectorFullLoad<COMP>::SplitCoreV1()
 {
     Vec1SplitInfo splitInfo;
 
@@ -1106,7 +1111,7 @@ __aicore__ inline Vec1SplitInfo KeyPoolBlockVectorFullLoad<COMP>::SplitCoreV1()
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::ComputeVec1()
+__aicore__ inline void KeyPoolNormBlockVectorFullLoad<COMP>::ComputeVec1()
 {
     Vec1SplitInfo splitInfo = SplitCoreV1();
     // 计算当前VecCore的任务量
@@ -1122,7 +1127,7 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::ComputeVec1()
     loopInfo.isCoreRowLast = loopInfo.coreRowIdx == splitInfo.vec1GroupNum - 1;
     loopInfo.isCoreRowFirst = loopInfo.coreRowIdx == 0;
 
-    KeyPoolVec1SliceIterator sliceIterator(tools_);
+    KeyPoolNormVec1SliceIterator sliceIterator(tools_);
     sliceIterator.SetMaxBatchSize(constInfo_.batchSize);
     // 切块循环
     uint64_t baseOffset = loopInfo.coreColIdx * splitInfo.dBaseSize;
@@ -1197,5 +1202,5 @@ __aicore__ inline void KeyPoolBlockVectorFullLoad<COMP>::ComputeVec1()
     }
 }
 
-} // namespace KeyPool
-#endif // KEY_POOL_BLOCK_VECTOR_PREF_H
+}  // namespace KeyPoolNorm
+#endif  // KEY_POOL_NORM_BLOCK_VECTOR_PREF_H

@@ -1,20 +1,27 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
 // Adapted from vllm-ascend c47d861a, attention/key_pool.
 
-
 /*!
- * \file key_pool_tools.h
+ * \file key_pool_norm_tools.h
  * \brief 放算子都需要、与算子联系紧密、但是又不方便单独独立出来的公共工具
  */
 
-#ifndef KEY_POOL_TOOLS_H
-#define KEY_POOL_TOOLS_H
+#ifndef KEY_POOL_NORM_TOOLS_H
+#define KEY_POOL_NORM_TOOLS_H
 
 #include "key_pool_comm_arch35.h"
 
 using namespace AscendC;
 
-namespace KeyPool {
+namespace KeyPoolNorm {
 
 struct ToolsParams {
     uint32_t seqSize = 0U;
@@ -22,9 +29,9 @@ struct ToolsParams {
 };
 
 template <typename COMP>
-class KeyPoolTools {
+class KeyPoolNormTools {
 public:
-    __aicore__ inline KeyPoolTools() {}
+    __aicore__ inline KeyPoolNormTools() {}
 
     __aicore__ inline void Init(__gm__ uint8_t* startPos, __gm__ uint8_t* seqLens);
 
@@ -41,7 +48,7 @@ private:
 };
 
 template <typename COMP>
-__aicore__ inline void KeyPoolTools<COMP>::Init(__gm__ uint8_t* startPos, __gm__ uint8_t* seqLens)
+__aicore__ inline void KeyPoolNormTools<COMP>::Init(__gm__ uint8_t* startPos, __gm__ uint8_t* seqLens)
 {
     startPosGm_.SetGlobalBuffer((__gm__ int32_t*)startPos);
     if constexpr (COMP::hiddenStatesLayout == HIDDEN_STATES_LAYOUT::TH) {
@@ -50,13 +57,13 @@ __aicore__ inline void KeyPoolTools<COMP>::Init(__gm__ uint8_t* startPos, __gm__
 }
 
 template <typename COMP>
-__aicore__ inline uint64_t KeyPoolTools<COMP>::GetStartPos(uint32_t bIdx)
+__aicore__ inline uint64_t KeyPoolNormTools<COMP>::GetStartPos(uint32_t bIdx)
 {
     return static_cast<uint64_t>(startPosGm_.GetValue(bIdx));
 }
 
 template <typename COMP>
-__aicore__ inline uint32_t KeyPoolTools<COMP>::GetSeqLength(uint32_t bIdx)
+__aicore__ inline uint32_t KeyPoolNormTools<COMP>::GetSeqLength(uint32_t bIdx)
 {
     if constexpr (COMP::hiddenStatesLayout == HIDDEN_STATES_LAYOUT::TH) {
         return cuSeqlensGm_.GetValue(bIdx + 1) - cuSeqlensGm_.GetValue(bIdx);
@@ -66,7 +73,7 @@ __aicore__ inline uint32_t KeyPoolTools<COMP>::GetSeqLength(uint32_t bIdx)
 }
 
 template <typename COMP>
-__aicore__ inline uint64_t KeyPoolTools<COMP>::GetTIdxByBatch(uint32_t bIdx)
+__aicore__ inline uint64_t KeyPoolNormTools<COMP>::GetTIdxByBatch(uint32_t bIdx)
 {
     if constexpr (COMP::hiddenStatesLayout == HIDDEN_STATES_LAYOUT::TH) {
         return (uint64_t)(cuSeqlensGm_.GetValue(bIdx));
@@ -78,9 +85,7 @@ __aicore__ inline uint64_t KeyPoolTools<COMP>::GetTIdxByBatch(uint32_t bIdx)
 // iterator
 struct SliceInfo {
     __aicore__ inline SliceInfo(){};
-    __aicore__ inline SliceInfo(uint32_t bIdx, uint32_t sIdx)
-        : bIdx(bIdx),
-          sIdx(sIdx){};
+    __aicore__ inline SliceInfo(uint32_t bIdx, uint32_t sIdx) : bIdx(bIdx), sIdx(sIdx){};
 
     uint32_t bIdx = 0U;
     uint32_t sIdx = 0U;
@@ -97,11 +102,9 @@ struct SliceInfo {
 };
 
 template <typename COMP>
-class KeyPoolSliceIterator {
+class KeyPoolNormSliceIterator {
 public:
-    __aicore__ inline KeyPoolSliceIterator(KeyPoolTools<COMP>& tools)
-        : tools_(tools)
-    {}
+    __aicore__ inline KeyPoolNormSliceIterator(KeyPoolNormTools<COMP>& tools) : tools_(tools) {}
 
     __aicore__ inline void Reset(uint32_t bIdx, uint32_t sIdx);
     __aicore__ inline void SetMaxBatchSize(uint32_t batch_size);
@@ -115,7 +118,7 @@ public:
     SliceInfo sliceInfo_{};
 
 private:
-    KeyPoolTools<COMP>& tools_;
+    KeyPoolNormTools<COMP>& tools_;
 
     // iterator
     uint32_t maxDealSeqCnt_ = 0;
@@ -123,7 +126,7 @@ private:
 };
 
 template <typename COMP>
-__aicore__ inline void KeyPoolSliceIterator<COMP>::Reset(uint32_t bIdx, uint32_t sIdx)
+__aicore__ inline void KeyPoolNormSliceIterator<COMP>::Reset(uint32_t bIdx, uint32_t sIdx)
 {
     sliceInfo_.bIdx = bIdx;
     sliceInfo_.sIdx = sIdx;
@@ -131,25 +134,25 @@ __aicore__ inline void KeyPoolSliceIterator<COMP>::Reset(uint32_t bIdx, uint32_t
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolSliceIterator<COMP>::SetMaxBatchSize(uint32_t batch_size)
+__aicore__ inline void KeyPoolNormSliceIterator<COMP>::SetMaxBatchSize(uint32_t batch_size)
 {
     this->batch_size_ = batch_size;
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolSliceIterator<COMP>::SetMaxDealSeqCnt(uint32_t maxDealSeqCnt)
+__aicore__ inline void KeyPoolNormSliceIterator<COMP>::SetMaxDealSeqCnt(uint32_t maxDealSeqCnt)
 {
     this->maxDealSeqCnt_ = maxDealSeqCnt;
 }
 
 template <typename COMP>
-__aicore__ inline bool KeyPoolSliceIterator<COMP>::IsEnd()
+__aicore__ inline bool KeyPoolNormSliceIterator<COMP>::IsEnd()
 {
     return (sliceInfo_.bIdx >= batch_size_) || (maxDealSeqCnt_ == 0);
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolSliceIterator<COMP>::IteratorSlice()
+__aicore__ inline void KeyPoolNormSliceIterator<COMP>::IteratorSlice()
 {
     bool isUpdateBatchInfo = false;
     if (!isFirst_) {
@@ -184,7 +187,7 @@ __aicore__ inline void KeyPoolSliceIterator<COMP>::IteratorSlice()
 }
 
 template <typename COMP>
-__aicore__ inline SliceInfo& KeyPoolSliceIterator<COMP>::GetSliceByCmp()
+__aicore__ inline SliceInfo& KeyPoolNormSliceIterator<COMP>::GetSliceByCmp()
 {
     uint32_t cmpRatio = tools_.toolParams_.cmpRatio;
     if (isFirst_) {
@@ -222,14 +225,14 @@ __aicore__ inline SliceInfo& KeyPoolSliceIterator<COMP>::GetSliceByCmp()
     // 因为是一个batch的数据, 只有最后一个压缩块才可能不需要压缩, 此时sliceInfo_.tailHolderSeqCnt > 0
     sliceInfo_.compressTcSize = sliceInfo_.dealTcSize;
     if (sliceInfo_.tailHolderSeqCnt > 0) {
-        sliceInfo_.compressTcSize = sliceInfo_.dealTcSize - 1; // 最后一个压缩块不满时，其不需要压缩
+        sliceInfo_.compressTcSize = sliceInfo_.dealTcSize - 1;  // 最后一个压缩块不满时，其不需要压缩
     }
 
     return sliceInfo_;
 }
 
 template <typename COMP>
-__aicore__ inline SliceInfo& KeyPoolSliceIterator<COMP>::GetSlice()
+__aicore__ inline SliceInfo& KeyPoolNormSliceIterator<COMP>::GetSlice()
 {
     uint32_t cmpRatio = tools_.toolParams_.cmpRatio;
     if (isFirst_) {
@@ -256,7 +259,7 @@ __aicore__ inline SliceInfo& KeyPoolSliceIterator<COMP>::GetSlice()
     // 因为是一个batch的数据, 只有最后一个压缩块才可能不需要压缩, 此时sliceInfo_.tailHolderSeqCnt > 0
     sliceInfo_.compressTcSize = sliceInfo_.dealTcSize;
     if (sliceInfo_.tailHolderSeqCnt > 0) {
-        sliceInfo_.compressTcSize = sliceInfo_.dealTcSize - 1; // 最后一个压缩块不满时，其不需要压缩
+        sliceInfo_.compressTcSize = sliceInfo_.dealTcSize - 1;  // 最后一个压缩块不满时，其不需要压缩
     }
 
     return sliceInfo_;
@@ -264,18 +267,15 @@ __aicore__ inline SliceInfo& KeyPoolSliceIterator<COMP>::GetSlice()
 
 struct SplitCoreSliceInfo : public SliceInfo {
     __aicore__ inline SplitCoreSliceInfo(){};
-    __aicore__ inline SplitCoreSliceInfo(uint32_t bIdx, uint32_t sIdx)
-        : SliceInfo(bIdx, sIdx){};
+    __aicore__ inline SplitCoreSliceInfo(uint32_t bIdx, uint32_t sIdx) : SliceInfo(bIdx, sIdx){};
 
-    uint32_t preFirstSeqCnt = 0U; // 左边每次迭代基本块的第一个seqCnt大小
+    uint32_t preFirstSeqCnt = 0U;  // 左边每次迭代基本块的第一个seqCnt大小
 };
 
 template <typename COMP>
-class KeyPoolSplitCoreSliceIterator {
+class KeyPoolNormSplitCoreSliceIterator {
 public:
-    __aicore__ inline KeyPoolSplitCoreSliceIterator(KeyPoolTools<COMP>& tools)
-        : tools_(tools)
-    {}
+    __aicore__ inline KeyPoolNormSplitCoreSliceIterator(KeyPoolNormTools<COMP>& tools) : tools_(tools) {}
 
     __aicore__ inline void Reset(uint32_t bIdx, uint32_t sIdx);
     __aicore__ inline void SetMaxBatchSize(uint32_t batch_size);
@@ -295,7 +295,7 @@ public:
     SplitCoreSliceInfo sliceInfo_{};
 
 private:
-    KeyPoolTools<COMP>& tools_;
+    KeyPoolNormTools<COMP>& tools_;
 
     // iterator
     uint32_t maxDealSeqCnt_ = 0;
@@ -303,7 +303,7 @@ private:
 };
 
 template <typename COMP>
-__aicore__ inline void KeyPoolSplitCoreSliceIterator<COMP>::Reset(uint32_t bIdx, uint32_t sIdx)
+__aicore__ inline void KeyPoolNormSplitCoreSliceIterator<COMP>::Reset(uint32_t bIdx, uint32_t sIdx)
 {
     sliceInfo_.bIdx = bIdx;
     sliceInfo_.sIdx = sIdx;
@@ -311,32 +311,32 @@ __aicore__ inline void KeyPoolSplitCoreSliceIterator<COMP>::Reset(uint32_t bIdx,
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolSplitCoreSliceIterator<COMP>::SetMaxBatchSize(uint32_t batch_size)
+__aicore__ inline void KeyPoolNormSplitCoreSliceIterator<COMP>::SetMaxBatchSize(uint32_t batch_size)
 {
     this->batch_size_ = batch_size;
     isMaxDealSeqCntFirst = true;
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolSplitCoreSliceIterator<COMP>::SetMaxDealSeqCnt(uint32_t maxDealSeqCnt)
+__aicore__ inline void KeyPoolNormSplitCoreSliceIterator<COMP>::SetMaxDealSeqCnt(uint32_t maxDealSeqCnt)
 {
     this->maxDealSeqCnt_ = maxDealSeqCnt;
 }
 
 template <typename COMP>
-__aicore__ inline bool KeyPoolSplitCoreSliceIterator<COMP>::IsEnd()
+__aicore__ inline bool KeyPoolNormSplitCoreSliceIterator<COMP>::IsEnd()
 {
     return (sliceInfo_.bIdx >= batch_size_) || (maxDealSeqCnt_ == 0);
 }
 
 template <typename COMP>
-__aicore__ inline uint32_t KeyPoolSplitCoreSliceIterator<COMP>::GetBIdx()
+__aicore__ inline uint32_t KeyPoolNormSplitCoreSliceIterator<COMP>::GetBIdx()
 {
     return sliceInfo_.bIdx;
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolSplitCoreSliceIterator<COMP>::IteratorSlice()
+__aicore__ inline void KeyPoolNormSplitCoreSliceIterator<COMP>::IteratorSlice()
 {
     bool isUpdateBatchInfo = false;
     if (isMaxDealSeqCntFirst) {
@@ -379,7 +379,7 @@ __aicore__ inline void KeyPoolSplitCoreSliceIterator<COMP>::IteratorSlice()
 }
 
 template <typename COMP>
-__aicore__ inline SplitCoreSliceInfo& KeyPoolSplitCoreSliceIterator<COMP>::GetLeftNextCmpSeqCnt()
+__aicore__ inline SplitCoreSliceInfo& KeyPoolNormSplitCoreSliceIterator<COMP>::GetLeftNextCmpSeqCnt()
 {
     uint32_t cmpRatio = tools_.toolParams_.cmpRatio;
     if (isFirst_) {
@@ -387,9 +387,9 @@ __aicore__ inline SplitCoreSliceInfo& KeyPoolSplitCoreSliceIterator<COMP>::GetLe
         sliceInfo_.bSeqLength = tools_.GetSeqLength(batch_size_ - 1);
         sliceInfo_.bStartPos = tools_.GetStartPos(batch_size_ - 1);
         // 处理最后一块是中间整块或者尾块的情况
-        uint32_t lastSeqCnt = (sliceInfo_.bStartPos + sliceInfo_.bSeqLength) % cmpRatio == 0 ?
-                                  cmpRatio :
-                                  (sliceInfo_.bStartPos + sliceInfo_.bSeqLength) % cmpRatio;
+        uint32_t lastSeqCnt = (sliceInfo_.bStartPos + sliceInfo_.bSeqLength) % cmpRatio == 0
+                                  ? cmpRatio
+                                  : (sliceInfo_.bStartPos + sliceInfo_.bSeqLength) % cmpRatio;
         // 处理最后一块是头块的情况
         if (sliceInfo_.bSeqLength < cmpRatio) {
             lastSeqCnt = sliceInfo_.bSeqLength;
@@ -429,7 +429,7 @@ __aicore__ inline SplitCoreSliceInfo& KeyPoolSplitCoreSliceIterator<COMP>::GetLe
     // 因为是一个batch的数据, 只有最后一个压缩块才可能不需要压缩, 此时sliceInfo_.tailHolderSeqCnt > 0
     sliceInfo_.compressTcSize = sliceInfo_.dealTcSize;
     if (sliceInfo_.tailHolderSeqCnt > 0) {
-        sliceInfo_.compressTcSize = sliceInfo_.dealTcSize - 1; // 最后一个压缩块不满时，其不需要压缩
+        sliceInfo_.compressTcSize = sliceInfo_.dealTcSize - 1;  // 最后一个压缩块不满时，其不需要压缩
     }
 
     // 记录左边第一个块
@@ -441,7 +441,7 @@ __aicore__ inline SplitCoreSliceInfo& KeyPoolSplitCoreSliceIterator<COMP>::GetLe
 }
 
 template <typename COMP>
-__aicore__ inline SplitCoreSliceInfo& KeyPoolSplitCoreSliceIterator<COMP>::GetRightNextCmpSeqCnt()
+__aicore__ inline SplitCoreSliceInfo& KeyPoolNormSplitCoreSliceIterator<COMP>::GetRightNextCmpSeqCnt()
 {
     uint32_t cmpRatio = tools_.toolParams_.cmpRatio;
     if (isFirst_) {
@@ -479,7 +479,7 @@ __aicore__ inline SplitCoreSliceInfo& KeyPoolSplitCoreSliceIterator<COMP>::GetRi
     // 因为是一个batch的数据, 只有最后一个压缩块才可能不需要压缩, 此时sliceInfo_.tailHolderSeqCnt > 0
     sliceInfo_.compressTcSize = sliceInfo_.dealTcSize;
     if (sliceInfo_.tailHolderSeqCnt > 0) {
-        sliceInfo_.compressTcSize = sliceInfo_.dealTcSize - 1; // 最后一个压缩块不满时，其不需要压缩
+        sliceInfo_.compressTcSize = sliceInfo_.dealTcSize - 1;  // 最后一个压缩块不满时，其不需要压缩
     }
 
     return sliceInfo_;
@@ -487,11 +487,9 @@ __aicore__ inline SplitCoreSliceInfo& KeyPoolSplitCoreSliceIterator<COMP>::GetRi
 
 struct Vec1SliceInfo : public SliceInfo {
     __aicore__ inline Vec1SliceInfo(){};
-    __aicore__ inline Vec1SliceInfo(uint32_t bIdx, uint32_t sIdx)
-        : SliceInfo(bIdx, sIdx){};
+    __aicore__ inline Vec1SliceInfo(uint32_t bIdx, uint32_t sIdx) : SliceInfo(bIdx, sIdx){};
     __aicore__ inline Vec1SliceInfo(uint32_t bIdx, uint32_t sIdx, uint32_t dealedSeqCnt)
-        : SliceInfo(bIdx, sIdx),
-          dealedSeqCnt(dealedSeqCnt){};
+        : SliceInfo(bIdx, sIdx), dealedSeqCnt(dealedSeqCnt){};
 
     uint32_t dealedSeqCnt = 0U;
     uint32_t dealedTcCnt = 0U;
@@ -503,9 +501,7 @@ struct Vec1SliceInfo : public SliceInfo {
 struct StatisticInfo {
     __aicore__ inline StatisticInfo(){};
     __aicore__ inline StatisticInfo(uint32_t actualTcCnt, uint32_t dealSeqCnt, uint32_t key_poolScCnt)
-        : actualTcCnt(actualTcCnt),
-          dealSeqCnt(dealSeqCnt),
-          key_poolScCnt(key_poolScCnt){};
+        : actualTcCnt(actualTcCnt), dealSeqCnt(dealSeqCnt), key_poolScCnt(key_poolScCnt){};
 
     uint32_t actualTcCnt = 0U;
     uint32_t dealSeqCnt = 0U;
@@ -513,11 +509,9 @@ struct StatisticInfo {
 };
 
 template <typename COMP>
-class KeyPoolVec1SliceIterator {
+class KeyPoolNormVec1SliceIterator {
 public:
-    __aicore__ inline KeyPoolVec1SliceIterator(KeyPoolTools<COMP>& tools)
-        : tools_(tools)
-    {}
+    __aicore__ inline KeyPoolNormVec1SliceIterator(KeyPoolNormTools<COMP>& tools) : tools_(tools) {}
 
     __aicore__ inline void Reset(uint32_t bIdx, uint32_t sIdx);
     __aicore__ inline void Reset(uint32_t bIdx, uint32_t sIdx, uint32_t dealedSeqCnt, uint32_t key_pooledScCnt);
@@ -536,7 +530,7 @@ public:
     __aicore__ inline StatisticInfo& FullIteratorSlice();
 
 private:
-    KeyPoolTools<COMP>& tools_;
+    KeyPoolNormTools<COMP>& tools_;
 
     bool isFirst_ = true;
     Vec1SliceInfo sliceInfo_{};
@@ -546,7 +540,7 @@ private:
 };
 
 template <typename COMP>
-__aicore__ inline void KeyPoolVec1SliceIterator<COMP>::Reset(uint32_t bIdx, uint32_t sIdx)
+__aicore__ inline void KeyPoolNormVec1SliceIterator<COMP>::Reset(uint32_t bIdx, uint32_t sIdx)
 {
     sliceInfo_.bIdx = bIdx;
     sliceInfo_.sIdx = sIdx;
@@ -562,8 +556,8 @@ __aicore__ inline void KeyPoolVec1SliceIterator<COMP>::Reset(uint32_t bIdx, uint
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolVec1SliceIterator<COMP>::Reset(uint32_t bIdx, uint32_t sIdx, uint32_t dealedSeqCnt,
-                                                             uint32_t key_pooledScCnt)
+__aicore__ inline void KeyPoolNormVec1SliceIterator<COMP>::Reset(uint32_t bIdx, uint32_t sIdx, uint32_t dealedSeqCnt,
+                                                                 uint32_t key_pooledScCnt)
 {
     Reset(bIdx, sIdx);
     SetDealedSeqCnt(dealedSeqCnt);
@@ -571,38 +565,38 @@ __aicore__ inline void KeyPoolVec1SliceIterator<COMP>::Reset(uint32_t bIdx, uint
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolVec1SliceIterator<COMP>::SetMaxBatchSize(uint32_t batch_size)
+__aicore__ inline void KeyPoolNormVec1SliceIterator<COMP>::SetMaxBatchSize(uint32_t batch_size)
 {
     this->batch_size_ = batch_size;
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolVec1SliceIterator<COMP>::SetDealedSeqCnt(uint32_t dealedSeqCnt)
+__aicore__ inline void KeyPoolNormVec1SliceIterator<COMP>::SetDealedSeqCnt(uint32_t dealedSeqCnt)
 {
     this->sliceInfo_.dealedSeqCnt = dealedSeqCnt;
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolVec1SliceIterator<COMP>::SetKeyPooledScCnt(uint32_t key_pooledScCnt)
+__aicore__ inline void KeyPoolNormVec1SliceIterator<COMP>::SetKeyPooledScCnt(uint32_t key_pooledScCnt)
 {
     this->sliceInfo_.key_pooledScCnt = key_pooledScCnt;
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolVec1SliceIterator<COMP>::SetDealedTcCnt(uint32_t dealedTcCnt)
+__aicore__ inline void KeyPoolNormVec1SliceIterator<COMP>::SetDealedTcCnt(uint32_t dealedTcCnt)
 {
     this->sliceInfo_.dealedTcCnt = dealedTcCnt;
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolVec1SliceIterator<COMP>::SetNeedDealTcSize(uint32_t needDealTcSize)
+__aicore__ inline void KeyPoolNormVec1SliceIterator<COMP>::SetNeedDealTcSize(uint32_t needDealTcSize)
 {
     this->needDealTcSize_ = needDealTcSize;
 }
 
 template <typename COMP>
 template <bool IS_STATISTIC>
-__aicore__ inline void KeyPoolVec1SliceIterator<COMP>::IteratorSlice()
+__aicore__ inline void KeyPoolNormVec1SliceIterator<COMP>::IteratorSlice()
 {
     if constexpr (IS_STATISTIC) {
         statisticInfo_.actualTcCnt += sliceInfo_.dealTcSize;
@@ -634,19 +628,19 @@ __aicore__ inline void KeyPoolVec1SliceIterator<COMP>::IteratorSlice()
 }
 
 template <typename COMP>
-__aicore__ inline uint32_t KeyPoolVec1SliceIterator<COMP>::GetNeedDealTcSize()
+__aicore__ inline uint32_t KeyPoolNormVec1SliceIterator<COMP>::GetNeedDealTcSize()
 {
     return needDealTcSize_;
 }
 
 template <typename COMP>
-__aicore__ inline bool KeyPoolVec1SliceIterator<COMP>::IsEnd()
+__aicore__ inline bool KeyPoolNormVec1SliceIterator<COMP>::IsEnd()
 {
     return (needDealTcSize_ == 0);
 }
 
 template <typename COMP>
-__aicore__ inline Vec1SliceInfo& KeyPoolVec1SliceIterator<COMP>::GetSlice()
+__aicore__ inline Vec1SliceInfo& KeyPoolNormVec1SliceIterator<COMP>::GetSlice()
 {
     uint32_t cmpRatio = tools_.toolParams_.cmpRatio;
     if (sliceInfo_.bSeqLength < sliceInfo_.sIdx) {
@@ -684,7 +678,7 @@ __aicore__ inline Vec1SliceInfo& KeyPoolVec1SliceIterator<COMP>::GetSlice()
 
 template <typename COMP>
 template <bool IS_STATISTIC>
-__aicore__ inline StatisticInfo& KeyPoolVec1SliceIterator<COMP>::FullIteratorSlice()
+__aicore__ inline StatisticInfo& KeyPoolNormVec1SliceIterator<COMP>::FullIteratorSlice()
 {
     if constexpr (IS_STATISTIC) {
         statisticInfo_ = {0U, 0U, 0U};
@@ -704,6 +698,6 @@ __aicore__ inline StatisticInfo& KeyPoolVec1SliceIterator<COMP>::FullIteratorSli
     return statisticInfo_;
 }
 
-} // namespace KeyPool
+}  // namespace KeyPoolNorm
 
 #endif

@@ -1,5 +1,12 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
-// Licensed under CANN Open Software License Agreement Version 2.0.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
 #include "kernel_operator.h"
 
 namespace NoCache {
@@ -33,8 +40,8 @@ __aicore__ inline void LoadMatrix(LocalTensor<float> dst, LocalTensor<float> src
     LoadData(dst, src, params);
 }
 
-__aicore__ inline void Project(GM_ADDR input, GM_ADDR wk, GM_ADDR gate, LocalTensor<float> ub,
-                               uint32_t seq, uint32_t count)
+__aicore__ inline void Project(GM_ADDR input, GM_ADDR wk, GM_ADDR gate, LocalTensor<float> ub, uint32_t seq,
+                               uint32_t count)
 {
     // The cache-free entry bypasses TPipe initialization. Select FP32 on every Cube core.
     SetHF32Mode(HF32Mode::DISABLE);
@@ -99,8 +106,8 @@ __aicore__ inline void Project(GM_ADDR input, GM_ADDR wk, GM_ADDR gate, LocalTen
 
 namespace Vec {
 using namespace AscendC::Reg;
-__simd_vf__ inline void Pool(__ubuf__ float* data, __ubuf__ float* ape, __ubuf__ float* gamma,
-                             __ubuf__ float* out, float eps, bool rms)
+__simd_vf__ inline void Pool(__ubuf__ float* data, __ubuf__ float* ape, __ubuf__ float* gamma, __ubuf__ float* out,
+                             float eps, bool rms)
 {
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
     for (uint16_t part = 0; part < 2; ++part) {
@@ -171,10 +178,10 @@ __simd_vf__ inline void Pool(__ubuf__ float* data, __ubuf__ float* ape, __ubuf__
         StoreAlign(out + 64, hi, mask);
     }
 }
-}
+}  // namespace Vec
 
-__aicore__ inline void PoolAndStore(LocalTensor<float> ub, GM_ADDR ape, GM_ADDR weight, GM_ADDR output,
-                                    uint32_t count, float eps)
+__aicore__ inline void PoolAndStore(LocalTensor<float> ub, GM_ADDR ape, GM_ADDR weight, GM_ADDR output, uint32_t count,
+                                    float eps)
 {
     GlobalTensor<float> bias, gamma, result;
     GlobalTensor<bfloat16_t> bfResult;
@@ -199,8 +206,8 @@ __aicore__ inline void PoolAndStore(LocalTensor<float> ub, GM_ADDR ape, GM_ADDR 
             uint32_t groups = min(2U, count - start);
             for (uint32_t i = 0; i < groups; ++i) {
                 Vec::Pool((__ubuf__ float*)ub.GetPhyAddr() + i * GROUP * D, (__ubuf__ float*)pos.GetPhyAddr(),
-                          (__ubuf__ float*)scale.GetPhyAddr(), (__ubuf__ float*)pooled.GetPhyAddr() + i * D,
-                          eps, weight != nullptr);
+                          (__ubuf__ float*)scale.GetPhyAddr(), (__ubuf__ float*)pooled.GetPhyAddr() + i * D, eps,
+                          weight != nullptr);
             }
             if (weight != nullptr) {
                 PipeBarrier<PIPE_V>();
@@ -220,4 +227,4 @@ __aicore__ inline void PoolAndStore(LocalTensor<float> ub, GM_ADDR ape, GM_ADDR 
         }
     }
 }
-}
+}  // namespace NoCache

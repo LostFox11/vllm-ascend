@@ -1,14 +1,21 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
 // Adapted from vllm-ascend c47d861a, attention/key_pool.
 
-
 /*!
- * \file key_pool_comm_arch35.h
+ * \file key_pool_norm_comm_arch35.h
  * \brief
  */
 
-#ifndef KEY_POOL_COMM_ARCH35_H
-#define KEY_POOL_COMM_ARCH35_H
+#ifndef KEY_POOL_NORM_COMM_ARCH35_H
+#define KEY_POOL_NORM_COMM_ARCH35_H
 
 #include "kernel_operator.h"
 #include "kernel_operator_list_tensor_intf.h"
@@ -18,7 +25,7 @@
 
 using namespace AscendC;
 
-namespace KeyPool {
+namespace KeyPoolNorm {
 
 constexpr uint32_t KP_AIV_PER_AIC = 2;
 
@@ -51,8 +58,7 @@ __aicore__ inline T Trunc(T num, T rnd)
 template <typename T>
 __aicore__ inline T FloorPow2(T num)
 {
-    if (num == 0)
-        return 1;
+    if (num == 0) return 1;
     for (uint32_t i = 1; i < sizeof(T) * 8; i <<= 1) {
         num |= (num >> i);
     }
@@ -62,8 +68,7 @@ __aicore__ inline T FloorPow2(T num)
 template <typename T>
 __aicore__ inline T CeilPow2(T num)
 {
-    if (num <= 1)
-        return 1;
+    if (num <= 1) return 1;
     num--;
     for (uint32_t i = 1; i < sizeof(T) * 8; i <<= 1) {
         num |= (num >> i);
@@ -82,13 +87,10 @@ enum class HIDDEN_STATES_DTYPE : std::uint8_t {
     FP16 = static_cast<std::uint8_t>(1)
 };
 
-// KeyPool currently instantiates only the non-overlap, linear-cache path.
+// KeyPoolNorm currently instantiates only the non-overlap, linear-cache path.
 // Keep the compile-time compatibility values until the legacy vector cleanup
 // is completed without changing the validated execution path.
-enum class COFF : std::uint8_t {
-    DISABLE = static_cast<std::uint8_t>(1),
-    OVERLAP = static_cast<std::uint8_t>(2)
-};
+enum class COFF : std::uint8_t { DISABLE = static_cast<std::uint8_t>(1), OVERLAP = static_cast<std::uint8_t>(2) };
 // The public interface is fixed to linear cache. Keep the legacy enum value
 // because some uninstantiated vector helpers still reference it.
 enum class CACHE_MODE : std::uint8_t {
@@ -96,11 +98,7 @@ enum class CACHE_MODE : std::uint8_t {
     RING_BUFFER = static_cast<std::uint8_t>(2)
 };
 
-enum class TEMPLATE_ID : uint8_t {
-    NORMAL = 0,
-    EMPTY_HIDDEN_STATES = 1,
-    FULL_LOAD = 2
-};
+enum class TEMPLATE_ID : uint8_t { NORMAL = 0, EMPTY_HIDDEN_STATES = 1, FULL_LOAD = 2 };
 
 template <HIDDEN_STATES_LAYOUT HIDDEN_STATES_L, typename HIDDEN_STATES_T, typename... Args>
 struct COMPType {
@@ -113,9 +111,7 @@ struct COMPType {
 struct CmpBlockInfo {
     __aicore__ inline CmpBlockInfo(){};
     __aicore__ inline CmpBlockInfo(uint32_t bIdx, uint32_t sIdx, bool needReset = false)
-        : bIdx(bIdx),
-          sIdx(sIdx),
-          needReset(needReset){};
+        : bIdx(bIdx), sIdx(sIdx), needReset(needReset){};
 
     uint32_t bIdx = 0U;
     uint32_t sIdx = 0U;
@@ -206,7 +202,7 @@ struct ConstInfo {
     uint64_t mm1ScoreResSize = 0;
     uint32_t vec1TailCacheSize = 0;
     uint64_t vec1ResSize = 0;
-    uint64_t mm1ResSize = 0; // 所有cube输出kv/score结果的总大小
+    uint64_t mm1ResSize = 0;  // 所有cube输出kv/score结果的总大小
 
     uint32_t aiCoreIdx = 0;
     uint32_t nSize = 0;
@@ -216,7 +212,7 @@ struct ConstInfo {
 
 struct RunInfo {
     bool isValid = false;
-    uint32_t cubeDbIdx = 0; // kernel主循环索引
+    uint32_t cubeDbIdx = 0;  // kernel主循环索引
 
     // 增加字段
     uint32_t dealTcNum = 0;
@@ -227,8 +223,8 @@ struct RunInfo {
     // 左边相关信息
     uint32_t preBStart = 0;
     uint32_t preSStart = 0;
-    uint32_t preDealSeqCnt = 0;  // 左边需要处理的s大小
-    uint32_t preFirstSeqCnt = 0; // 左边首块大小
+    uint32_t preDealSeqCnt = 0;   // 左边需要处理的s大小
+    uint32_t preFirstSeqCnt = 0;  // 左边首块大小
 
     uint32_t kStartIdx = 0;
     uint32_t dealKSize = 0;
@@ -250,8 +246,8 @@ struct RunInfo {
 
 struct Vec1RunInfo {
     // vec相关信息，一次syncAll需处理数据的起始索引
-    uint32_t c1v1DbIdx = 0; // vec1 doubleBuffer索引
-    uint32_t v1v2DbIdx = 0; // v1v2 doubleBuffer索引
+    uint32_t c1v1DbIdx = 0;  // vec1 doubleBuffer索引
+    uint32_t v1v2DbIdx = 0;  // v1v2 doubleBuffer索引
     uint32_t bStart = 0;
     uint32_t sStart = 0;
     uint32_t dealTcNum = 0;
@@ -271,9 +267,7 @@ struct MSplitInfo {
 
 struct BlockInfo {
     __aicore__ inline BlockInfo(uint32_t bIdx, uint32_t sIdx, uint32_t dealSeqSize)
-        : bIdx(bIdx),
-          sIdx(sIdx),
-          dealSeqSize(dealSeqSize){};
+        : bIdx(bIdx), sIdx(sIdx), dealSeqSize(dealSeqSize){};
     uint32_t bIdx = 0U;
     uint32_t sIdx = 0U;
     uint32_t dealSeqSize = 0;
@@ -346,9 +340,9 @@ __aicore__ inline constexpr uint32_t BlockElementNum()
 }
 
 // BLOCK和REPEAT的FP32元素数
-inline constexpr uint32_t FP32_BLOCK_ELEMENT_NUM = BYTE_BLOCK / sizeof(float);         // 8
-inline constexpr uint32_t FP32_REPEAT_ELEMENT_NUM = REPEAT_BLOCK_BYTE / sizeof(float); // 64
-inline constexpr uint32_t REPEAT_STRIDE_NUM = REPEAT_BLOCK_BYTE / BYTE_BLOCK;          // 8
+inline constexpr uint32_t FP32_BLOCK_ELEMENT_NUM = BYTE_BLOCK / sizeof(float);          // 8
+inline constexpr uint32_t FP32_REPEAT_ELEMENT_NUM = REPEAT_BLOCK_BYTE / sizeof(float);  // 64
+inline constexpr uint32_t REPEAT_STRIDE_NUM = REPEAT_BLOCK_BYTE / BYTE_BLOCK;           // 8
 inline constexpr uint32_t REPEAT_MAX_NUM = 255;
 
 inline constexpr uint32_t NZ_FRACTAL_DIM = 16;
@@ -362,14 +356,14 @@ __aicore__ inline void CopySingleMatrixNDToNZ(LocalTensor<T> l1Tensor, const Glo
 {
     Nd2NzParams nd2nzPara;
     nd2nzPara.ndNum = 1;
-    nd2nzPara.nValue = nValue; // nd矩阵的行数
+    nd2nzPara.nValue = nValue;  // nd矩阵的行数
     if constexpr (IsSameType<T, int4b_t>::value) {
         constexpr uint32_t HALF_SIZE_DIVISOR = 2;
         nd2nzPara.dValue = dValue / HALF_SIZE_DIVISOR;
         nd2nzPara.srcDValue = srcDValue / HALF_SIZE_DIVISOR;
     } else {
-        nd2nzPara.dValue = dValue;       // nd矩阵的列数
-        nd2nzPara.srcDValue = srcDValue; // 同一nd矩阵相邻行起始地址间的偏移
+        nd2nzPara.dValue = dValue;        // nd矩阵的列数
+        nd2nzPara.srcDValue = srcDValue;  // 同一nd矩阵相邻行起始地址间的偏移
     }
     nd2nzPara.dstNzC0Stride = dstNzC0Stride;
     nd2nzPara.dstNzNStride = 1;
@@ -377,5 +371,5 @@ __aicore__ inline void CopySingleMatrixNDToNZ(LocalTensor<T> l1Tensor, const Glo
     nd2nzPara.dstNzMatrixStride = 0;
     DataCopy(l1Tensor, gmTensor, nd2nzPara);
 }
-} // namespace KeyPool
+}  // namespace KeyPoolNorm
 #endif

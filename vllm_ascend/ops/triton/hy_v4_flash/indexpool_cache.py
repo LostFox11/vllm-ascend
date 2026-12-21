@@ -171,7 +171,7 @@ def copy_prefill_pool_keys(cache, block_table, keys, first_group, block_size, ra
         and keys.shape[1] == INDEX_DIM
         and keys.dtype in (torch.bfloat16, torch.float32)
         and keys.device == cache.device
-        and supports_paged_cache_copy(cache, block_table, block_size, supported_block_sizes=(64, 128))
+        and supports_paged_cache_copy(cache, block_table, block_size, supported_block_sizes=(64, 128, 512))
     ):
         # The writer uses the actual page size, unlike the fixed-page gather.
         # Avoid PTA IndexCopy on overlaid storage with a nonzero byte offset.

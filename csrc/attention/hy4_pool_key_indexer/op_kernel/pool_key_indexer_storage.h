@@ -132,6 +132,25 @@ struct LongLayout {
     using Params = Region<float, Output::end, 4 * 2 * plan::FastHeads + 16>;
     static_assert(Params::end <= UbBudget && plan::MaxLongPools - 1 <= UINT16_MAX, "long prefill capacity");
 };
+// The three-row path uses quantile selection only. Reclaim the sort scratch
+// for three independent selection streams and the ping-pong candidate lists.
+template <>
+struct FastLayout<3> {
+    static constexpr uint32_t window = 88 * Tile, dots = CubeLayout<3>::dots;
+    using Fix = Region<float, 0, Buffers * dots>;
+    using Keys = Region<uint16_t, Fix::end, 3 * window>;
+    using Scales = Region<float, Keys::end, window>;
+    using Scores = Scales;
+    // The last scale read precedes selection. Reuse that space for the
+    // sequential selection stream; work and carry must remain separate.
+    using Ids = Region<uint32_t, Scales::offset, (window + plan::Slots) / 2>;
+    using Pairs = Region<float, Scales::end, (window + plan::Slots) / 2>;
+    static constexpr uint32_t carryBase = Pairs::end, carryPitch = Buffers * ShardWords;
+    using Temp = Region<float, carryBase + 3 * carryPitch * sizeof(uint16_t), 3 * StatePitch>;
+    using Output = Region<int32_t, Temp::end, plan::FastTokens>;
+    using Params = Region<float, Output::end, 3 * 2 * plan::FastHeads + 48>;
+    static_assert(Params::end <= UbBudget && window % ScanKeys == 0, "decode UB");
+};
 template <uint32_t Rows, bool Long>
 struct VectorLayout : FastLayout<Rows> {};
 template <>
@@ -140,7 +159,7 @@ struct VectorLayout<4, true> : LongLayout {};
 // Merges start after SyncAll: the entire FIX/selector arena is dead.
 template <bool Raw>
 struct MergeLayout {
-    static constexpr uint32_t pools = Raw ? plan::RawPoolsPerRow : LocalShards * plan::Slots;
+    static constexpr uint32_t pools = Raw ? plan::RawPoolsPerRow : plan::MaxWaveParts * plan::Slots;
     using Keys = Region<uint16_t, 0, pools>;
     using Ids = Region<uint16_t, Keys::end, pools>;
     using List = Region<uint16_t, Raw ? Keys::end : Ids::end, pools>;

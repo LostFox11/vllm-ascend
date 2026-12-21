@@ -199,30 +199,22 @@ __aicore__ inline void Run(const T& t, GM_ADDR q, GM_ADDR k, GM_ADDR weights, GM
     uint32_t p = t.mode & wire::PoolMask, budget = t.topk / p - 1;
     uint32_t total = packed ? t.rows : t.batches * t.rows;
     uint32_t batches = plan[wire::Batches], capacity = t.emptyKey ? 0 : t.capacity;
-    // A fast decode plan includes fallback jobs for page sizes other than 16.
-    bool decode = plan[wire::Version] == wire::FastVersion && t.mode == wire::DecodeMode &&
-                  t.heads == wire::FastHeads && (t.batches == wire::DecodeBatch || t.batches == wire::LargeBatch) &&
-                  t.rows == wire::DecodeRows && t.topk == wire::FastTokens;
     const auto flags = plan[wire::Flags];
     // Equal BSND and PA storage shapes cannot be disambiguated on the host.
     const bool tableMismatch =
         !plan[wire::Status] && ((plan[wire::Version] == wire::GeneralVersion && bool(flags & wire::Paged) != pa) ||
                                 (plan[wire::Version] == wire::FastVersion && (batches != 1) != pa));
     const auto expected = (p << wire::PoolShift) | ((budget + 1) << wire::SlotShift);
-    bool valid =
-        !plan[wire::Status] && batches && batches <= wire::MaxBatch && ((packed && !pa) || batches == t.batches) &&
-        (decode || (plan[wire::Version] == wire::GeneralVersion && plan[wire::Heads] == t.heads &&
-                    (flags >> wire::PoolShift) == (expected >> wire::PoolShift) &&
-                    bool(flags & wire::Packed) == packed && bool(flags & wire::Paged) == pa &&
-                    (!packed || (plan[wire::TotalRows] == total && (pa || plan[wire::TotalPools] == capacity)))));
+    bool valid = !plan[wire::Status] && batches && batches <= wire::MaxBatch &&
+                 ((packed && !pa) || batches == t.batches) &&
+                 (plan[wire::Version] == wire::GeneralVersion && plan[wire::Heads] == t.heads &&
+                  (flags >> wire::PoolShift) == (expected >> wire::PoolShift) && bool(flags & wire::Packed) == packed &&
+                  bool(flags & wire::Paged) == pa &&
+                  (!packed || (plan[wire::TotalRows] == total && (pa || plan[wire::TotalPools] == capacity))));
     const auto rowLimit = plan[wire::RowLimit], poolLimit = plan[wire::PoolLimitPlusOne];
-    bool stale = decode
-                     ? plan[t.batches == wire::LargeBatch ? wire::LargeCapacity : wire::DecodeCapacity] > capacity + 1
-                     : ((!packed && rowLimit && rowLimit != t.rows) ||
-                        (pa ? poolLimit > capacity + 1 : (!packed && poolLimit && poolLimit != capacity + 1)));
-    const uint32_t rowsField = decode ? uint32_t(wire::FastRows) : uint32_t(wire::Rows);
-    const uint32_t poolsField = decode ? uint32_t(wire::FastPools) : uint32_t(wire::Pools);
-    const uint32_t startField = decode ? uint32_t(wire::FastStart) : uint32_t(wire::StartToken);
+    bool stale = ((!packed && rowLimit && rowLimit != t.rows) ||
+                  (pa ? poolLimit > capacity + 1 : (!packed && poolLimit && poolLimit != capacity + 1)));
+    constexpr uint32_t rowsField = wire::Rows, poolsField = wire::Pools, startField = wire::StartToken;
     if (valid) {
         for (uint32_t b = 0; b < batches; ++b) {
             auto d = plan + wire::HeaderWords + wire::BatchWords * b;
@@ -282,12 +274,12 @@ __aicore__ inline void Run(const T& t, GM_ADDR q, GM_ADDR k, GM_ADDR weights, GM
         uint64_t base = pa ? 0 : (packed ? doc[wire::KeyBase] : uint64_t(b) * t.block);
         const auto activeRows = doc[rowsField];
         const auto endToken = doc[startField] + activeRows;
-        bool ok = valid && pools <= wire::MaxPools && pools <= t.capacity &&
-                  (decode || (j < activeRows && activeRows <= wire::MaxRows && endToken >= pools * p &&
-                              endToken < pools * p + p)) &&
-                  history <= pools && (pa || !packed || base + history <= t.block);
-        uint32_t parts = decode ? 1 : doc[wire::Parts], step = decode ? 0 : doc[wire::ShardPools];
-        stride = decode ? 0 : doc[wire::ListStride];
+        bool ok =
+            valid && pools <= wire::MaxPools && pools <= t.capacity &&
+            (j < activeRows && activeRows <= wire::MaxRows && endToken >= pools * p && endToken < pools * p + p) &&
+            history <= pools && (pa || !packed || base + history <= t.block);
+        uint32_t parts = doc[wire::Parts], step = doc[wire::ShardPools];
+        stride = doc[wire::ListStride];
         auto pages = pa ? reinterpret_cast<__gm__ int32_t*>(table) + b * t.width : nullptr;
         if (ok && pa) {
             for (uint32_t m = 0; m < (pools + t.block - 1) / t.block; ++m) ok &= uint32_t(pages[m]) < t.pages;
@@ -337,7 +329,7 @@ __aicore__ inline void Run(const T& t, GM_ADDR q, GM_ADDR k, GM_ADDR weights, GM
             }
         }
         if ASCEND_IS_AIV {
-            if (!ok && (decode || j < activeRows)) status[0] = -3;
+            if (!ok && j < activeRows) status[0] = -3;
             if (ok && parts > 1) {
                 partial.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(indices) + offset * 2);
                 Fence<HardEvent::V_MTE3>();

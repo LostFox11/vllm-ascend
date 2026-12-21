@@ -1,14 +1,21 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+//
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+
 // Adapted from vllm-ascend c47d861a, attention/key_pool.
 
-
 /*!
- * \file key_pool_kernel.h
+ * \file key_pool_norm_kernel.h
  * \brief
  */
 
-#ifndef KEY_POOL_KERNEL_H
-#define KEY_POOL_KERNEL_H
+#ifndef KEY_POOL_NORM_KERNEL_H
+#define KEY_POOL_NORM_KERNEL_H
 
 #include "key_pool_comm_arch35.h"
 #include "key_pool_template_tiling_key.h"
@@ -19,15 +26,15 @@
 
 using namespace AscendC;
 
-namespace KeyPool {
+namespace KeyPoolNorm {
 
 template <typename COMP>
-class KeyPoolKernel {
+class KeyPoolNormKernel {
 public:
-    __aicore__ inline KeyPoolKernel(TPipe* pipe, const optiling::KeyPoolTilingData* __restrict tilingData)
-        : pipe_(pipe),
-          tilingData_(tilingData)
-    {}
+    __aicore__ inline KeyPoolNormKernel(TPipe* pipe, const optiling::KeyPoolNormTilingData* __restrict tilingData)
+        : pipe_(pipe), tilingData_(tilingData)
+    {
+    }
 
     __aicore__ inline void Init(__gm__ uint8_t* hidden_states, __gm__ uint8_t* wk, __gm__ uint8_t* gateWeight,
                                 __gm__ uint8_t* stateCache, __gm__ uint8_t* ape, __gm__ uint8_t* cacheBlockTable,
@@ -75,7 +82,7 @@ private:
 
     // ==============================TilingData&TPipe==============================
     TPipe* pipe_;
-    const optiling::KeyPoolTilingData* __restrict tilingData_;
+    const optiling::KeyPoolNormTilingData* __restrict tilingData_;
     // ===========================Workspace Global Tensor===========================
     GlobalTensor<MM1_OUT_T> mm1KvResGm;
     GlobalTensor<MM1_OUT_T> mm1ScoreResGm;
@@ -85,12 +92,12 @@ private:
     GlobalTensor<MM1_OUT_T> Vec1InputScoreGm;
     GlobalTensor<VEC1_OUT_T> vec2InputGm;
     // ================================Task Info====================================
-    KeyPoolTools<COMP> tools_;
+    KeyPoolNormTools<COMP> tools_;
     ConstInfo constInfo{};
 
     // ==============================Service Define==============================
-    KeyPoolBlockCube<COMP> blockCube_;
-    KeyPoolBlockVector<COMP> blockVec_;
+    KeyPoolNormBlockCube<COMP> blockCube_;
+    KeyPoolNormBlockVector<COMP> blockVec_;
 
     uint32_t loopTimes = 0;
     uint32_t cubeLoop = 0;
@@ -102,11 +109,11 @@ private:
 };
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernel<COMP>::Init(__gm__ uint8_t* hidden_states, __gm__ uint8_t* wk,
-                                                 __gm__ uint8_t* gateWeight, __gm__ uint8_t* stateCache,
-                                                 __gm__ uint8_t* ape, __gm__ uint8_t* cacheBlockTable,
-                                                 __gm__ uint8_t* seqLens, __gm__ uint8_t* startPos,
-                                                 __gm__ uint8_t* pooledKeyOut, __gm__ uint8_t* workspace)
+__aicore__ inline void KeyPoolNormKernel<COMP>::Init(__gm__ uint8_t* hidden_states, __gm__ uint8_t* wk,
+                                                     __gm__ uint8_t* gateWeight, __gm__ uint8_t* stateCache,
+                                                     __gm__ uint8_t* ape, __gm__ uint8_t* cacheBlockTable,
+                                                     __gm__ uint8_t* seqLens, __gm__ uint8_t* startPos,
+                                                     __gm__ uint8_t* pooledKeyOut, __gm__ uint8_t* workspace)
 {
     if ASCEND_IS_AIV {
         constInfo.aiCoreIdx = GetBlockIdx() / KP_AIV_PER_AIC;
@@ -138,7 +145,7 @@ __aicore__ inline void KeyPoolKernel<COMP>::Init(__gm__ uint8_t* hidden_states, 
     // 1. 计算head_dim的切分大小, 构建ConstInfo的其他信息
     SetBalancedBaseSize();
     CalcSplitCoreInfo();
-    SplitK(); // K轴切分
+    SplitK();  // K轴切分
     // 2. 计算循环次数
     loopTimes = GetLoopTimes();
     // 3. 初始化workspace
@@ -158,7 +165,7 @@ __aicore__ inline void KeyPoolKernel<COMP>::Init(__gm__ uint8_t* hidden_states, 
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernel<COMP>::InitTilingData()
+__aicore__ inline void KeyPoolNormKernel<COMP>::InitTilingData()
 {
     constInfo.cmpRatio = tilingData_->baseParams.cmpRatio;
     constInfo.batchSize = tilingData_->baseParams.batchSize;
@@ -183,7 +190,7 @@ __aicore__ inline void KeyPoolKernel<COMP>::InitTilingData()
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernel<COMP>::SetBalancedBaseSize()
+__aicore__ inline void KeyPoolNormKernel<COMP>::SetBalancedBaseSize()
 {
     constexpr uint32_t SUPPORTED_HEAD_DIM = 128U;
     constexpr uint32_t CHANNEL_TILE_SIZE = 32U;
@@ -232,16 +239,16 @@ __aicore__ inline void KeyPoolKernel<COMP>::SetBalancedBaseSize()
             poolTokenCount <= narrowGroups * constInfo.mBaseSize ? CHANNEL_TILE_SIZE : WIDE_CHANNEL_TILE_SIZE;
     } else {
         constInfo.dBaseSize =
-            poolTokenCount <= narrowGroups * constInfo.mBaseSize ?
-                CHANNEL_TILE_SIZE :
-                (poolTokenCount <= wideGroups * constInfo.mBaseSize ? WIDE_CHANNEL_TILE_SIZE : constInfo.headDim);
+            poolTokenCount <= narrowGroups * constInfo.mBaseSize
+                ? CHANNEL_TILE_SIZE
+                : (poolTokenCount <= wideGroups * constInfo.mBaseSize ? WIDE_CHANNEL_TILE_SIZE : constInfo.headDim);
     }
     const uint32_t groupCount = constInfo.usedCoreNum / (constInfo.headDim / constInfo.dBaseSize);
     constInfo.mBaseSize = min(constInfo.mBaseSize, Align(CeilDivT(poolTokenCount, groupCount), tokenAlignment));
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernel<COMP>::SplitK()
+__aicore__ inline void KeyPoolNormKernel<COMP>::SplitK()
 {
     uint32_t mSize = 0;
     for (uint32_t i = 0; i < constInfo.batchSize; i++) {
@@ -263,8 +270,8 @@ __aicore__ inline void KeyPoolKernel<COMP>::SplitK()
                      constInfo.kBaseNum);
         constInfo.kBaseSize = Trunc(kAlignSize, static_cast<uint32_t>(BUFFER_SIZE_BYTE_32B / sizeof(HIDDEN_STATES_T)));
         // 当切m轴无法满足开满核时，不切m轴(切m处理有点复杂)
-        constInfo.mGroupNum = 1;    // 在m轴处理上所有核当一个组
-        constInfo.mCurGroupIdx = 0; // 只有一个组
+        constInfo.mGroupNum = 1;     // 在m轴处理上所有核当一个组
+        constInfo.mCurGroupIdx = 0;  // 只有一个组
     }
     // 每轮固定不变，预计算后主循环直接复用
     if (constInfo.kBaseNum > 1) {
@@ -284,7 +291,7 @@ __aicore__ inline void KeyPoolKernel<COMP>::SplitK()
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernel<COMP>::SkipInvalidBatch(BatchInfo& batchInfo)
+__aicore__ inline void KeyPoolNormKernel<COMP>::SkipInvalidBatch(BatchInfo& batchInfo)
 {
     for (; batchInfo.bIdx < constInfo.batchSize; ++batchInfo.bIdx) {
         batchInfo.seqCnt = tools_.GetSeqLength(batchInfo.bIdx);
@@ -306,8 +313,8 @@ __aicore__ inline void KeyPoolKernel<COMP>::SkipInvalidBatch(BatchInfo& batchInf
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernel<COMP>::UpdateCurGroup(BasicBlockInfo& basicBlockInfo, BatchInfo batchInfo,
-                                                           uint32_t& curGroupQuota, uint32_t curDealSeq)
+__aicore__ inline void KeyPoolNormKernel<COMP>::UpdateCurGroup(BasicBlockInfo& basicBlockInfo, BatchInfo batchInfo,
+                                                               uint32_t& curGroupQuota, uint32_t curDealSeq)
 {
     // 更新当前组的信息
     if (curGroupQuota == 0 && !isFirstUpdateCurGroup) {
@@ -333,7 +340,7 @@ __aicore__ inline void KeyPoolKernel<COMP>::UpdateCurGroup(BasicBlockInfo& basic
 }
 
 template <typename COMP>
-__aicore__ inline BasicBlockInfo KeyPoolKernel<COMP>::SkipOneLoop(BatchInfo& batchInfo)
+__aicore__ inline BasicBlockInfo KeyPoolNormKernel<COMP>::SkipOneLoop(BatchInfo& batchInfo)
 {
     BasicBlockInfo basicBlockInfo{};
     isFirstUpdateCurGroup = true;
@@ -352,7 +359,7 @@ __aicore__ inline BasicBlockInfo KeyPoolKernel<COMP>::SkipOneLoop(BatchInfo& bat
                 alignSeq = constInfo.cmpRatio - batchInfo.headHolderSeq;
             }
             if (quota > alignSeq) {
-                uint64_t delta = (batchInfo.bStartPos + batchInfo.sIdx + quota) % constInfo.cmpRatio; // 超出对齐的部分
+                uint64_t delta = (batchInfo.bStartPos + batchInfo.sIdx + quota) % constInfo.cmpRatio;  // 超出对齐的部分
                 curDealSeq = quota - delta;
                 quota -= curDealSeq;
                 curDealTcNum = (curDealSeq + constInfo.cmpRatio - 1) / constInfo.cmpRatio;
@@ -401,7 +408,7 @@ __aicore__ inline BasicBlockInfo KeyPoolKernel<COMP>::SkipOneLoop(BatchInfo& bat
 }
 
 template <typename COMP>
-__aicore__ inline uint32_t KeyPoolKernel<COMP>::GetLoopTimes()
+__aicore__ inline uint32_t KeyPoolNormKernel<COMP>::GetLoopTimes()
 {
     // 计算主循环次数
     uint32_t loopTimes = 0;
@@ -414,7 +421,7 @@ __aicore__ inline uint32_t KeyPoolKernel<COMP>::GetLoopTimes()
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernel<COMP>::CalcSplitCoreInfo()
+__aicore__ inline void KeyPoolNormKernel<COMP>::CalcSplitCoreInfo()
 {
     // D方向的基本块数量
     constInfo.dBasicBlockNum = constInfo.headDim / constInfo.dBaseSize;
@@ -437,7 +444,7 @@ __aicore__ inline void KeyPoolKernel<COMP>::CalcSplitCoreInfo()
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernel<COMP>::InitWorkspace(__gm__ uint8_t* workspace)
+__aicore__ inline void KeyPoolNormKernel<COMP>::InitWorkspace(__gm__ uint8_t* workspace)
 {
     uint64_t offset = 0;
     uint64_t mm1KvResStartOffset = offset;
@@ -467,7 +474,7 @@ __aicore__ inline void KeyPoolKernel<COMP>::InitWorkspace(__gm__ uint8_t* worksp
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernel<COMP>::ComputeMm1(const RunInfo& info, bool isNeedExcute)
+__aicore__ inline void KeyPoolNormKernel<COMP>::ComputeMm1(const RunInfo& info, bool isNeedExcute)
 {
     CrossCoreWaitFlag<SYNC_MODE2, PIPE_FIX>(SYNC_V1_C1_FLAG + info.cubeDbIdx);
     if (isNeedExcute) {
@@ -479,7 +486,7 @@ __aicore__ inline void KeyPoolKernel<COMP>::ComputeMm1(const RunInfo& info, bool
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernel<COMP>::ComputeVec1(const Vec1RunInfo& info)
+__aicore__ inline void KeyPoolNormKernel<COMP>::ComputeVec1(const Vec1RunInfo& info)
 {
     CrossCoreWaitFlag<SYNC_MODE2, PIPE_MTE2>(SYNC_C1_V1_FLAG + info.c1v1DbIdx);
     CrossCoreWaitFlag<SYNC_MODE0, PIPE_MTE2>(SYNC_V1_FLAG2 + info.c1v1DbIdx);
@@ -491,7 +498,7 @@ __aicore__ inline void KeyPoolKernel<COMP>::ComputeVec1(const Vec1RunInfo& info)
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernel<COMP>::AllocEventID()
+__aicore__ inline void KeyPoolNormKernel<COMP>::AllocEventID()
 {
     if ASCEND_IS_AIC {
         blockCube_.AllocEventID(pipe_);
@@ -505,7 +512,7 @@ __aicore__ inline void KeyPoolKernel<COMP>::AllocEventID()
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernel<COMP>::FreeEventID()
+__aicore__ inline void KeyPoolNormKernel<COMP>::FreeEventID()
 {
     if ASCEND_IS_AIC {
         for (int i = 0; i < constInfo.dbWorkspaceRatio; ++i) {
@@ -519,15 +526,15 @@ __aicore__ inline void KeyPoolKernel<COMP>::FreeEventID()
 }
 
 template <typename COMP>
-__aicore__ inline bool KeyPoolKernel<COMP>::IsNeedExcuteC1(RunInfo info)
+__aicore__ inline bool KeyPoolNormKernel<COMP>::IsNeedExcuteC1(RunInfo info)
 {
     // B超出范围则cube不执行
     return info.bStart < constInfo.batchSize;
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernel<COMP>::CalcC1V1Params(RunInfo& info, Vec1RunInfo& vec1Info, BatchInfo& batchInfo,
-                                                           uint32_t loopIdx)
+__aicore__ inline void KeyPoolNormKernel<COMP>::CalcC1V1Params(RunInfo& info, Vec1RunInfo& vec1Info,
+                                                               BatchInfo& batchInfo, uint32_t loopIdx)
 {
     vec1Info.bStart = batchInfo.bIdx;
     vec1Info.sStart = batchInfo.sIdx;
@@ -546,7 +553,7 @@ __aicore__ inline void KeyPoolKernel<COMP>::CalcC1V1Params(RunInfo& info, Vec1Ru
 }
 
 template <typename COMP>
-__aicore__ inline void KeyPoolKernel<COMP>::Process()
+__aicore__ inline void KeyPoolNormKernel<COMP>::Process()
 {
     // 所有batch的有效序列都为0时, 直接退出
     if (constInfo.batchSize == 0) {
@@ -573,6 +580,6 @@ __aicore__ inline void KeyPoolKernel<COMP>::Process()
     FreeEventID();
 }
 
-} // namespace KeyPool
+}  // namespace KeyPoolNorm
 
-#endif // KEY_POOL_KERNEL_H
+#endif  // KEY_POOL_NORM_KERNEL_H
