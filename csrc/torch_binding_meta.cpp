@@ -353,6 +353,24 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_meta(
     return {output, lse};
 }
 
+at::Tensor npu_hy4_key_pool_meta(
+    const at::Tensor& hidden, const at::Tensor&, const at::Tensor&, const at::Tensor&) {
+    TORCH_CHECK(hidden.dim() == 3, "HY4 KeyPool expects BSH input");
+    return at::empty_symint({hidden.sym_size(0), hidden.sym_size(1) / 4, 128}, hidden.options());
+}
+
+at::Tensor npu_hy4_pool_key_indexer_metadata_meta(const at::Tensor& tail, int64_t, int64_t) {
+    return at::empty({2176}, tail.options().dtype(at::kInt));
+}
+
+std::tuple<at::Tensor, at::Tensor> npu_hy4_pool_key_indexer_meta(
+    const at::Tensor& query, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t topk) {
+    auto options = query.options().dtype(at::kInt);
+    return {at::empty_symint({query.sym_size(0), query.sym_size(1), topk}, options),
+            at::empty({32, 16}, options)};
+}
+
 at::Tensor npu_hy4_kv_quant_sparse_flash_attention_meta(
     const at::Tensor& query, const at::Tensor&, const at::Tensor&, const at::Tensor&, double,
     const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&) {
@@ -1740,6 +1758,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
              &vllm_ascend::meta::npu_generic_block_sparse_attention_metadata_meta);
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
+    ops.impl("npu_hy4_key_pool", &vllm_ascend::meta::npu_hy4_key_pool_meta);
+    ops.impl("npu_hy4_pool_key_indexer_metadata", &vllm_ascend::meta::npu_hy4_pool_key_indexer_metadata_meta);
+    ops.impl("npu_hy4_pool_key_indexer", &vllm_ascend::meta::npu_hy4_pool_key_indexer_meta);
     ops.impl("npu_hy4_kv_quant_sparse_flash_attention", &vllm_ascend::meta::npu_hy4_kv_quant_sparse_flash_attention_meta);
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm",
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_vllm_meta);

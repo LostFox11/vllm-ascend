@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+add_op_to_compiled_list()
+if (BUILD_OPEN_PROJECT)
+    set(hy4_pool_key_indexer_metadata_depends attention/common CACHE INTERNAL "HY4 PKI shared ABI")
+    target_sources(op_host_aclnn PRIVATE hy4_pool_key_indexer_metadata_def.cpp)
+endif()
+if (NOT BUILD_OPS_RTY_KERNEL)
+    add_modules_sources(OPTYPE hy4_pool_key_indexer_metadata ACLNNTYPE aclnn)
+endif()
+add_ops_compile_options(OP_NAME Hy4PoolKeyIndexerMetadata OPTIONS --cce-auto-sync=off)
