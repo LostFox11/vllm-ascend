@@ -44,7 +44,6 @@
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
 #include "attention/hy4_kv_quant_sparse_flash_attention/hy4_kv_quant_sparse_flash_attention_torch_adpt.h"
-#include "attention/hy4_key_pool/hy4_key_pool_torch_adpt.h"
 #include "attention/kv_quant_sparse_flash_attention_vllm/kv_quant_sparse_flash_attention_vllm_torch_adpt.h"
 #include "attention/fused_sparse_attention_overlap/fused_sparse_attention_overlap_torch_adpt.h"
 #include "attention/fused_lightning_indexer_manage/fused_lightning_indexer_manage_torch_adpt.h"
@@ -3291,19 +3290,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_sparse_flash_mla", torch::kPrivateUse1,
              &vllm_ascend::npu_sparse_flash_mla);
-
-    ops.def("npu_hy4_key_pool(Tensor hidden, Tensor wk, Tensor gate, Tensor ape, Tensor? gamma=None, float eps=1e-6) -> Tensor");
-    ops.impl("npu_hy4_key_pool", torch::kPrivateUse1, &vllm_ascend::npu_hy4_key_pool);
-    ops.def("npu_hy4_pool_key_indexer_metadata(Tensor tail, int rows, int groups, Tensor? lengths=None) -> Tensor");
-    ops.impl("npu_hy4_pool_key_indexer_metadata", torch::kPrivateUse1,
-             &vllm_ascend::npu_hy4_pool_key_indexer_metadata);
-    ops.def("npu_hy4_pool_key_indexer(Tensor query, Tensor key, Tensor weights, Tensor q_scale, "
-            "Tensor k_scale, Tensor table, Tensor metadata, int mode, int topk) -> (Tensor, Tensor)");
-    ops.impl("npu_hy4_pool_key_indexer", torch::kPrivateUse1, &vllm_ascend::npu_hy4_pool_key_indexer);
-
-    ops.def("npu_hy4_pool_key_indexer_out(Tensor query, Tensor key, Tensor weights, Tensor q_scale, "
-            "Tensor k_scale, Tensor table, Tensor metadata, int mode, int topk, Tensor(a!) indices) -> Tensor");
-    ops.impl("npu_hy4_pool_key_indexer_out", torch::kPrivateUse1, &vllm_ascend::npu_hy4_pool_key_indexer_out);
 
     ops.def("npu_hy4_kv_quant_sparse_flash_attention(Tensor query, Tensor kv, Tensor indices, Tensor sinks, "
             "float scale, Tensor? actual_seq_lengths_kv=None, Tensor? block_table=None) -> Tensor");

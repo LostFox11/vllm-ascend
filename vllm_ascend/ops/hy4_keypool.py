@@ -1,4 +1,4 @@
-"""HY4 Prefill and Decode adapters for the A5 KeyPool and native PKI operators."""
+"""HY4 Prefill and Decode adapters for FlashInfer-Ascend KeyPoolNorm and PoolKeyIndexer on A5."""
 
 import os
 from functools import lru_cache
@@ -19,26 +19,45 @@ def pki_enabled():
     return os.getenv("VLLM_ASCEND_HY4_PKI", "0") == "1"
 
 
-def pool_complete_groups(raw, wk, gate, ape, *, gamma=None, eps=1e-6):
-    """Keep FP32 for Prefill's fused RoPE path and fuse RMSNorm for BF16 Decode."""
+def pool_complete_groups(raw, wk, gate, ape, *, gamma=None, eps=1e-6, rope=None):
+    """Decode optionally rotates the RMS-normalized keys before the final BF16 cast."""
+    from flashinfer import hy_v4
+
     groups, ratio, width = raw.shape
     assert ratio == 4 and width == 128
     assert wk.shape == gate.shape == (128, 128)
     hidden = raw.reshape(1, groups * ratio, width).float().contiguous()
-    pooled = torch.ops._C_ascend.npu_hy4_key_pool(
-        hidden, wk.contiguous(), gate.contiguous(), ape.contiguous(), gamma, eps
+    cos, sin = (None, None) if rope is None else (rope[0].unsqueeze(0).contiguous(), rope[1].unsqueeze(0).contiguous())
+    pooled = hy_v4.key_pool_norm(
+        hidden,
+        wk.contiguous(),
+        gate.contiguous(),
+        ape.contiguous(),
+        cos=cos,
+        sin=sin,
+        rms_norm_weight=gamma,
+        cmp_ratio=ratio,
+        norm_eps=eps,
+        rotary_mode=1,
+        backend="ascendc",
     )
     if gamma is None:
-        logger.info_once("HY4 Prefill uses native FP32 KeyPool.")
+        logger.info_once("HY4 Prefill uses FlashInfer FP32 KeyPoolNorm.")
+    elif rope is not None:
+        logger.info_once("HY4 Decode uses FlashInfer KeyPoolNorm with fused RMSNorm and RoPE.")
     else:
-        logger.info_once("HY4 Decode uses native KeyPool with RMSNorm.")
+        logger.info_once("HY4 Decode uses FlashInfer KeyPoolNorm with RMSNorm.")
     return pooled.reshape(groups, width)
 
 
 @lru_cache(maxsize=1024)
-def _pki_metadata(device, stream_handle, rows, groups, tail):
+def _pki_metadata(device, stream_handle, rows, groups, tail, heads, ratio, topk):
+    from flashinfer import hy_v4
+
     tails = torch.full((1,), tail, dtype=torch.int32, device=device)
-    return torch.ops._C_ascend.npu_hy4_pool_key_indexer_metadata(tails, rows, groups)
+    return hy_v4.pool_key_indexer_metadata(
+        heads, topk, ratio, tails, max_seqlen_q=rows, max_seqlen_k=groups, backend="ascendc"
+    )
 
 
 def _supports_pki_schedule(device, rows, pools):
@@ -63,46 +82,27 @@ def supports_prefill_pki(query, rows, visible, pool_rows, *, tp_shard, ratio, bu
     )
 
 
-def pki_nd(tensor):
-    import torch_npu
-
-    return tensor if torch_npu.get_npu_format(tensor) == 2 else torch_npu.npu_format_cast(tensor, 2)
-
-
 def pool_key_indices(query, weights, packed_pool, visible, ratio, topk):
+    from flashinfer import hy_v4
 
-    rows, _, width = query[0].shape
-    complete, tail = divmod(visible, ratio)
     q, q_scale = query
     k, k_scale = packed_pool
+    rows, heads, width = q.shape
+    complete, tail = divmod(visible, ratio)
     stream = torch.npu.current_stream(q.device)
-    plan = _pki_metadata(q.device, stream.npu_stream, rows, complete, tail)
-    # Preserve the PR #78 dense ABI: the table is unused, and an empty
-    # key uses a one-pool placeholder with mode bit 10 set.
-    mode = ratio
-    q = q.unsqueeze(0)
-    q_scale = q_scale.float().contiguous().unsqueeze(0)
-    if complete:
-        k = k[:complete].reshape(1, complete, 1, width)
-        k_scale = k_scale[:complete].float().contiguous().reshape(1, complete, 1)
-    else:
-        mode |= 1 << 10
-        k = q.new_empty((1, 1, 1, width))
-        k_scale = q_scale.new_empty((1, 1, 1))
-    table = torch.empty((1, 1), dtype=torch.int32, device=q.device)
-
-    indices, _ = torch.ops._C_ascend.npu_hy4_pool_key_indexer(
-        pki_nd(q),
-        pki_nd(k),
-        pki_nd(weights.float().contiguous().unsqueeze(0)),
-        pki_nd(q_scale),
-        pki_nd(k_scale),
-        table,
-        pki_nd(plan),
-        mode,
+    plan = _pki_metadata(q.device, stream.npu_stream, rows, complete, tail, heads, ratio, topk)
+    indices, _ = hy_v4.pool_key_indexer(
+        q.unsqueeze(0),
+        k[:complete].reshape(1, complete, 1, width),
+        weights.float().contiguous().unsqueeze(0),
+        q_scale.float().contiguous().unsqueeze(0),
+        k_scale[:complete].float().contiguous().reshape(1, complete, 1),
         topk,
+        ratio,
+        plan,
+        backend="ascendc",
     )
-    logger.info_once("HY4 Prefill uses native AscendC PoolKeyIndexer and metadata.")
+    logger.info_once("HY4 Prefill uses FlashInfer PoolKeyIndexer and metadata.")
     return indices.reshape(rows, topk)
 
 

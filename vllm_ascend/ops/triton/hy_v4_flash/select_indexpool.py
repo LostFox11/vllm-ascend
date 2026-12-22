@@ -6,7 +6,6 @@ import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.ops.hy4_keypool import pki_nd
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     _SELECTION_BUDGET,
     _SELECTION_RATIO,
@@ -34,8 +33,20 @@ def prepare_paged_indexpool_selection(
 
     batch, queries = visible.shape
     if use_pki:
+        from flashinfer import hy_v4
+
         lengths, residual = paged_indexer_lengths(visible, token_counts=True)
-        metadata = torch.ops._C_ascend.npu_hy4_pool_key_indexer_metadata(residual, queries, max_groups, lengths)
+        metadata = hy_v4.pool_key_indexer_metadata(
+            num_heads,
+            (budget + 1) * ratio,
+            ratio,
+            residual,
+            seqused_k=lengths,
+            max_seqlen_q=queries,
+            max_seqlen_k=max_groups,
+            layout_k="PA_BBND",
+            backend="ascendc",
+        )
         return lengths, residual, metadata
 
     # CANN aligns Q to the right edge of the captured query window. A trailing
@@ -124,23 +135,24 @@ def select_pages(
         encoded = encoded.reshape(batch, queries, num_heads, head_dim)
         query_scales = query_scales.reshape(batch, queries, num_heads)
         if use_pki:
-            # The paged ABI uses bit 8 for PA_BBND and the low byte for the pool ratio.
-            topk = (budget + 1) * ratio
-            if pki_out is None:
-                pki_out = torch.empty((batch, queries, topk), dtype=torch.int32, device=query.device)
-            torch.ops._C_ascend.npu_hy4_pool_key_indexer_out(
-                pki_nd(encoded),
-                pki_nd(pages),
-                pki_nd(weights),
-                pki_nd(query_scales),
-                pki_nd(scales),
-                args["block_table"],
-                pki_nd(metadata),
-                (1 << 8) | ratio,
-                topk,
-                pki_out,
+            from flashinfer import hy_v4
+
+            # FlashInfer returns indices and an empty FP32 values tensor.
+            out = None if pki_out is None else (pki_out, weights.new_empty(0, dtype=torch.float32))
+            indices, _ = hy_v4.pool_key_indexer(
+                encoded,
+                pages,
+                weights,
+                query_scales,
+                scales,
+                (budget + 1) * ratio,
+                ratio,
+                metadata,
+                block_table=args["block_table"],
+                out=out,
+                backend="ascendc",
             )
-            return pki_out
+            return indices
         groups, _ = ops.quant_lightning_indexer(
             encoded,
             pages,

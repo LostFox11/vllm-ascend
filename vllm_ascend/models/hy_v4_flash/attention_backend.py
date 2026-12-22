@@ -1394,9 +1394,9 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                 **options,
             )
             if use_pki and batch_size > 8:
-                logger.info_once("HY4 uses full rank-local native PoolKeyIndexer above eight Decode requests.")
+                logger.info_once("HY4 uses full rank-local FlashInfer PoolKeyIndexer above eight Decode requests.")
             if use_pki:
-                logger.info_once("HYV4 Flash uses paged native PoolKeyIndexer for Decode.")
+                logger.info_once("HYV4 Flash uses paged FlashInfer PoolKeyIndexer for Decode.")
             elif use_c8_pages:
                 logger.info_once("HYV4 Flash uses paged C8 LightningIndexerV2 for Decode.")
             else:

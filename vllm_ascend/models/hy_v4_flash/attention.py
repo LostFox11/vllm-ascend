@@ -44,6 +44,7 @@ from vllm_ascend.models.hy_v4_flash.config import (
     uses_eager_prefill_fusions,
     uses_prefill_ops,
 )
+from vllm_ascend.ops.hy4_keypool import keypool_enabled, pool_complete_groups, supports_decode_keypool
 from vllm_ascend.ops.triton.hy_v4_flash import attention_geometry as indexpool_geometry_ops
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
 from vllm_ascend.ops.triton.hy_v4_flash import build_indexpool_candidates as build_indexpool_candidates_ops
@@ -243,39 +244,10 @@ class FlashIndexPool(nn.Module):
             weight, multiplier = normalization
             vectors = ((vectors * multiplier[:, None]) * weight).bfloat16()
         decode = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
-        inverse = self._decode_inverse_frequency if decode else None
-        if inverse is None:
-            inverse = self.theta ** (
-                -torch.arange(0, self.rope_dim, 2, device=vectors.device, dtype=torch.float32) / self.rope_dim
-            )
-            if decode:
-                self._decode_inverse_frequency = inverse
-        phase = positions.float().unsqueeze(-1) * inverse
-        if positions.ndim == 2:
-            if self.interleaved and decode:
-                axis = self._decode_rope_axis
-                if axis is None:
-                    dims = torch.arange(self.rope_dim // 2, device=vectors.device)
-                    axis = torch.zeros_like(dims)
-                    axis = torch.where((dims % 3 == 1) & (dims < 3 * self.sections[1]), 1, axis)
-                    axis = torch.where((dims % 3 == 2) & (dims < 3 * self.sections[2]), 2, axis)
-                    self._decode_rope_axis = axis
-                phase = torch.gather(phase, 0, axis.view(1, 1, -1).expand(1, phase.shape[1], -1)).squeeze(0)
-            elif self.interleaved:
-                from vllm.model_executor.layers.rotary_embedding.mrope import (
-                    apply_interleaved_rope,
-                )
-
-                phase = apply_interleaved_rope(phase, self.sections)
-            else:
-                parts = phase.split(self.sections, dim=-1)
-                phase = torch.cat([part[axis] for axis, part in enumerate(parts)], dim=-1)
-        if vectors.ndim == 3:
-            phase = phase.unsqueeze(1)
+        cos, sin = self._position_factors(positions, vectors.ndim == 3, decode)
         nope, rotary = vectors.split((INDEX_DIM - self.rope_dim, self.rope_dim), dim=-1)
         rotary_fp32 = rotary.float()
         even, odd = rotary_fp32[..., ::2], rotary_fp32[..., 1::2]
-        cos, sin = phase.cos(), phase.sin()
         if (
             is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
             and vectors.device.type == "npu"
@@ -298,6 +270,38 @@ class FlashIndexPool(nn.Module):
             ),
             dim=-1,
         )
+
+    def _position_factors(self, positions, head_axis, decode):
+        inverse = self._decode_inverse_frequency if decode else None
+        if inverse is None:
+            inverse = self.theta ** (
+                -torch.arange(0, self.rope_dim, 2, device=positions.device, dtype=torch.float32) / self.rope_dim
+            )
+            if decode:
+                self._decode_inverse_frequency = inverse
+        phase = positions.float().unsqueeze(-1) * inverse
+        if positions.ndim == 2:
+            if self.interleaved and decode:
+                axis = self._decode_rope_axis
+                if axis is None:
+                    dims = torch.arange(self.rope_dim // 2, device=positions.device)
+                    axis = torch.zeros_like(dims)
+                    axis = torch.where((dims % 3 == 1) & (dims < 3 * self.sections[1]), 1, axis)
+                    axis = torch.where((dims % 3 == 2) & (dims < 3 * self.sections[2]), 2, axis)
+                    self._decode_rope_axis = axis
+                phase = torch.gather(phase, 0, axis.view(1, 1, -1).expand(1, phase.shape[1], -1)).squeeze(0)
+            elif self.interleaved:
+                from vllm.model_executor.layers.rotary_embedding.mrope import (
+                    apply_interleaved_rope,
+                )
+
+                phase = apply_interleaved_rope(phase, self.sections)
+            else:
+                parts = phase.split(self.sections, dim=-1)
+                phase = torch.cat([part[axis] for axis, part in enumerate(parts)], dim=-1)
+        if head_axis:
+            phase = phase.unsqueeze(1)
+        return phase.cos(), phase.sin()
 
     def _encode_fp8(self, vectors, *, full_graph, output_dtype=torch.float32):
         if is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name)):
@@ -363,6 +367,19 @@ class FlashIndexPool(nn.Module):
             return raw.new_empty((0, INDEX_DIM), dtype=torch.float32)
         decode_pool = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
         if decode_pool:
+            if (
+                self.rope_dim == 64
+                and group_map is None
+                and supports_decode_keypool(raw, self.key_projection.weight, self.intra_group_ape, self.key_norm.weight)
+            ):
+                # Each completed group uses its first token's position, including all MRoPE axes.
+                group_positions = positions[..., : groups * self.ratio : self.ratio]
+                factors = self._position_factors(group_positions, head_axis=False, decode=True)
+                wk, gate = self.key_projection.weight.split(INDEX_DIM, dim=0)
+                pooled = pool_complete_groups(
+                    raw, wk, gate, self.intra_group_ape, gamma=self.key_norm.weight, eps=self.eps, rope=factors
+                )
+                return self._encode_fp8(pooled, full_graph=full_graph)
             pooled = pool_norm_ops.pool_norm(
                 raw,
                 self.key_projection.weight,
@@ -388,8 +405,6 @@ class FlashIndexPool(nn.Module):
             and self.key_norm.weight.is_contiguous()
             and 128 <= groups <= 1024
         ):
-            from vllm_ascend.ops.hy4_keypool import keypool_enabled, pool_complete_groups
-
             if keypool_enabled() and is_950():
                 pooled = pool_complete_groups(raw, value_weight, gate_weight, self.intra_group_ape)
                 inverse_norm = pool_norm_ops.token_key_norm_inverse(pooled, self.eps)
