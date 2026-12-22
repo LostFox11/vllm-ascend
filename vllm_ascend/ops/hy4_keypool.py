@@ -109,7 +109,7 @@ def pool_key_indices(query, weights, packed_pool, visible, ratio, topk):
 def supports_decode_keypool(raw, projection, ape, gamma):
     return (
         keypool_enabled()
-        and raw.shape[0] in (2, 4, 8, 16)
+        and 0 < raw.shape[0] <= (2**32 - 1) // (4 * 128)
         and raw.shape[1:] == (4, 128)
         and raw.dtype == torch.bfloat16
         and projection.dtype == ape.dtype == gamma.dtype == torch.float32

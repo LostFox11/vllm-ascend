@@ -121,17 +121,17 @@ def flash_request_fields(meta, precise_decode):
 
 logger = init_logger_ascend(__name__)
 
-# Keep the CANN invocation shape and temporary KV storage bounded as a rank grows.
-_DECODE_REQUEST_TILE = 8
+# Bound temporary KV storage only for the compact attention fallback.
+_COMPACT_C8_REQUEST_TILE = 8
 
 
 # Validated paged QLI width, independent of the compact attention verification shape.
 PAGED_C8_MAX_QUERIES = 7
 
 
-def _request_tiles(batch):
-    for first in range(0, batch, _DECODE_REQUEST_TILE):
-        yield slice(first, min(first + _DECODE_REQUEST_TILE, batch))
+def _compact_request_tiles(batch):
+    for first in range(0, batch, _COMPACT_C8_REQUEST_TILE):
+        yield slice(first, min(first + _COMPACT_C8_REQUEST_TILE, batch))
 
 
 class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
@@ -997,7 +997,7 @@ def _compact_c8_context(
 
         prepared_metadata = compact_c8_metadata(selected.flatten(0, 1), preserve_gaps=True)
     contexts = []
-    for requests in _request_tiles(batch):
+    for requests in _compact_request_tiles(batch):
         size = requests.stop - requests.start
         slots = slice(requests.start * queries, requests.stop * queries)
         ids = selected[requests].reshape(size, queries * width)
@@ -1293,14 +1293,40 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             num_queries,
             layer.indexer.ratio,
         )
-    use_pki = False
+    use_pki = (
+        batch_sparse
+        and layer.decode_index_pages is not None
+        and 1 <= batch_size <= 256
+        and use_c8_pages
+        and getattr(layer, "decode_data_fusions", False)
+        and (
+            snapshot is None
+            or (
+                snapshot.dtype == torch.int32
+                and snapshot.is_contiguous()
+                and snapshot.shape[0] >= num_tokens
+                and snapshot.shape[1] == 2048
+            )
+        )
+        and supports_decode_pki(
+            index_query,
+            layer.decode_index_pages,
+            meta.block_table,
+            layer.max_model_len // layer.indexer.ratio,
+            layer.indexer.ratio,
+        )
+    )
     batched_selected = None
     # Keep partial Decode batches on the paged path as requests finish and new ones arrive.
     if (
         use_paged_pool
         and layer.use_pd_decode
         and layer.ops is triton_ops
-        and (batch_size in (2, 4, 8) or (1 <= batch_size <= 8 and batch_sparse and use_c8_pages and pki_enabled()))
+        and (
+            use_pki
+            or batch_size in (2, 4, 8)
+            or (1 <= batch_size <= 8 and batch_sparse and use_c8_pages and pki_enabled())
+        )
     ):
         from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import prepare_paged_indexpool_selection, select_pages
 
@@ -1311,83 +1337,64 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         budget = layer.indexer.budget
         max_groups = layer.max_model_len // ratio
         if layer.decode_index_pages is not None:
-            tiles = tuple(_request_tiles(batch_size))
-            for requests in tiles:
-                _update_decode_pool_batched(
-                    layer,
-                    cache,
-                    meta.block_table[requests],
-                    block_size,
-                    seq_lens[requests],
-                    num_queries,
-                    positions.ndim,
-                )
-            logger.info_once("HYV4 Flash batches Decode IndexPool tail key encoding.")
-            use_pki = (
-                batch_sparse
-                and use_c8_pages
-                and getattr(layer, "decode_data_fusions", False)
-                and (
-                    snapshot is None
-                    or (
-                        snapshot.dtype == torch.int32
-                        and snapshot.is_contiguous()
-                        and snapshot.shape[0] >= num_tokens
-                        and snapshot.shape[1] == 2048
-                    )
-                )
-                and supports_decode_pki(index_query, layer.decode_index_pages, meta.block_table, max_groups, ratio)
+            requests = slice(0, batch_size)
+            _update_decode_pool_batched(
+                layer,
+                cache,
+                meta.block_table[requests],
+                block_size,
+                seq_lens[requests],
+                num_queries,
+                positions.ndim,
             )
-            parts = []
-            for requests in tiles:
-                slots = slice(requests.start * num_queries, requests.stop * num_queries)
-                options = {}
-                if use_c8_pages:
-                    state_key = (
-                        "c8_paged_indexpool",
-                        use_pki,
-                        requests.start,
-                        requests.stop,
-                        max_groups,
-                        layer.indexer.num_heads,
-                        index_query.shape[-1],
-                        ratio,
-                        budget,
-                    )
-                    state = geometry.get(state_key)
-                    if state is None:
-                        state = prepare_paged_indexpool_selection(
-                            logical[requests],
-                            max_groups,
-                            quantized=True,
-                            num_heads=layer.indexer.num_heads,
-                            head_dim=index_query.shape[-1],
-                            ratio=ratio,
-                            budget=budget,
-                            use_pki=use_pki,
-                        )
-                        geometry[state_key] = state
-                    options = {"scales": page_scales, "selection_state": state}
-                    if use_pki:
-                        options["use_pki"] = True
-                        if snapshot is not None:
-                            # Write the same INT32 storage consumed by DFly and paged QSFA.
-                            options["pki_out"] = snapshot[slots].view(-1, num_queries, 2048)
-                parts.append(
-                    select_pages(
-                        index_query[slots],
-                        index_weight[slots],
-                        layer.decode_index_pages,
-                        meta.block_table[requests],
+            logger.info_once("HYV4 Flash batches Decode IndexPool tail key encoding.")
+            slots = slice(requests.start * num_queries, requests.stop * num_queries)
+            options = {}
+            if use_c8_pages:
+                state_key = (
+                    "c8_paged_indexpool",
+                    use_pki,
+                    requests.start,
+                    requests.stop,
+                    max_groups,
+                    layer.indexer.num_heads,
+                    index_query.shape[-1],
+                    ratio,
+                    budget,
+                )
+                state = geometry.get(state_key)
+                if state is None:
+                    state = prepare_paged_indexpool_selection(
                         logical[requests],
                         max_groups,
+                        quantized=True,
+                        num_heads=layer.indexer.num_heads,
+                        head_dim=index_query.shape[-1],
                         ratio=ratio,
                         budget=budget,
-                        fuse_postprocess=not use_c8_pages and getattr(layer, "decode_data_fusions", False),
-                        **options,
+                        use_pki=use_pki,
                     )
-                )
-            batched_selected = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+                    geometry[state_key] = state
+                options = {"scales": page_scales, "selection_state": state}
+                if use_pki:
+                    options["use_pki"] = True
+                    if snapshot is not None:
+                        # Write the same INT32 storage consumed by DFly and paged QSFA.
+                        options["pki_out"] = snapshot[slots].view(-1, num_queries, 2048)
+            batched_selected = select_pages(
+                index_query[slots],
+                index_weight[slots],
+                layer.decode_index_pages,
+                meta.block_table[requests],
+                logical[requests],
+                max_groups,
+                ratio=ratio,
+                budget=budget,
+                fuse_postprocess=not use_c8_pages and getattr(layer, "decode_data_fusions", False),
+                **options,
+            )
+            if use_pki and batch_size > 8:
+                logger.info_once("HY4 uses full rank-local native PoolKeyIndexer above eight Decode requests.")
             if use_pki:
                 logger.info_once("HYV4 Flash uses paged native PoolKeyIndexer for Decode.")
             elif use_c8_pages:
