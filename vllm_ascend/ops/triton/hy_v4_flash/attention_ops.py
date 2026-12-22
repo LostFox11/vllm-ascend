@@ -223,60 +223,6 @@ def native_indexpool_select(
     return torch.cat((history, tail.masked_fill(tail > visible[:, None], -1)), -1)
 
 
-def select_bf16_decode_tile(query, weights, keys, visible, geometry, tile_start):
-    """Batch the B1 dense BF16 scorer with its original last-slot length convention."""
-    from cann_ops_transformer import ops
-
-    batch, queries = visible.shape
-    capacity = keys.shape[1]
-    state_key = ("bf16_decode_selection", tile_start, batch, queries, capacity)
-    state = geometry.get(state_key)
-    if state is None:
-        last = visible[:, -1]
-        used = (last // 4).int().clamp_min(512)
-        residual = (last % 4).int()
-        metadata = ops.lightning_indexer_metadata(
-            16,
-            1,
-            128,
-            511,
-            seqused_k=used,
-            cmp_residual_k=residual,
-            batch_size=batch,
-            max_seqlen_q=queries,
-            max_seqlen_k=capacity,
-            layout_q="BSND",
-            layout_k="BSND",
-            mask_mode=3,
-            cmp_ratio=4,
-        )
-        state = geometry[state_key] = used, residual, metadata
-    used, residual, metadata = state
-    groups, _ = ops.lightning_indexer(
-        query.reshape(batch, queries, 16, 128).bfloat16(),
-        keys,
-        weights.reshape(batch, queries, 16),
-        511,
-        seqused_k=used,
-        cmp_residual_k=residual,
-        metadata=metadata,
-        max_seqlen_q=queries,
-        layout_q="BSND",
-        layout_k="BSND",
-        mask_mode=3,
-        cmp_ratio=4,
-        return_value=0,
-    )
-    flat_visible = visible.flatten()
-    selected = expand_decode_candidates(groups.reshape(-1, 511).sort(-1).values, flat_visible)
-    dense_key = ("bf16_decode_dense", tile_start, batch, queries)
-    dense = geometry.get(dense_key)
-    if dense is None:
-        ids = torch.arange(2048, device=visible.device)
-        dense = geometry[dense_key] = ids.expand(flat_visible.numel(), -1).masked_fill(ids > flat_visible[:, None], -1)
-    return torch.where(flat_visible[:, None] // 4 > 511, selected, dense).view(batch, queries, 2048)
-
-
 def reuse_prefill_metadata(device, key, create):
     if device.type != "npu" or not is_forward_context_available():
         return create()
