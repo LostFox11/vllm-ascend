@@ -1456,6 +1456,47 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             geometry[mask_key] = sparse_rows
         return torch.where(sparse_rows[request, :, None], selected, dense[request])
 
+    if (
+        batch_sparse
+        and batch_size > _DECODE_REQUEST_TILE
+        and use_c8_pages
+        and pki_enabled()
+        and layer.decode_data_fusions
+        and (layer.indexer.num_heads, layer.indexer.ratio, layer.indexer.budget) == (16, 4, 511)
+        and layer.max_model_len // 4 >= 512
+    ):
+        from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import read_active_bf16_pool
+
+        # Large ranks historically score the transferable BF16 keys. The C8 PKI
+        # route can choose different groups near the cutoff. Preserve BF16 here.
+        logger.info_once("HY4 uses tiled BF16 Decode IndexPool above eight requests.")
+        capacity = layer.max_model_len // 4
+        parts = []
+        for requests in _request_tiles(batch_size):
+            size = requests.stop - requests.start
+            keys = torch.empty((size, capacity, 1, INDEX_DIM), dtype=torch.bfloat16, device=query.device)
+            for row, request in enumerate(range(requests.start, requests.stop)):
+                table = meta.block_table[request]
+                # Snapshot each request's keys before the next shared-page update.
+                _update_decode_pool(
+                    layer,
+                    cache,
+                    table,
+                    block_size,
+                    seq_lens[request],
+                    num_queries,
+                    positions.ndim,
+                    decode_factor_cache=(geometry, ("tail", request, request + 1)),
+                )
+                read_active_bf16_pool(cache, table, keys[row], seq_lens[request], block_size)
+            slots = slice(requests.start * num_queries, requests.stop * num_queries)
+            parts.append(
+                triton_ops.select_bf16_decode_tile(
+                    index_query[slots], index_weight[slots], keys, logical[requests], geometry, requests.start
+                )
+            )
+        batched_selected = torch.cat(parts)
+
     if batch_sparse and batched_selected is None:
         logger.info_once("HY4_CHECK_ROUTE per-request IndexPool select for remaining sizes")
         per_request = []

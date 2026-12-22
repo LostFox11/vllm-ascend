@@ -118,6 +118,51 @@ def copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, *, 
     )
 
 
+@triton.jit
+def _read_active_bf16_pool(
+    cache,
+    table,
+    output,
+    length,
+    ROW_WIDTH: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    RATIO: tl.constexpr,
+    INDEX_DIM: tl.constexpr,
+    PROGRAMS: tl.constexpr,
+    GROUPS: tl.constexpr,
+):
+    end = tl.minimum(tl.load(length) // RATIO, CAPACITY)
+    # CANN's minimum used length includes zero rows for short or padded requests.
+    used = tl.minimum(tl.maximum(end, 512), CAPACITY)
+    lanes = tl.arange(0, INDEX_DIM)
+    for start in range(tl.program_id(0) * GROUPS, used, PROGRAMS * GROUPS):
+        group = start + tl.arange(0, GROUPS)
+        live = group < end
+        address = pool_key_addresses(table, group, lanes, live, ROW_WIDTH, BLOCK_SIZE, RATIO, INDEX_DIM // RATIO)
+        values = tl.load(cache + address, live[:, None], other=0)
+        tl.store(output + group[:, None] * INDEX_DIM + lanes[None, :], values, group[:, None] < used)
+
+
+def read_active_bf16_pool(cache, table, output, length, block_size):
+    cache = cache.view(torch.bfloat16)
+    programs = 64
+    _read_active_bf16_pool[(programs,)](
+        cache,
+        table,
+        output,
+        length,
+        cache.shape[-1],
+        block_size,
+        output.shape[0],
+        RATIO,
+        INDEX_DIM,
+        programs,
+        64,
+        num_warps=1,
+    )
+
+
 def _pool_key_addresses(cache, block_table, groups, live, block_size, ratio):
     lanes_per_row = INDEX_DIM // ratio
     lane = torch.arange(INDEX_DIM, device=cache.device)
