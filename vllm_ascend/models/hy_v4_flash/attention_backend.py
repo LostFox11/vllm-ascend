@@ -24,7 +24,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.ops.hy4_keypool import pki_enabled, pool_key_indices, supports_decode_pki, supports_prefill_pki
+from vllm_ascend.ops.hy4_keypool import pool_key_indices, supports_decode_pki, supports_prefill_pki
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     BATCH_VERIFY_MAX_QUERIES,
@@ -1322,11 +1322,8 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         use_paged_pool
         and layer.use_pd_decode
         and layer.ops is triton_ops
-        and (
-            use_pki
-            or batch_size in (2, 4, 8)
-            or (1 <= batch_size <= 8 and batch_sparse and use_c8_pages and pki_enabled())
-        )
+        # Only a supported PKI invocation may extend the original batched selection shapes.
+        and (use_pki or batch_size in (2, 4, 8))
     ):
         from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import prepare_paged_indexpool_selection, select_pages
 
