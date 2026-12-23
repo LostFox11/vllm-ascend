@@ -127,13 +127,21 @@ def test_full_decode_pool_matches_eight_request_tiles(batch, queries, history):
     assert torch.equal(serial, batched)
 
 
+@pytest.mark.parametrize("block", [64, 512])
+@pytest.mark.parametrize("queries,history", [(1, 4099), (6, 4097)])
 @torch.inference_mode()
-def test_pki_replay_refreshes_reassigned_fp8_history():
-    from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import copy_pool_keys, refresh_pages, seed_history
-    from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import select_pages
+def test_pki_replay_refreshes_reassigned_fp8_history(block, queries, history):
+    """Replay admission refresh, tail writes and PKI together after physical page reuse."""
+    from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import (
+        copy_pool_keys,
+        copy_pool_keys_batched,
+        refresh_pages,
+        seed_history,
+    )
+    from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import prepare_paged_indexpool_selection, select_pages
 
     torch.manual_seed(27484)
-    batch, queries, block, history = 16, 6, 64, 4096
+    batch = 16
     ratio, width = 4, 128
     groups = (history + queries) // ratio
     columns = (history + queries + block - 1) // block
@@ -150,46 +158,59 @@ def test_pki_replay_refreshes_reassigned_fp8_history():
         copy_pool_keys(cache, tables[request], old_keys[request], 0, block, ratio, write=True)
         refresh_pages(cache, pages, tables[request], block, history + queries, scales=scales, ratio=ratio)
 
-    def seed():
-        seed_history(cache, pages, tables, lengths, flags, block, queries, ratio, scales=scales)
+    q = torch.randn((batch * queries, 16, width), dtype=torch.bfloat16, device=device)
+    weights = torch.randn((batch * queries, 16), device=device)
+    visible = lengths[:, None] - queries + torch.arange(queries, device=device)
+    first = (lengths - queries) // ratio
+    end = lengths // ratio
+    tail_start = history // ratio
+    tail_groups = (queries + ratio - 1) // ratio
+    tail_keys = torch.zeros((batch, tail_groups, width), dtype=torch.bfloat16, device=device)
+    tail_keys[:, : groups - tail_start].copy_(old_keys[:, tail_start:])
+    snapshot = torch.full((batch, queries, 2048), -2, dtype=torch.int32, device=device)
+    selection_state = prepare_paged_indexpool_selection(
+        visible, columns * (block // ratio), quantized=True, use_pki=True
+    )
 
-    seed()
+    def candidates(data, row_scales, out=None):
+        return select_pages(
+            q,
+            weights,
+            data,
+            tables,
+            visible,
+            columns * (block // ratio),
+            scales=row_scales,
+            selection_state=selection_state,
+            use_pki=True,
+            pki_out=out,
+        )
+
+    def decode_step():
+        seed_history(cache, pages, tables, lengths, flags, block, queries, ratio, scales=scales)
+        copy_pool_keys_batched(cache, tables, tail_keys, first, end, block, ratio, pages, scales)
+        return candidates(pages, scales, snapshot)
+
+    assert decode_step().data_ptr() == snapshot.data_ptr()
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        seed()
+        decode_step()
 
     # Two cold requests are assigned one another's physical pages. The raw
     # transferable BF16 history is updated, but the FP8 sidecar is still old.
     tables[:2].copy_(tables[:2].flip(0))
     flags[:2].fill_(1)
     new_keys = torch.randn((2, groups, width), dtype=torch.bfloat16, device=device) * 4
+    tail_keys[:2, : groups - tail_start].copy_(new_keys[:, tail_start:])
     for request in range(2):
         copy_pool_keys(cache, tables[request], new_keys[request], 0, block, ratio, write=True)
-        tail_start = history // ratio
-        copy_pool_keys(
-            cache,
-            tables[request],
-            new_keys[request, tail_start:],
-            tail_start,
-            block,
-            ratio,
-            write=True,
-            c8_pages=(pages, scales),
-        )
 
     reference_pages = pages.view(torch.uint8).clone().view(pages.dtype)
     reference_scales = scales.clone()
     for request in range(2):
-        refresh_pages(cache, reference_pages, tables[request], block, history, scales=reference_scales, ratio=ratio)
-
-    q = torch.randn((batch * queries, 16, width), dtype=torch.bfloat16, device=device)
-    weights = torch.randn((batch * queries, 16), device=device)
-    visible = lengths[:, None] - queries + torch.arange(queries, device=device)
-
-    def candidates(data, row_scales):
-        return select_pages(
-            q, weights, data, tables, visible, columns * (block // ratio), scales=row_scales, use_pki=True
+        refresh_pages(
+            cache, reference_pages, tables[request], block, history + queries, scales=reference_scales, ratio=ratio
         )
 
     stale = candidates(pages, scales)
@@ -199,4 +220,8 @@ def test_pki_replay_refreshes_reassigned_fp8_history():
     torch.npu.synchronize()
     torch.testing.assert_close(pages.view(torch.uint8), reference_pages.view(torch.uint8), rtol=0, atol=0)
     torch.testing.assert_close(scales, reference_scales, rtol=0, atol=0)
-    assert torch.equal(candidates(pages, scales), expected)
+    assert torch.equal(snapshot, expected)
+    flags.zero_()
+    graph.replay()
+    torch.npu.synchronize()
+    assert torch.equal(snapshot, expected)

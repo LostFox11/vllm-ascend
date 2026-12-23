@@ -1062,6 +1062,118 @@ def _decode_index_layer(cache, *, c8: bool):
     return layer
 
 
+def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch):
+    """Exercise admission and Decode dispatch; emulate only the device operators on CPU.
+
+    Reordering warm requests must preserve history. Replacing a request while
+    recycling its physical page must refresh both codes and scales before PKI.
+    """
+    from vllm_ascend.ops.triton.hy_v4_flash import indexpool_cache, select_indexpool
+
+    batch, queries, block = 16, 6, 64
+    rows = torch.zeros(batch * queries, 1)
+    query = torch.zeros(batch * queries, 32, 576)
+    cache = torch.zeros(batch, 1, block, 1000, dtype=torch.uint8)
+    layer = _decode_index_layer(cache, c8=True)
+    layer.native_decode_attention = layer.decode_data_fusions = True
+    layer.share_swa_c8_reads = False
+    layer.window, layer.max_model_len, layer.local_heads = 512, 4096, 32
+    layer.ops = attention_backend.triton_ops
+    layer.topk_snapshot = torch.full((batch * queries, 2048), -2, dtype=torch.int32)
+    layer.indexer.encode_queries = lambda *args, **kwargs: (query[:, :16, :128].contiguous(), rows)
+    state = engram.FlashModelState.__new__(engram.FlashModelState)
+    state.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={"attn": layer}),
+        scheduler_config=SimpleNamespace(max_num_seqs=batch),
+    )
+    state._decode_optimizations = False
+    state.device = torch.device("cpu")
+    monkeypatch.setattr(engram.AscendModelState, "initialize_kv_cache", lambda *args: None)
+    state.initialize_kv_cache(SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["attn"])]), None)
+    table = torch.arange(batch, dtype=torch.int32).view(-1, 1)
+    meta = SimpleNamespace(
+        decode_seq_lens=torch.full((batch,), block),
+        slot_mapping=torch.arange(batch * queries),
+        block_table=table,
+    )
+    monkeypatch.setattr(engram.AscendModelState, "prepare_attn", lambda *args, **kwargs: meta)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: SimpleNamespace(npu_stream=0))
+    monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
+    monkeypatch.setattr(attention_backend, "supports_decode_pki", lambda *args: True)
+    monkeypatch.setattr(select_indexpool, "prepare_paged_indexpool_selection", lambda *args, **kwargs: None)
+    source = torch.arange(1, batch + 1, dtype=torch.float32)
+    expected_history = source.clone()
+    trace = []
+
+    def seed(kv, pages, tables, lengths, flags, block_size, num_queries, ratio, *, scales=None):
+        assert scales is layer.decode_index_scales
+        trace.append("seed")
+        for slot in flags.nonzero().flatten().tolist():
+            physical = tables[slot, 0].item()
+            end = max(lengths[slot].item() - num_queries, 0) // ratio
+            pages[physical, :end].copy_(torch.full_like(pages[physical, :end].float(), 2).to(pages.dtype))
+            scales[physical, :end].fill_(source[physical] / 2)
+
+    def tail(layer, kv, tables, block_size, lengths, num_queries, position_ndim, **kwargs):
+        assert trace == ["seed"]
+        trace.append("tail")
+        for slot, physical in enumerate(tables[:, 0].tolist()):
+            first, end = (lengths[slot].item() - num_queries) // 4, lengths[slot].item() // 4
+            values = layer.decode_index_pages[physical, first:end]
+            values.copy_(torch.full_like(values.float(), 4).to(values.dtype))
+            layer.decode_index_scales[physical, first:end].fill_(source[physical] / 2)
+
+    def select(q, weights, pages, tables, visible, max_groups, *, scales, use_pki, pki_out, **kwargs):
+        assert trace == ["seed", "tail"] and use_pki
+        trace.append("pki")
+        physical = tables[:, 0].long()
+        decoded = pages.float()[:, :, 0, 0] * scales[:, :, 0]
+        torch.testing.assert_close(decoded[:, :14], expected_history[:, None].expand(-1, 14))
+        torch.testing.assert_close(decoded[:, 14:], (source * 2)[:, None].expand(-1, 2))
+        pki_out.fill_(-1)
+        pki_out[:, :, 0].copy_(decoded[physical, 0, None].expand(-1, queries).int())
+        pki_out[:, :, 1].copy_(decoded[physical, -1, None].expand(-1, queries).int())
+        return pki_out
+
+    def compact(layer, q, kv, tables, block_size, selected, **kwargs):
+        assert trace == ["seed", "tail", "pki"] and kwargs["preserve_gaps"]
+        trace.append("attention")
+        return selected[:, :, :2].sum(-1).reshape(-1, 1).float()
+
+    monkeypatch.setattr(indexpool_cache, "seed_history", seed)
+    monkeypatch.setattr(attention_backend, "_update_decode_pool_batched", tail)
+    monkeypatch.setattr(select_indexpool, "select_pages", select)
+    monkeypatch.setattr(attention_backend, "_compact_c8_context", compact)
+    monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weight: context)
+    requests = [f"req-{i}" for i in range(batch)]
+    for step in range(3):
+        if step == 1:
+            requests.reverse()
+            table.copy_(table.flip(0))
+        elif step == 2:
+            requests[9] = "replacement"
+            physical = table[9, 0].item()
+            source[physical] = expected_history[physical] = 40
+            # A warm request's history must not be reseeded from the transfer buffer.
+            source[table[0, 0].item()] = 32
+        batch_input = SimpleNamespace(req_ids=requests, num_reqs=batch, is_dummy=False)
+        assert state.prepare_attn(batch_input, CUDAGraphMode.FULL) is meta
+        expected_flags = torch.zeros(batch, dtype=torch.int32)
+        if step == 0:
+            expected_flags.fill_(1)
+        elif step == 2:
+            expected_flags[9] = 1
+        torch.testing.assert_close(layer.pool_refresh, expected_flags)
+        trace.clear()
+        out = torch.empty_like(rows)
+        attention_backend._forward_decode_graph(
+            layer, meta, cache.view(-1, 1000), block, rows, rows, rows.T, query, None, out
+        )
+        expected = expected_history[table.flatten().long()] + 2 * source[table.flatten().long()]
+        torch.testing.assert_close(out.flatten(), expected.repeat_interleave(queries))
+        assert trace == ["seed", "tail", "pki", "attention"]
+
+
 def test_flash_backend_runtime_layout_contract():
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
