@@ -17,19 +17,43 @@ PKI_MAX_TABLE_WIDTH = 16384
 PKI_MAX_PHYSICAL_PAGES = 2**24
 
 
+@lru_cache(maxsize=2)
+def _flashinfer_ops_available(*operators: str) -> bool:
+    """Probe optional public APIs without running kernels or hiding execution errors."""
+    try:
+        import flashinfer
+    except ModuleNotFoundError as exc:
+        if exc.name != "flashinfer":
+            raise
+        logger.warning_once("FlashInfer is not installed; HY4 uses the existing KeyPool and indexer paths.")
+        return False
+
+    namespace = getattr(flashinfer, "hy_v4", None)
+    missing = [name for name in operators if not callable(getattr(namespace, name, None))]
+    if missing:
+        logger.warning_once(
+            "FlashInfer HY4 operators %s are unavailable; using the existing path for this component.",
+            ", ".join(missing),
+        )
+        return False
+    return True
+
+
 def keypool_enabled():
     try:
-        return get_ascend_config().hy4_index_pool_config.enable_keypool
+        enabled = get_ascend_config().hy4_index_pool_config.enable_keypool
     except RuntimeError:
         # Standalone operator callers have no initialized engine config.
         return False
+    return enabled and _flashinfer_ops_available("key_pool_norm")
 
 
 def pki_enabled():
     try:
-        return get_ascend_config().hy4_index_pool_config.enable_pki
+        enabled = get_ascend_config().hy4_index_pool_config.enable_pki
     except RuntimeError:
         return False
+    return enabled and _flashinfer_ops_available("pool_key_indexer", "pool_key_indexer_metadata")
 
 
 def pool_complete_groups(raw, wk, gate, ape, *, gamma=None, eps=1e-6, rope=None):
