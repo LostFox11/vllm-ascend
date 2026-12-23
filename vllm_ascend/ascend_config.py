@@ -479,10 +479,10 @@ class RlConfig:
 
 @config
 class Hy4IndexPoolConfig:
-    """Opt-in FlashInfer-Ascend IndexPool operators for HY4 on A5."""
+    """FlashInfer-Ascend IndexPool operators enabled by default for HY4 on A5."""
 
-    enable_keypool: bool = False
-    enable_pki: bool = False
+    enable_keypool: bool = True
+    enable_pki: bool = True
 
 
 @config(config=ConfigDict(frozen=True))

@@ -13,15 +13,22 @@ from vllm_ascend.ops import hy4_keypool
 
 
 class TestHy4IndexPool(unittest.TestCase):
-    def test_opt_in_config_and_legacy_default(self):
-        for enabled in (False, True):
-            config = AscendConfig(
-                sparse_kv_offload_config=SimpleNamespace(enabled=False),
-                hy4_index_pool_config={"enable_keypool": enabled, "enable_pki": enabled},
-            )
-            with patch.object(hy4_keypool, "get_ascend_config", return_value=config):
-                self.assertEqual(hy4_keypool.keypool_enabled(), enabled)
-                self.assertEqual(hy4_keypool.pki_enabled(), enabled)
+    def test_defaults_and_explicit_overrides(self):
+        cases = (
+            (None, (True, True)),
+            ({}, (True, True)),
+            ({"enable_keypool": False}, (False, True)),
+            ({"enable_pki": False}, (True, False)),
+            ({"enable_keypool": False, "enable_pki": False}, (False, False)),
+            ({"enable_keypool": True, "enable_pki": True}, (True, True)),
+        )
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides):
+                options = {} if overrides is None else {"hy4_index_pool_config": overrides}
+                config = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), **options)
+                with patch.object(hy4_keypool, "get_ascend_config", return_value=config):
+                    self.assertEqual(hy4_keypool.keypool_enabled(), expected[0])
+                    self.assertEqual(hy4_keypool.pki_enabled(), expected[1])
         with patch.object(hy4_keypool, "get_ascend_config", side_effect=RuntimeError):
             self.assertFalse(hy4_keypool.keypool_enabled())
             self.assertFalse(hy4_keypool.pki_enabled())
