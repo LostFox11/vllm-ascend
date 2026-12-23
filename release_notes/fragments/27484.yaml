@@ -4,6 +4,10 @@ entries:
     text: Added FlashInfer-Ascend KeyPoolNorm and PoolKeyIndexer for HY4-Flash Prefill and Decode on Ascend 950, including fused Decode RMSNorm and RoPE before the final BF16 cast. Install the A5 build from FlashInfer-Ascend commit 96d1542a67fb.
     model: HY4-Flash
     hardware: [A5]
+  - category: performance
+    text: HY4-Flash parallelizes IndexPool history refresh during Decode admission across up to 64 programs per request, reducing serialized work for long prompts while retaining refresh flags, tail write masks and FP8 conversion.
+    model: HY4-Flash
+    hardware: [A5]
   - category: config
     text: HY4-Flash enables available FlashInfer KeyPoolNorm and PoolKeyIndexer operators by default on Ascend 950. If FlashInfer or the required public operators are absent, KeyPool and PKI independently use the existing implementations; PKI requires both the indexer and its metadata operator, and operator execution errors still propagate. To disable either path explicitly, set enable_keypool or enable_pki to false under hy4_index_pool_config in --additional-config.
     model: HY4-Flash

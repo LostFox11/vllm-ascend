@@ -311,9 +311,7 @@ def test_c8_graph_admission_refreshes_recycled_pages_and_scales(block_size, num_
         flags[slot] = 1
         flags[-1] = 1
         expected, reference = pages.clone(), scales.clone()
-        pool_cache_ops.refresh_pages(
-            cache, expected, table[slot], block_size, length - queries, scales=reference
-        )
+        pool_cache_ops.refresh_pages(cache, expected, table[slot], block_size, length - queries, scales=reference)
         graph.replay()
         assert torch.equal(pages.view(torch.uint8).cpu(), expected.view(torch.uint8).cpu())
         assert torch.equal(scales.cpu(), reference.cpu())
