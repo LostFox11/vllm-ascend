@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from vllm_ascend.ops import hy4_keypool
+from vllm_ascend.models.hy_v4_flash import hy4_keypool
 
 
 class TestHy4IndexPool(unittest.TestCase):

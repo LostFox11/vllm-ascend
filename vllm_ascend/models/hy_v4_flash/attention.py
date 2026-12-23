@@ -44,7 +44,7 @@ from vllm_ascend.models.hy_v4_flash.config import (
     uses_eager_prefill_fusions,
     uses_prefill_ops,
 )
-from vllm_ascend.ops.hy4_keypool import keypool_enabled, pool_complete_groups, supports_decode_keypool
+from vllm_ascend.models.hy_v4_flash.hy4_keypool import keypool_enabled, pool_complete_groups, supports_decode_keypool
 from vllm_ascend.ops.triton.hy_v4_flash import attention_geometry as indexpool_geometry_ops
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
 from vllm_ascend.ops.triton.hy_v4_flash import build_indexpool_candidates as build_indexpool_candidates_ops

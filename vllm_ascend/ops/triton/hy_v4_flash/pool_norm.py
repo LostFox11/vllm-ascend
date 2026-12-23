@@ -31,7 +31,7 @@ def _pool_norm_kernel(projected, ape, gamma, output, ratio: tl.constexpr, width:
 
 
 def pool_norm(raw, projection, ape, gamma, epsilon):
-    from vllm_ascend.ops.hy4_keypool import pool_complete_groups, supports_decode_keypool
+    from vllm_ascend.models.hy_v4_flash.hy4_keypool import pool_complete_groups, supports_decode_keypool
 
     groups, ratio, width = raw.shape
     if supports_decode_keypool(raw, projection, ape, gamma):

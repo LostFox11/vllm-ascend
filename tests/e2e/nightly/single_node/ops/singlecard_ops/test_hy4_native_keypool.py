@@ -7,7 +7,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.hy_v4_flash.attention import pack_c8_li_rows, prepare_tail, select_many_c8
-from vllm_ascend.ops.hy4_keypool import pool_complete_groups, pool_key_indices
+from vllm_ascend.models.hy_v4_flash.hy4_keypool import pool_complete_groups, pool_key_indices
 
 pytestmark = pytest.mark.skipif(not is_950(), reason="HY4 FlashInfer pooling kernels require A5")
 

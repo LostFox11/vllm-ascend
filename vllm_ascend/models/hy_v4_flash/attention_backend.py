@@ -24,7 +24,12 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.ops.hy4_keypool import PKI_MAX_QUERY_ROWS, pool_key_indices, supports_decode_pki, supports_prefill_pki
+from vllm_ascend.models.hy_v4_flash.hy4_keypool import (
+    PKI_MAX_QUERY_ROWS,
+    pool_key_indices,
+    supports_decode_pki,
+    supports_prefill_pki,
+)
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     BATCH_VERIFY_MAX_QUERIES,
