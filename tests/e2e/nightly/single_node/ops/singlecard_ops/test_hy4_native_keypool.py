@@ -125,3 +125,78 @@ def test_full_decode_pool_matches_eight_request_tiles(batch, queries, history):
     serial = torch.cat([pool_complete_groups(x, wk, gate, ape, gamma=gamma) for x in hidden.split(16)])
     batched = pool_complete_groups(hidden, wk, gate, ape, gamma=gamma)
     assert torch.equal(serial, batched)
+
+
+@torch.inference_mode()
+def test_pki_replay_refreshes_reassigned_fp8_history():
+    from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import copy_pool_keys, refresh_pages, seed_history
+    from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import select_pages
+
+    torch.manual_seed(27484)
+    batch, queries, block, history = 16, 6, 64, 4096
+    ratio, width = 4, 128
+    groups = (history + queries) // ratio
+    columns = (history + queries + block - 1) // block
+    physical = batch * columns
+    device = "npu"
+    tables = torch.arange(physical, dtype=torch.int32, device=device).view(batch, columns)
+    lengths = torch.full((batch,), history + queries, dtype=torch.int64, device=device)
+    flags = torch.zeros(batch, dtype=torch.int32, device=device)
+    cache = torch.zeros((physical * block, 1000), dtype=torch.uint8, device=device)
+    old_keys = torch.randn((batch, groups, width), dtype=torch.bfloat16, device=device)
+    initial = torch.zeros((physical, block // ratio, 1, width), dtype=torch.bfloat16, device=device)
+    pages, scales = pack_c8_li_rows(initial)
+    for request in range(batch):
+        copy_pool_keys(cache, tables[request], old_keys[request], 0, block, ratio, write=True)
+        refresh_pages(cache, pages, tables[request], block, history + queries, scales=scales, ratio=ratio)
+
+    def seed():
+        seed_history(cache, pages, tables, lengths, flags, block, queries, ratio, scales=scales)
+
+    seed()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        seed()
+
+    # Two cold requests are assigned one another's physical pages. The raw
+    # transferable BF16 history is updated, but the FP8 sidecar is still old.
+    tables[:2].copy_(tables[:2].flip(0))
+    flags[:2].fill_(1)
+    new_keys = torch.randn((2, groups, width), dtype=torch.bfloat16, device=device) * 4
+    for request in range(2):
+        copy_pool_keys(cache, tables[request], new_keys[request], 0, block, ratio, write=True)
+        tail_start = history // ratio
+        copy_pool_keys(
+            cache,
+            tables[request],
+            new_keys[request, tail_start:],
+            tail_start,
+            block,
+            ratio,
+            write=True,
+            c8_pages=(pages, scales),
+        )
+
+    reference_pages = pages.view(torch.uint8).clone().view(pages.dtype)
+    reference_scales = scales.clone()
+    for request in range(2):
+        refresh_pages(cache, reference_pages, tables[request], block, history, scales=reference_scales, ratio=ratio)
+
+    q = torch.randn((batch * queries, 16, width), dtype=torch.bfloat16, device=device)
+    weights = torch.randn((batch * queries, 16), device=device)
+    visible = lengths[:, None] - queries + torch.arange(queries, device=device)
+
+    def candidates(data, row_scales):
+        return select_pages(
+            q, weights, data, tables, visible, columns * (block // ratio), scales=row_scales, use_pki=True
+        )
+
+    stale = candidates(pages, scales)
+    expected = candidates(reference_pages, reference_scales)
+    assert not torch.equal(stale[:2], expected[:2])
+    graph.replay()
+    torch.npu.synchronize()
+    torch.testing.assert_close(pages.view(torch.uint8), reference_pages.view(torch.uint8), rtol=0, atol=0)
+    torch.testing.assert_close(scales, reference_scales, rtol=0, atol=0)
+    assert torch.equal(candidates(pages, scales), expected)

@@ -1,6 +1,6 @@
 pr: 27484
 entries:
   - category: feature
-    text: Added FlashInfer-Ascend KeyPoolNorm and PoolKeyIndexer for HY4-Flash Prefill and Decode on Ascend 950. Decode fuses RMSNorm and RoPE before the final BF16 cast. Install the A5 build from FlashInfer-Ascend commit 96d1542a67fb. Enable the paths with VLLM_ASCEND_HY4_KEYPOOL=1 and VLLM_ASCEND_HY4_PKI=1. Eligible PD Decode requests share INT32 indices between PKI, paged QSFA and DFly. HY4-Flash preserves an explicit block size of 512.
+    text: Added FlashInfer-Ascend KeyPoolNorm and PoolKeyIndexer for HY4-Flash Prefill and Decode on Ascend 950. Decode fuses RMSNorm and RoPE before the final BF16 cast. Install the A5 build from FlashInfer-Ascend commit 96d1542a67fb. Enable the paths under hy4_index_pool_config in --additional-config (enable_keypool and enable_pki). Eligible PD Decode requests share INT32 indices between PKI, paged QSFA and DFly. HY4-Flash preserves an explicit block size of 512.
     model: HY4-Flash
     hardware: [A5]

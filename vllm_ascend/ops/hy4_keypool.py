@@ -1,10 +1,10 @@
 """HY4 Prefill and Decode adapters for FlashInfer-Ascend KeyPoolNorm and PoolKeyIndexer on A5."""
 
-import os
 from functools import lru_cache
 
 import torch
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 
@@ -18,11 +18,18 @@ PKI_MAX_PHYSICAL_PAGES = 2**24
 
 
 def keypool_enabled():
-    return os.getenv("VLLM_ASCEND_HY4_KEYPOOL", "0") == "1"
+    try:
+        return get_ascend_config().hy4_index_pool_config.enable_keypool
+    except RuntimeError:
+        # Standalone operator callers have no initialized engine config.
+        return False
 
 
 def pki_enabled():
-    return os.getenv("VLLM_ASCEND_HY4_PKI", "0") == "1"
+    try:
+        return get_ascend_config().hy4_index_pool_config.enable_pki
+    except RuntimeError:
+        return False
 
 
 def pool_complete_groups(raw, wk, gate, ape, *, gamma=None, eps=1e-6, rope=None):
@@ -32,13 +39,13 @@ def pool_complete_groups(raw, wk, gate, ape, *, gamma=None, eps=1e-6, rope=None)
     groups, ratio, width = raw.shape
     assert ratio == 4 and width == 128
     assert wk.shape == gate.shape == (128, 128)
-    hidden = raw.reshape(1, groups * ratio, width).float().contiguous()
+    hidden = raw.reshape(1, groups * ratio, width).to(dtype=torch.float32, memory_format=torch.contiguous_format)
     cos, sin = (None, None) if rope is None else (rope[0].unsqueeze(0).contiguous(), rope[1].unsqueeze(0).contiguous())
     pooled = hy_v4.key_pool_norm(
         hidden,
-        wk.contiguous(),
-        gate.contiguous(),
-        ape.contiguous(),
+        wk,
+        gate,
+        ape,
         cos=cos,
         sin=sin,
         rms_norm_weight=gamma,
@@ -100,9 +107,9 @@ def pool_key_indices(query, weights, packed_pool, visible, ratio, topk):
     indices, _ = hy_v4.pool_key_indexer(
         q.unsqueeze(0),
         k[:complete].reshape(1, complete, 1, width),
-        weights.float().contiguous().unsqueeze(0),
-        q_scale.float().contiguous().unsqueeze(0),
-        k_scale[:complete].float().contiguous().reshape(1, complete, 1),
+        weights.unsqueeze(0),
+        q_scale.unsqueeze(0),
+        k_scale[:complete].reshape(1, complete, 1),
         topk,
         ratio,
         plan,
@@ -119,6 +126,8 @@ def supports_decode_keypool(raw, projection, ape, gamma):
         and raw.shape[1:] == (4, 128)
         and raw.dtype == torch.bfloat16
         and projection.dtype == ape.dtype == gamma.dtype == torch.float32
+        and projection.is_contiguous()
+        and ape.is_contiguous()
         and gamma.is_contiguous()
         and is_950()
     )

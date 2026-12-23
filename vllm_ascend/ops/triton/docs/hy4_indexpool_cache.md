@@ -20,6 +20,7 @@ copy_prefill_pool_keys(cache, block_table, keys, first_group, block_size, ratio,
 supports_c8_page_layout(block_size, ratio)
 refresh_pages(cache, pages, table, block_size, sequence_length, *, scales=None, ratio=RATIO)
 write_pages(keys, pages, table, first, end, block_size)
+seed_history(cache, pages, tables, lengths, flags, block_size, num_queries, ratio, *, scales=None)
 read_index_history(cache, table, block_size, first_token, count, key_offset, position_ndim)
 assemble_index_pool_groups(cache, block_table, block_size, key_offset, keys, positions_ndim, segments)
 ```
@@ -36,6 +37,11 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 | block_size, ratio, key_offset | Attribute | Page geometry, compression ratio and byte/word sidecar location expected by entry | Host int | N/A |
 | write | Attribute | True writes keys into cache; False reads into keys | bool | N/A |
 | return / supplied destinations | Output | Copied keys/positions or updated scoring pages; address helper returns device addresses | Tensor / tuple / None | ND |
+
+On graph admission, seed_history restores complete groups before the query
+window from the transferable BF16 cache. For C8 pages, it regenerates both
+E4M3 codes and FP32 scales using the eager refresh conversion. Warm requests
+skip the copy. The normal decode update owns groups completed in this step.
 
 ## Constraints
 
