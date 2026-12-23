@@ -477,14 +477,6 @@ class RlConfig:
             logger.info("Removed expandable_segments from PYTORCH_NPU_ALLOC_CONF: %s", updated_configs)
 
 
-@config
-class Hy4IndexPoolConfig:
-    """FlashInfer-Ascend IndexPool operators enabled by default for HY4 on A5."""
-
-    enable_keypool: bool = True
-    enable_pki: bool = True
-
-
 @config(config=ConfigDict(frozen=True))
 class QuantizedAllReduceConfig:
     """Configuration Object for ``additional_config["quantized_all_reduce_config"]``.
@@ -926,7 +918,6 @@ class AscendConfig:
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
-    hy4_index_pool_config: Hy4IndexPoolConfig = dataclasses.field(default_factory=Hy4IndexPoolConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
 
     # ---- sub-configs declared later in this module ----

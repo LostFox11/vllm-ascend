@@ -9,41 +9,15 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.ops import hy4_keypool
 
 
 class TestHy4IndexPool(unittest.TestCase):
-    def test_defaults_and_explicit_overrides(self):
-        cases = (
-            (None, (True, True)),
-            ({}, (True, True)),
-            ({"enable_keypool": False}, (False, True)),
-            ({"enable_pki": False}, (True, False)),
-            ({"enable_keypool": False, "enable_pki": False}, (False, False)),
-            ({"enable_keypool": True, "enable_pki": True}, (True, True)),
-        )
-        for overrides, expected in cases:
-            with self.subTest(overrides=overrides):
-                options = {} if overrides is None else {"hy4_index_pool_config": overrides}
-                config = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), **options)
-                with (
-                    patch.object(hy4_keypool, "get_ascend_config", return_value=config),
-                    patch.object(hy4_keypool, "_flashinfer_ops_available", return_value=True),
-                ):
-                    self.assertEqual(hy4_keypool.keypool_enabled(), expected[0])
-                    self.assertEqual(hy4_keypool.pki_enabled(), expected[1])
-        with patch.object(hy4_keypool, "get_ascend_config", side_effect=RuntimeError):
-            self.assertFalse(hy4_keypool.keypool_enabled())
-            self.assertFalse(hy4_keypool.pki_enabled())
-
     def test_pki_admission_for_expanded_paged_geometry(self):
         query = torch.zeros((16 * 6, 16, 128), dtype=torch.bfloat16)
         pages = torch.empty((2, 16, 1, 128), dtype=torch.float8_e4m3fn)
         table = torch.zeros((16, 16384), dtype=torch.int32)
-        config = SimpleNamespace(hy4_index_pool_config=SimpleNamespace(enable_pki=True))
         with (
-            patch.object(hy4_keypool, "get_ascend_config", return_value=config),
             patch.object(hy4_keypool, "is_950", return_value=True),
             patch.object(hy4_keypool, "_flashinfer_ops_available", return_value=True),
         ):
@@ -79,15 +53,17 @@ class TestFlashInferAvailability(unittest.TestCase):
     def setUp(self):
         hy4_keypool._flashinfer_ops_available.cache_clear()
         hy4_keypool._pki_metadata.cache_clear()
-        config = SimpleNamespace(hy4_index_pool_config=SimpleNamespace(enable_keypool=True, enable_pki=True))
-        self.config_patch = patch.object(hy4_keypool, "get_ascend_config", return_value=config)
-        self.config_patch.start()
-        self.addCleanup(self.config_patch.stop)
         self.addCleanup(hy4_keypool._flashinfer_ops_available.cache_clear)
         self.addCleanup(hy4_keypool._pki_metadata.cache_clear)
 
     def test_independent_operator_availability(self):
         op = Mock()
+        raw = torch.zeros((1, 4, 128), dtype=torch.bfloat16)
+        projection = torch.zeros((256, 128))
+        ape, gamma = torch.zeros((4, 128)), torch.ones(128)
+        query = torch.zeros((1, 16, 128), dtype=torch.bfloat16)
+        pages = torch.empty((1, 16, 1, 128), dtype=torch.float8_e4m3fn)
+        table = torch.zeros((1, 1), dtype=torch.int32)
         cases = (
             (None, (False, False)),
             (SimpleNamespace(), (False, False)),
@@ -113,20 +89,21 @@ class TestFlashInferAvailability(unittest.TestCase):
             ),
         )
         for module, expected in cases:
-            with self.subTest(expected=expected, module=module), patch.dict(sys.modules, {"flashinfer": module}):
+            with (
+                self.subTest(expected=expected, module=module),
+                patch.dict(sys.modules, {"flashinfer": module}),
+                patch.object(hy4_keypool, "is_950", return_value=True),
+            ):
                 hy4_keypool._flashinfer_ops_available.cache_clear()
                 self.assertEqual((hy4_keypool.keypool_enabled(), hy4_keypool.pki_enabled()), expected)
+                self.assertEqual(hy4_keypool.supports_decode_keypool(raw, projection, ape, gamma), expected[0])
+                self.assertEqual(hy4_keypool.supports_decode_pki(query, pages, table, 16, 4), expected[1])
+                self.assertEqual(
+                    hy4_keypool.supports_prefill_pki(query, 1, 2048, 512, tp_shard=False, ratio=4, budget=511),
+                    expected[1],
+                )
                 self.assertEqual((hy4_keypool.keypool_enabled(), hy4_keypool.pki_enabled()), expected)
                 self.assertEqual(hy4_keypool._flashinfer_ops_available.cache_info().misses, 2)
-
-    def test_disabled_paths_do_not_probe_flashinfer(self):
-        config = SimpleNamespace(hy4_index_pool_config=SimpleNamespace(enable_keypool=False, enable_pki=False))
-        with (
-            patch.object(hy4_keypool, "get_ascend_config", return_value=config),
-            patch.object(hy4_keypool, "_flashinfer_ops_available", side_effect=AssertionError("unexpected probe")),
-        ):
-            self.assertFalse(hy4_keypool.keypool_enabled())
-            self.assertFalse(hy4_keypool.pki_enabled())
 
     def test_import_failures_other_than_missing_flashinfer_propagate(self):
         original_import = builtins.__import__

@@ -4,7 +4,6 @@ from functools import lru_cache
 
 import torch
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 
@@ -40,20 +39,11 @@ def _flashinfer_ops_available(*operators: str) -> bool:
 
 
 def keypool_enabled():
-    try:
-        enabled = get_ascend_config().hy4_index_pool_config.enable_keypool
-    except RuntimeError:
-        # Standalone operator callers have no initialized engine config.
-        return False
-    return enabled and _flashinfer_ops_available("key_pool_norm")
+    return _flashinfer_ops_available("key_pool_norm")
 
 
 def pki_enabled():
-    try:
-        enabled = get_ascend_config().hy4_index_pool_config.enable_pki
-    except RuntimeError:
-        return False
-    return enabled and _flashinfer_ops_available("pool_key_indexer", "pool_key_indexer_metadata")
+    return _flashinfer_ops_available("pool_key_indexer", "pool_key_indexer_metadata")
 
 
 def pool_complete_groups(raw, wk, gate, ape, *, gamma=None, eps=1e-6, rope=None):
