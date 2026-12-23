@@ -54,7 +54,7 @@ def c8_sparse_attention(
     """Run CANN sparse MLA with one packed C8 tensor as both key and value."""
     if _use_hy4_qsfa(query, kv, indices, sink, layout):
         return torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
-            query, kv, indices, sink, scale, layout.get("actual_seq_lengths_kv"), layout.get("block_table")
+            query, kv, indices, sink, scale, layout.get("actual_seq_lengths_kv"), block_table=layout.get("block_table")
         )
 
     from cann_ops_transformer import kv_quant_sparse_flash_attention

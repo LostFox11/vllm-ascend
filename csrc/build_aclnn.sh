@@ -214,7 +214,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "kv_quant_sparse_flash_attention_vllm"
         "fused_sparse_attention_overlap_c8"
         "hy4_kv_quant_sparse_flash_attention"
-        "hy4_dfly_kv_quant_sparse_flash_attention"
         "kv_quant_sparse_attn_sharedkv_metadata"
         "hc_post"
         "hc_pre"

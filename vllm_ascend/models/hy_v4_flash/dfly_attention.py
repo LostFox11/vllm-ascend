@@ -54,7 +54,7 @@ def dfly_physical_slots(
 def draft_c8_attention(query, cache, query_kv, slots, sink, scale):
     """Attend to the target's strided C8 payload and the draft's own KV in one softmax."""
     batch, width, _ = query_kv.shape
-    return torch.ops._C_ascend.npu_hy4_dfly_kv_quant_sparse_flash_attention(
+    return torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
         query.unflatten(0, (batch, width)),
         cache.view(FP8).view(1, cache.shape[0], 1, -1),
         slots,
@@ -236,7 +236,7 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
             and query.dtype == torch.bfloat16
             and self.local_heads in _HY4_QSFA_LOCAL_HEADS
             and 0 < width <= _LOCAL_TILE
-            and hasattr(torch.ops._C_ascend, "npu_hy4_dfly_kv_quant_sparse_flash_attention")
+            and hasattr(torch.ops._C_ascend, "npu_hy4_kv_quant_sparse_flash_attention")
         )
         if use_qsfa and shared_history.shape[-1] != _HISTORY_TOPK:
             logger.warning_once(

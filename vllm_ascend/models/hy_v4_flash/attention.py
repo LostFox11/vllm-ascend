@@ -1519,7 +1519,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             sink,
             self.scale,
             None,
-            table.contiguous(),
+            block_table=table.contiguous(),
         )
         return context.view(batch * slots, 32, 512)
 

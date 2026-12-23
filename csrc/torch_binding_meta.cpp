@@ -355,7 +355,7 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_meta(
 
 at::Tensor npu_hy4_kv_quant_sparse_flash_attention_meta(
     const at::Tensor& query, const at::Tensor&, const at::Tensor&, const at::Tensor&, double,
-    const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&) {
+    const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&) {
     TORCH_CHECK(query.dim() == 4, "HY4 sparse attention expects a BSND query");
     auto shape = query.sym_sizes().vec();
     shape[3] = 512;
@@ -1751,7 +1751,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
     ops.impl("npu_hy4_kv_quant_sparse_flash_attention", &vllm_ascend::meta::npu_hy4_kv_quant_sparse_flash_attention_meta);
-    ops.impl("npu_hy4_dfly_kv_quant_sparse_flash_attention", &vllm_ascend::meta::npu_hy4_kv_quant_sparse_flash_attention_meta);
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm",
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_vllm_meta);
     // Fused sparse attention overlap

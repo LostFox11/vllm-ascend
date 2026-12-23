@@ -156,6 +156,20 @@ def test_dfly_reads_physical_slots(heads, sidecar_bytes, block_size, topk, monke
     expected = _reference(query, key, value, selected, selected >= 0, sinks, scale)
     torch.testing.assert_close(actual.cpu().float(), expected, atol=2e-3, rtol=2e-2)
     torch.testing.assert_close(history.cpu(), before.cpu(), rtol=0, atol=0)
+    if (heads, sidecar_bytes, block_size, topk) == (4, 280, 512, 2048):
+        # Preserve the upstream seventh positional argument as well as dfly_kv=.
+        local_offsets = (tail - topk).masked_fill(tail < 0, -1).npu()
+        slots = dfly_attention.dfly_physical_slots(shared_history, local_offsets, table.npu(), block_size)
+        positional = torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
+            query_npu.view(batch, width, heads, 576),
+            history.view(torch.float8_e4m3fn).view(1, history_rows, 1, -1),
+            slots,
+            sinks.npu(),
+            scale,
+            None,
+            local.view(torch.float8_e4m3fn),
+        )
+        torch.testing.assert_close(positional, actual, rtol=0, atol=0)
 
 
 def test_dfly_rejects_noncontiguous_target_kv():
@@ -167,8 +181,21 @@ def test_dfly_rejects_noncontiguous_target_kv():
     sinks = torch.zeros(4, device="npu")
 
     with pytest.raises(RuntimeError, match="requires contiguous target KV storage"):
-        torch.ops._C_ascend.npu_hy4_dfly_kv_quant_sparse_flash_attention(
+        torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
             query, cache[:, ::2], indices, sinks, 576**-0.5, dfly_kv=local
+        )
+
+
+def test_qsfa_rejects_mixed_dfly_and_paged_layouts():
+    assert enable_custom_op()
+    query = torch.zeros((1, 1, 32, 576), dtype=torch.bfloat16, device="npu")
+    kv = torch.zeros((1, 64, 1, C8_ROW_BYTES), dtype=torch.float8_e4m3fn, device="npu")
+    ids = torch.zeros((1, 1, 1, 2048), dtype=torch.int32, device="npu")
+    sink = torch.zeros(32, device="npu")
+    table = torch.zeros((1, 1), dtype=torch.int32, device="npu")
+    with pytest.raises(RuntimeError, match="mutually exclusive"):
+        torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
+            query, kv, ids, sink, 576**-0.5, dfly_kv=kv[:, :1, 0], block_table=table
         )
 
 
@@ -280,6 +307,6 @@ def test_hy4_raw_paged_decode_matches_compact_pipeline(slots, block, columns):
         fuse_metadata=True,
     )
     actual = torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
-        query, cache.view(-1, block, 1, 1000), positions.unsqueeze(2), sink, scale, None, table
+        query, cache.view(-1, block, 1, 1000), positions.unsqueeze(2), sink, scale, None, block_table=table
     )
     torch.testing.assert_close(actual.flatten(0, 1), expected, rtol=0, atol=0)

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-CANN-Open-Software-License-Agreement-2.0
 #pragma once
-#include "hy4_kv_quant_sparse_flash_attention_tiling_data.h"
 #include "qsfa_a5_bsnd_service_cube.h"
 
 namespace qsfa_a5_bsnd {
@@ -17,8 +16,41 @@ constexpr R::CastTrait BfRoundOdd{R::RegLayout::ONE, R::SatMode::NO_SAT, R::Mask
 
 // Convert logical IDs to bounded record numbers. Keep their original lane order,
 // including duplicates. The last occupied tile may follow arbitrary empty tiles.
-template <bool Trim, int Width, bool Paged, bool MultiUnit = false>
+template <bool Trim, int Width = TopK>
 __simd_vf__ inline void ResolveIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias, __ubuf__ int32_t *count,
+                                   uint32_t visible, uint32_t localRows) {
+    auto all = R::CreateMask<uint32_t, R::MaskPattern::ALL>();
+    R::RegTensor<uint32_t> id, safe, invalid, zero, latest, block, selected;
+    R::RegTensor<float> minusInf, noBias, w;
+    R::MaskReg live;
+    R::Duplicate(invalid, ~0U);
+    R::Duplicate(zero, 0U);
+    R::Duplicate(latest, 0U);
+    R::Duplicate(noBias, 0.F);
+    R::Duplicate(minusInf, Excluded);
+    for (uint16_t c = 0; c < Width / 64; ++c) {
+        R::LoadAlign(id, ids + c * 64);
+        const uint32_t limit = Width > TopK && c < KTile / 64 ? localRows : visible;
+        R::CompareScalar<uint32_t, CMPMODE::LT>(live, id, limit, all);
+        R::Select(safe, id, invalid, live);
+        R::Select(w, noBias, minusInf, live);
+        R::StoreAlign(ids + c * 64, safe, all);
+        R::StoreAlign(bias + c * 64, w, all);
+        if constexpr (Trim) {
+            R::Duplicate(block, static_cast<uint32_t>(c / 2 + 1));
+            R::Select(selected, block, zero, live);
+            R::Max(latest, latest, selected, all);
+        }
+    }
+    if constexpr (Trim) {
+        R::Reduce<R::ReduceType::MAX, uint32_t, uint32_t, R::MaskMergeMode::ZEROING>(selected, latest, all);
+        R::StoreAlign<uint32_t, R::StoreDist::DIST_FIRST_ELEMENT_B32>((__ubuf__ uint32_t *)count, selected, all);
+    }
+    R::LocalMemBar<R::MemType::VEC_STORE, R::MemType::VEC_LOAD>();
+}
+
+template <bool Trim, int Width, bool MultiUnit = false>
+__simd_vf__ inline void ResolvePagedIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias, __ubuf__ int32_t *count,
                                    uint32_t visible, __ubuf__ uint32_t *table, uint32_t pageCount,
                                    uint32_t pageSize, uint32_t pageMultiplier) {
     auto all = R::CreateMask<uint32_t, R::MaskPattern::ALL>();
@@ -39,7 +71,7 @@ __simd_vf__ inline void ResolveIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias,
     for (uint16_t c = 0; c < slots / 64; ++c) {
         // The unsigned bounds check below also rejects negative int32 IDs.
         R::LoadAlign(id, ids + c * 64);
-        if constexpr (Paged) {
+        {
             // The DMA reads exactly Width integers. Mask the two partial vectors before page lookup.
             auto present = R::UpdateMask<uint32_t>(remaining);
             R::Select(id, id, invalid, present);
@@ -62,8 +94,6 @@ __simd_vf__ inline void ResolveIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias,
             R::Sub(offset, id, base, all);
             R::Muls(base, physical, MultiUnit ? pageSize : 64U, all);
             R::Add(id, base, offset, all);
-        } else {
-            R::CompareScalar<uint32_t, CMPMODE::LT>(live, id, visible, all);
         }
         R::Select(safe, id, invalid, live);
         R::Select(w, noBias, minusInf, live);
@@ -127,17 +157,17 @@ __simd_vf__ inline void PackRecords(__ubuf__ uint8_t *raw, __ubuf__ BF *dst, __u
     }
 }
 
-// Statistics occupy two alternating banks. Each AIV owns 16 query heads.
+// Statistics use two alternating banks with capacity for 16 heads per AIV.
 template <bool First>
 __simd_vf__ inline void Softmax(__ubuf__ float *scores, __ubuf__ float *bias, __ubuf__ BF *prob, __ubuf__ float *old,
-                                __ubuf__ float *next, float scale, __ubuf__ float *sinks) {
+                                __ubuf__ float *next, float scale, __ubuf__ float *sinks, uint16_t liveHeads) {
     auto all = R::CreateMask<float, R::MaskPattern::ALL>();
     auto b16 = R::CreateMask<BF, R::MaskPattern::ALL>();
     R::RegTensor<float> w0, w1, x, y, prevMax, prevSum, peak, peak0, decay, den, den0;
     R::RegTensor<BF> a, b, packed, other;
     R::LoadAlign(w0, bias);
     R::LoadAlign(w1, bias + 64);
-    for (uint16_t h = 0; h < HalfHeads; ++h) {
+    for (uint16_t h = 0; h < liveHeads; ++h) {
         if constexpr (First) {
             R::LoadAlign<float, R::LoadDist::DIST_BRC_B32>(prevMax, sinks + h);
             R::Duplicate(prevSum, 1.F);
@@ -178,7 +208,7 @@ __simd_vf__ inline void Softmax(__ubuf__ float *scores, __ubuf__ float *bias, __
 }
 
 template <bool First, bool Last>
-__simd_vf__ inline void Finish(__ubuf__ float *pv, __ubuf__ float *acc, __ubuf__ BF *out, __ubuf__ float *stats) {
+__simd_vf__ inline void Finish(__ubuf__ float *pv, __ubuf__ float *acc, __ubuf__ BF *out, __ubuf__ float *stats, uint16_t liveHeads) {
     auto all = R::CreateMask<float, R::MaskPattern::ALL>();
     auto b16 = R::CreateMask<BF, R::MaskPattern::ALL>();
     R::RegTensor<float> factor, den, one, inv, x, y, prev;
@@ -186,7 +216,7 @@ __simd_vf__ inline void Finish(__ubuf__ float *pv, __ubuf__ float *acc, __ubuf__
     // The last 16 lanes of this statistics bank hold one reciprocal per head.
     constexpr int inverseOffset = 3 * HalfHeads;
     if constexpr (Last) {
-        uint32_t headCount = HalfHeads;
+        uint32_t headCount = liveHeads;
         auto activeHeads = R::UpdateMask<float>(headCount);
         R::LoadAlign(den, stats + HalfHeads);
         R::Duplicate(one, 1.F);
@@ -195,7 +225,7 @@ __simd_vf__ inline void Finish(__ubuf__ float *pv, __ubuf__ float *acc, __ubuf__
         R::StoreAlign(stats + inverseOffset, inv, activeHeads);
         R::LocalMemBar<R::MemType::VEC_STORE, R::MemType::VEC_LOAD>();
     }
-    for (uint16_t h = 0; h < HalfHeads; ++h) {
+    for (uint16_t h = 0; h < liveHeads; ++h) {
         if constexpr (!First) {
             R::LoadAlign<float, R::LoadDist::DIST_BRC_B32>(factor, stats + 32 + h);
         }

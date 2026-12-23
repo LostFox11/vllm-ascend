@@ -15,6 +15,8 @@ struct Hy4QsfaTilingData {
     int32_t queryRows;
     int32_t kvRows;
     float scale;
+    int32_t rowBytes;
+    int32_t queryHeads;
     int32_t physicalPages;
     int32_t tableColumns;
     uint32_t pageSize;

@@ -15,8 +15,9 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
     const auto* indices = context->GetInputShape(2);
     const auto* sinks = context->GetInputShape(3);
     const auto* lengths = context->GetOptionalInputShape(4);
-    const auto* table = context->GetOptionalInputShape(5);
-    if (query == nullptr || kv == nullptr || indices == nullptr || sinks == nullptr) {
+    const auto* draft = context->GetOptionalInputShape(5);
+    const auto* table = context->GetOptionalInputShape(6);
+    if (query == nullptr || kv == nullptr || indices == nullptr || sinks == nullptr || (draft && table)) {
         return ge::GRAPH_FAILED;
     }
 
@@ -32,39 +33,48 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
     const auto sk = k.GetDim(1);
     const auto heads = q.GetDim(2);
     const auto width = ids.GetDim(3);
-    if (q.GetDim(3) != 576 || k.GetDim(2) != 1 || ids.GetDim(0) != batch ||
-        ids.GetDim(1) != sq || ids.GetDim(2) != 1 || sink.GetDim(0) != heads) {
+    const bool supportedHeads = heads == 32 || (draft && (heads == 4 || heads == 8 || heads == 16)) ||
+                                (!draft && heads == 64);
+    if (!supportedHeads || q.GetDim(3) != 576 || k.GetDim(2) != 1 || sink.GetDim(0) != heads ||
+        ids.GetDim(0) != batch || ids.GetDim(1) != sq || ids.GetDim(2) != 1) {
         return ge::GRAPH_FAILED;
     }
 
-    const bool dense = table == nullptr && k.GetDim(0) == batch && k.GetDim(3) == 656;
-    // A request's verification queries share one block table. The explicit token IDs
-    // already encode causal visibility and padding. No compact lengths are needed.
-    const bool rawPaged = table != nullptr && lengths == nullptr && k.GetDim(3) == qsfa_a5_bsnd::RawCacheBytes &&
+    // DFly shares one paged history across requests and prepends a tile of local causal slots.
+    if (draft) {
+        const auto& local = draft->GetStorageShape();
+        if (lengths || batch < 1 || sq < 1 || sq > 128 || batch > 768 / sq ||
+            k.GetDim(0) != 1 || sk < 1 || sk > INT32_MAX || k.GetDim(3) < 656 || k.GetDim(3) > INT32_MAX ||
+            k.GetDim(3) % sizeof(uint32_t) || ids.GetDim(3) != 2048 + 128 ||
+            local.GetDimNum() != 3 || local.GetDim(0) != batch || local.GetDim(1) != sq || local.GetDim(2) != 656) {
+            return ge::GRAPH_FAILED;
+        }
+    }
+    const bool dense = !draft && !table && k.GetDim(0) == batch && k.GetDim(3) == 656;
+    const bool original = dense && heads == 32 && width == 2048;
+    const bool window = dense && heads == 64 && width == 512 && sk == 512;
+    const bool validTable = table && table->GetStorageShape().GetDimNum() == 2 &&
+                            table->GetStorageShape().GetDim(0) == batch;
+    const bool paged = validTable && k.GetDim(3) == 656 && sk == 64 && heads == 32 && width == 2054 &&
+                       k.GetDim(0) > 0 && k.GetDim(0) <= INT32_MAX / 64 &&
+                       table->GetStorageShape().GetDim(1) == 33;
+    const bool rawPaged = validTable && !lengths && k.GetDim(3) == qsfa_a5_bsnd::RawCacheBytes &&
                           sk >= qsfa_a5_bsnd::PageUnit && sk <= qsfa_a5_bsnd::MaxPageSize &&
-                          sk % qsfa_a5_bsnd::PageUnit == 0 &&
-                          k.GetDim(0) > 0 && k.GetDim(0) <= std::numeric_limits<int32_t>::max() / sk &&
+                          sk % qsfa_a5_bsnd::PageUnit == 0 && k.GetDim(0) > 0 && k.GetDim(0) <= INT32_MAX / sk &&
                           heads == 32 && width == 2048 && (sq == 1 || sq == 6) && batch > 0 && batch <= 768 / sq &&
-                          table->GetStorageShape().GetDimNum() == 2 && table->GetStorageShape().GetDim(0) == batch &&
-                          table->GetStorageShape().GetDim(1) > 0 && table->GetStorageShape().GetDim(1) <= qsfa_a5_bsnd::MaxTablePages;
+                          table->GetStorageShape().GetDim(1) > 0 &&
+                          table->GetStorageShape().GetDim(1) <= qsfa_a5_bsnd::MaxTablePages;
     const auto* kvDesc = context->GetInputDesc(1);
-    const auto* indexDesc = context->GetInputDesc(2);
-    if (kvDesc == nullptr || indexDesc == nullptr ||
-        kvDesc->GetDataType() != (rawPaged ? ge::DT_UINT8 : ge::DT_FLOAT8_E4M3FN) ||
-        indexDesc->GetDataType() != ge::DT_INT32) {
+    if (kvDesc == nullptr || kvDesc->GetDataType() != (rawPaged ? ge::DT_UINT8 : ge::DT_FLOAT8_E4M3FN)) {
         return ge::GRAPH_FAILED;
     }
-    const bool original = dense && heads == 32 && width == 2048;
     const bool prefill = original && lengths == nullptr && batch == 1 && sq >= 512 && sq <= 8192 &&
                          sk >= 2048 && sk <= std::numeric_limits<int32_t>::max();
-    const bool decode = lengths != nullptr && batch > 0 && batch <= 768 && sq == 1 &&
-                        lengths->GetStorageShape().GetDimNum() == 1 && lengths->GetStorageShape().GetDim(0) == batch;
-    const bool window = decode && dense && heads == 64 && width == 512 && sk == 512;
-    const bool paged = decode && table != nullptr && k.GetDim(3) == 656 && heads == 32 && width == 2054 && sk == 64 &&
-                       k.GetDim(0) > 0 && k.GetDim(0) <= std::numeric_limits<int32_t>::max() / 64 &&
-                       table->GetStorageShape().GetDimNum() == 2 && table->GetStorageShape().GetDim(0) == batch &&
-                       table->GetStorageShape().GetDim(1) == 33;
-    if (!prefill && !(decode && original && sk == 2048) && !window && !paged && !rawPaged) {
+    const bool decode = (original || window || paged) && lengths != nullptr && batch > 0 && batch <= 768 &&
+                        sq == 1 && (!original || sk == 2048) &&
+                        lengths->GetStorageShape().GetDimNum() == 1 &&
+                        lengths->GetStorageShape().GetDim(0) == batch;
+    if (!prefill && !decode && !draft && !rawPaged) {
         OP_LOGE(context->GetNodeName(), "Unsupported HY4 QSFA batch or sequence geometry.");
         return ge::GRAPH_FAILED;
     }
@@ -87,20 +97,20 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
     const uint32_t waves = (rows + maximum - 1) / maximum;
     const uint32_t cores = (rows + waves - 1) / waves;
     context->SetBlockDim(platform.CalcTschBlockDim(2 * cores, cores, 2 * cores));
-    // Each window row occupies two independent 32-head work items.
-    context->SetTilingKey(rawPaged ? 4 : paged ? 3 : window ? 2 : decode ? 1 : 0);
+    // Preserve the upstream DFly key (2); sliding windows use a separate key.
+    context->SetTilingKey(draft ? 2 : rawPaged ? 4 : paged ? 3 : window ? 5 : decode ? 1 : 0);
     workspace[0] = platform.GetLibApiWorkSpaceSize() + static_cast<uint64_t>(rows) * 64;
     if (prefill && qsfa_a5_bsnd::UseSharedDecodedKv(rows, static_cast<uint32_t>(sk))) {
         workspace[0] += (1 + static_cast<uint64_t>(sk)) * 576 * sizeof(uint16_t);
     }
     const int32_t columns = rawPaged ? static_cast<int32_t>(table->GetStorageShape().GetDim(1)) : (paged ? 33 : 0);
-    const auto capacity = columns ? columns * sk : sk;
     const uint32_t pageSize = rawPaged ? static_cast<uint32_t>(sk) : qsfa_a5_bsnd::PageUnit;
     const uint32_t units = pageSize / qsfa_a5_bsnd::PageUnit;
-    // For units == 1 the shift alone gives the page index; 2^32 would not fit in uint32_t.
     const uint32_t multiplier = units == 1 ? 0 : static_cast<uint32_t>(((1ULL << 32) + units - 1) / units);
-    *data = {static_cast<int32_t>(batch), static_cast<int32_t>(sq), static_cast<int32_t>(capacity),
-             *scale, (paged || rawPaged) ? static_cast<int32_t>(k.GetDim(0)) : 0, columns, pageSize, multiplier};
+    *data = {static_cast<int32_t>(batch), static_cast<int32_t>(sq),
+             columns ? static_cast<int32_t>(columns * sk) : static_cast<int32_t>(sk), *scale,
+             static_cast<int32_t>(k.GetDim(3)), static_cast<int32_t>(heads),
+             columns ? static_cast<int32_t>(k.GetDim(0)) : 0, columns, pageSize, multiplier};
     return ge::GRAPH_SUCCESS;
 }
 
