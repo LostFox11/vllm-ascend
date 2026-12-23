@@ -10,6 +10,11 @@ from vllm_ascend.logger import init_logger_ascend
 
 logger = init_logger_ascend(__name__)
 
+# Match the FlashInfer PoolKeyIndexer and metadata operator limits.
+PKI_MAX_QUERY_ROWS = 32768
+PKI_MAX_POOLS = 262144
+PKI_MAX_TABLE_WIDTH = 16384
+
 
 def keypool_enabled():
     return os.getenv("VLLM_ASCEND_HY4_KEYPOOL", "0") == "1"
@@ -76,8 +81,8 @@ def supports_prefill_pki(query, rows, visible, pool_rows, *, tp_shard, ratio, bu
         and not tp_shard
         and (ratio, budget) == (4, 511)
         and query.shape[-2:] == (16, 128)
-        and 1 <= rows <= min(8192, visible)
-        and visible // ratio <= min(65536, pool_rows)
+        and 1 <= rows <= min(PKI_MAX_QUERY_ROWS, visible)
+        and visible // ratio <= min(PKI_MAX_POOLS, pool_rows)
         and _supports_pki_schedule(query.device, rows, visible // ratio)
     )
 
@@ -128,7 +133,7 @@ def supports_decode_pki(query, pages, table, max_groups, ratio):
         and pages.dtype == torch.float8_e4m3fn
         and pages.shape[1] in (16, 128)
         and table.dtype == torch.int32
-        and table.shape[1] <= 4096
-        and max_groups <= 65536
+        and 1 <= table.shape[1] <= PKI_MAX_TABLE_WIDTH
+        and 0 <= max_groups <= PKI_MAX_POOLS
         and _supports_pki_schedule(query.device, query.shape[0], max_groups)
     )

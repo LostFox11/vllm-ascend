@@ -24,7 +24,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.ops.hy4_keypool import pool_key_indices, supports_decode_pki, supports_prefill_pki
+from vllm_ascend.ops.hy4_keypool import PKI_MAX_QUERY_ROWS, pool_key_indices, supports_decode_pki, supports_prefill_pki
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     BATCH_VERIFY_MAX_QUERIES,
@@ -772,7 +772,7 @@ def _attend_eager(
                         cached_groups = groups
                     q_index, w_index = index_query[lo:hi], index_weight[lo:hi]
                     c8_rows = min(compressed_indexer.C8_BATCH_ROWS, (loop_stop - lo) // chunk * chunk)
-                    pki_rows = min(compressed_indexer.C8_BATCH_ROWS, loop_stop - lo)
+                    pki_rows = min(PKI_MAX_QUERY_ROWS, loop_stop - lo)
                     pki_end = lo + pki_rows
                     pki_visible = seq_len - (stop - pki_end)
                     if lo < li_c8_end:
