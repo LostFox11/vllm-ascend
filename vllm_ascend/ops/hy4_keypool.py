@@ -14,6 +14,7 @@ logger = init_logger_ascend(__name__)
 PKI_MAX_QUERY_ROWS = 32768
 PKI_MAX_POOLS = 262144
 PKI_MAX_TABLE_WIDTH = 16384
+PKI_MAX_PHYSICAL_PAGES = 2**24
 
 
 def keypool_enabled():
@@ -131,7 +132,9 @@ def supports_decode_pki(query, pages, table, max_groups, ratio):
         and ratio == 4
         and query.shape[-2:] == (16, 128)
         and pages.dtype == torch.float8_e4m3fn
-        and pages.shape[1] in (16, 128)
+        and 1 <= pages.shape[0] <= PKI_MAX_PHYSICAL_PAGES
+        and 16 <= pages.shape[1] <= 1024
+        and pages.shape[1] % 16 == 0
         and table.dtype == torch.int32
         and 1 <= table.shape[1] <= PKI_MAX_TABLE_WIDTH
         and 0 <= max_groups <= PKI_MAX_POOLS
