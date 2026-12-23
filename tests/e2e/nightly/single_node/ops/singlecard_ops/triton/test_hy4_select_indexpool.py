@@ -278,17 +278,19 @@ def test_graph_replay_seeds_only_imported_history_before_decode_tail():
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("block_size", [64, 128, 512])
+# The 66-page case exercises a second tile per split and a partial final tile.
+@pytest.mark.parametrize("block_size, num_pages", [(64, 2), (128, 2), (512, 2), (64, 66)])
 @torch.inference_mode()
-def test_c8_graph_admission_refreshes_recycled_pages_and_scales(block_size):
+def test_c8_graph_admission_refreshes_recycled_pages_and_scales(block_size, num_pages):
     batch, ratio, queries = 16, 4, 6
     groups = block_size // ratio
-    cache = torch.zeros(batch * 2 * block_size, 1000, device="npu", dtype=torch.uint8)
-    table = torch.arange(batch * 2, dtype=torch.int32).reshape(batch, 2).flip(1).npu()
-    pages = torch.zeros(batch * 2, groups, 1, 128, dtype=torch.float8_e4m3fn, device="npu")
-    scales = torch.ones(batch * 2, groups, 1, device="npu")
+    cache = torch.zeros(batch * num_pages * block_size, 1000, device="npu", dtype=torch.uint8)
+    table = torch.arange(batch * num_pages, dtype=torch.int32).reshape(batch, num_pages).flip(1).npu()
+    pages = torch.zeros(batch * num_pages, groups, 1, 128, dtype=torch.float8_e4m3fn, device="npu")
+    scales = torch.ones(batch * num_pages, groups, 1, device="npu")
     flags = torch.zeros(batch, dtype=torch.int32, device="npu")
-    lengths = torch.full((batch,), block_size + 15, dtype=torch.int64, device="npu")
+    length = (num_pages - 1) * block_size + 15
+    lengths = torch.full((batch,), length, dtype=torch.int64, device="npu")
     lengths[-1] = 0
 
     def seed():
@@ -303,14 +305,14 @@ def test_c8_graph_admission_refreshes_recycled_pages_and_scales(block_size):
     for slot, magnitude in ((0, 1.0), (9, 160.0)):
         if slot:
             table.copy_(table.roll(slot, 0))
-        keys = torch.full((groups * 2, 128), magnitude, device="npu")
+        keys = torch.full((groups * num_pages, 128), magnitude, device="npu")
         pool_cache_ops.copy_pool_keys(cache, table[slot], keys, 0, block_size, ratio, write=True)
         flags.zero_()
         flags[slot] = 1
         flags[-1] = 1
         expected, reference = pages.clone(), scales.clone()
         pool_cache_ops.refresh_pages(
-            cache, expected, table[slot], block_size, block_size + 15 - queries, scales=reference
+            cache, expected, table[slot], block_size, length - queries, scales=reference
         )
         graph.replay()
         assert torch.equal(pages.view(torch.uint8).cpu(), expected.view(torch.uint8).cpu())
