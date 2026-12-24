@@ -9,7 +9,6 @@ from torch import nn
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
-from vllm_ascend.models.hy_v4_flash.hy4_keypool import pki_enabled
 
 from .attention_metadata import DFlyAttentionMetadataBuilder
 
@@ -49,7 +48,7 @@ class AscendDFlyTargetReuse:
         self.unique_index_layers = tuple(dict.fromkeys(self.index_layers))
         self.snapshots = torch.empty(
             (len(self.unique_index_layers), max_num_tokens, draft.config.target_index_topk),
-            dtype=torch.int32 if pki_enabled() else torch.int64,
+            dtype=torch.int64,
             device=device,
         )
         slots = {source: index for index, source in enumerate(self.unique_index_layers)}
