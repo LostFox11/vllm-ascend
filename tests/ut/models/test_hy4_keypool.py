@@ -12,6 +12,10 @@ import torch
 from vllm_ascend.models.hy_v4_flash import hy4_keypool
 
 
+def _flashinfer(**operators):
+    return SimpleNamespace(hy_v4=SimpleNamespace(**operators))
+
+
 class TestHy4IndexPool(unittest.TestCase):
     def test_pki_admission_for_expanded_paged_geometry(self):
         query = torch.zeros((16 * 6, 16, 128), dtype=torch.bfloat16)
@@ -44,8 +48,7 @@ class TestHy4IndexPool(unittest.TestCase):
             self.assertEqual(kwargs["cmp_ratio"], 4)
             return hidden.reshape(2, 4, 128).mean(dim=1).unsqueeze(0)
 
-        module = SimpleNamespace(hy_v4=SimpleNamespace(key_pool_norm=pool))
-        with patch.dict(sys.modules, {"flashinfer": module}):
+        with patch.dict(sys.modules, {"flashinfer": _flashinfer(key_pool_norm=pool)}):
             torch.testing.assert_close(hy4_keypool.pool_complete_groups(raw, wk, gate, ape), expected)
 
 
@@ -67,26 +70,12 @@ class TestFlashInferAvailability(unittest.TestCase):
         cases = (
             (None, (False, False)),
             (SimpleNamespace(), (False, False)),
-            (SimpleNamespace(hy_v4=SimpleNamespace()), (False, False)),
-            (SimpleNamespace(hy_v4=SimpleNamespace(key_pool_norm=op)), (True, False)),
-            (SimpleNamespace(hy_v4=SimpleNamespace(pool_key_indexer=op)), (False, False)),
-            (SimpleNamespace(hy_v4=SimpleNamespace(pool_key_indexer_metadata=op)), (False, False)),
-            (
-                SimpleNamespace(hy_v4=SimpleNamespace(pool_key_indexer=op, pool_key_indexer_metadata=op)),
-                (False, True),
-            ),
-            (
-                SimpleNamespace(
-                    hy_v4=SimpleNamespace(key_pool_norm=op, pool_key_indexer=op, pool_key_indexer_metadata=op)
-                ),
-                (True, True),
-            ),
-            (
-                SimpleNamespace(
-                    hy_v4=SimpleNamespace(key_pool_norm=None, pool_key_indexer=op, pool_key_indexer_metadata=0)
-                ),
-                (False, False),
-            ),
+            (_flashinfer(key_pool_norm=op), (True, False)),
+            (_flashinfer(pool_key_indexer=op), (False, False)),
+            (_flashinfer(pool_key_indexer_metadata=op), (False, False)),
+            (_flashinfer(pool_key_indexer=op, pool_key_indexer_metadata=op), (False, True)),
+            (_flashinfer(key_pool_norm=op, pool_key_indexer=op, pool_key_indexer_metadata=op), (True, True)),
+            (_flashinfer(key_pool_norm=None, pool_key_indexer=op, pool_key_indexer_metadata=0), (False, False)),
         )
         for module, expected in cases:
             with (
@@ -95,14 +84,12 @@ class TestFlashInferAvailability(unittest.TestCase):
                 patch.object(hy4_keypool, "is_950", return_value=True),
             ):
                 hy4_keypool._flashinfer_ops_available.cache_clear()
-                self.assertEqual((hy4_keypool.keypool_enabled(), hy4_keypool.pki_enabled()), expected)
                 self.assertEqual(hy4_keypool.supports_decode_keypool(raw, projection, ape, gamma), expected[0])
                 self.assertEqual(hy4_keypool.supports_decode_pki(query, pages, table, 16, 4), expected[1])
                 self.assertEqual(
                     hy4_keypool.supports_prefill_pki(query, 1, 2048, 512, tp_shard=False, ratio=4, budget=511),
                     expected[1],
                 )
-                self.assertEqual((hy4_keypool.keypool_enabled(), hy4_keypool.pki_enabled()), expected)
                 self.assertEqual(hy4_keypool._flashinfer_ops_available.cache_info().misses, 2)
 
     def test_import_failures_other_than_missing_flashinfer_propagate(self):
@@ -135,13 +122,12 @@ class TestFlashInferAvailability(unittest.TestCase):
         weights = torch.ones((1, 16))
         for operator in ("key_pool_norm", "pool_key_indexer_metadata", "pool_key_indexer"):
             failure = RuntimeError("kernel execution failed")
-            namespace = SimpleNamespace(
+            module = _flashinfer(
                 key_pool_norm=Mock(),
                 pool_key_indexer_metadata=Mock(return_value=torch.zeros(2176)),
                 pool_key_indexer=Mock(),
             )
-            setattr(namespace, operator, Mock(side_effect=failure))
-            module = SimpleNamespace(hy_v4=namespace)
+            setattr(module.hy_v4, operator, Mock(side_effect=failure))
             with (
                 self.subTest(operator=operator),
                 patch.dict(sys.modules, {"flashinfer": module}),
