@@ -1501,7 +1501,6 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and table.shape[0] == batch
             and 0 < table.shape[1] <= 16384
             and table.dtype == torch.int32
-            and seq_lens.shape == (batch,)
             and sink is not None
             and sink.shape == (32,)
             and sink.dtype == torch.float32
