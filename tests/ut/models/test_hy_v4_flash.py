@@ -2266,7 +2266,7 @@ def test_fused_decode_keypool_reuses_rope_factors_across_layers(monkeypatch):
         return layer
 
     first, second = make_layer(), make_layer()
-    cache = {"indexer_factors": {}}
+    cache: dict[str, dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]]] = {"indexer_factors": {}}
     selection = (cache, ("tail", 0, 1))
     expected = torch.cat(position_factors(first, positions[::4], False, True), dim=-1)
     for layer in (first, second):

@@ -245,7 +245,7 @@ def test_hy4_decode_routes_and_outputs(paged):
         layout_query="BSND",
         layout_kv="PA_BSND" if paged else "BSND",
         actual_seq_lengths_kv=lengths.npu(),
-        block_table=table.npu() if paged else None,
+        block_table=table.npu() if table is not None else None,
     )
     args = (query.npu(), packed.npu().view(torch.float8_e4m3fn), ids.unsqueeze(2).npu(), sinks.npu())
     assert _use_hy4_qsfa(*args, layout)
