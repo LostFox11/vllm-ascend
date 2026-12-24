@@ -2230,6 +2230,56 @@ def test_indexpool_decode_factors_reuse_only_matching_selection(monkeypatch):
     assert len(shared) == 2
 
 
+def test_fused_decode_keypool_reuses_rope_factors_across_layers(monkeypatch):
+    monkeypatch.setattr(attention, "get_flash_attention_metadata", lambda name: None)
+    monkeypatch.setattr(attention, "is_decode_batch", lambda meta: True)
+    monkeypatch.setattr(attention, "supports_decode_keypool", lambda *args: True)
+    monkeypatch.setattr(attention.FlashIndexPool, "_encode_fp8", lambda self, value, **kwargs: value)
+
+    raw = torch.zeros(8, 128, dtype=torch.bfloat16)
+    positions = torch.arange(8)
+    evaluated = []
+    position_factors = attention.FlashIndexPool._position_factors
+
+    def count_factors(layer, *args):
+        evaluated.append(layer)
+        return position_factors(layer, *args)
+
+    monkeypatch.setattr(attention.FlashIndexPool, "_position_factors", count_factors)
+
+    def pool(_raw, _wk, _gate, _ape, *, rope, **_kwargs):
+        return torch.cat(rope, dim=-1)
+
+    monkeypatch.setattr(attention, "pool_complete_groups", pool)
+
+    def make_layer():
+        layer = attention.FlashIndexPool.__new__(attention.FlashIndexPool)
+        torch.nn.Module.__init__(layer)
+        layer.metadata_layer_name = "test"
+        layer.theta, layer.rope_dim, layer.ratio = 10000.0, 64, 4
+        layer.interleaved, layer.sections = False, None
+        layer._decode_inverse_frequency = None
+        layer.key_projection = torch.nn.Linear(128, 256, bias=False)
+        layer.intra_group_ape = torch.zeros(4, 128)
+        layer.key_norm = torch.nn.RMSNorm(128)
+        layer.eps = 1e-6
+        return layer
+
+    first, second = make_layer(), make_layer()
+    cache = {"indexer_factors": {}}
+    selection = (cache, ("tail", 0, 1))
+    expected = torch.cat(position_factors(first, positions[::4], False, True), dim=-1)
+    for layer in (first, second):
+        torch.testing.assert_close(layer.encode_keys(raw, positions, decode_factor_cache=selection), expected)
+    assert evaluated == [first]
+
+    other = (cache, ("tail", 1, 2))
+    other_positions = positions + 4
+    expected_other = torch.cat(position_factors(second, other_positions[::4], False, True), dim=-1)
+    torch.testing.assert_close(second.encode_keys(raw, other_positions, decode_factor_cache=other), expected_other)
+    assert evaluated == [first, second]
+
+
 def test_quant_swa_does_not_absorb_query_twice():
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
     torch.nn.Module.__init__(layer)

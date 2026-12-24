@@ -117,6 +117,9 @@ def test_full_decode_pool_matches_eight_request_tiles(batch, queries, history):
     snapshot = torch.full((batch, queries, 2048), -2, device=device, dtype=torch.int32)
     assert native(slice(None), snapshot).data_ptr() == snapshot.data_ptr()
     assert torch.equal(snapshot, ref)
+    # Compare padded rows with an independent sentinel, including an all-padded request.
+    expected_padding = torch.full_like(snapshot[v < 0], -1)
+    assert torch.equal(snapshot[v < 0], expected_padding)
     hidden = torch.randn(batch * 2, 4, 128, device=device, dtype=torch.bfloat16)
     wk = torch.randn(128, 128, device=device)
     gate = torch.randn_like(wk)

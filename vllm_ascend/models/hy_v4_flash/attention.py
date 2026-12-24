@@ -245,30 +245,7 @@ class FlashIndexPool(nn.Module):
             weight, multiplier = normalization
             vectors = ((vectors * multiplier[:, None]) * weight).bfloat16()
         decode = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
-        factors = None
-        if decode_factor_cache is not None:
-            cache, selection = decode_factor_cache
-            # Geometry is local to this forward and stream. K positions also depend on the request tile.
-            decode_key = (
-                "indexer_rope",
-                selection,
-                self.theta,
-                self.rope_dim,
-                tuple(self.sections or ()),
-                self.interleaved,
-                self.ratio,
-                positions.shape,
-                vectors.ndim,
-            )
-            factor_table = cache.get("indexer_factors", cache)
-            factors = factor_table.get(decode_key)
-            if factors is not None:
-                logger.info_once("HY4 indexer factors reused")
-        if factors is None:
-            factors = self._position_factors(positions, vectors.ndim == 3, decode)
-            if decode_factor_cache is not None:
-                factor_table[decode_key] = factors
-        cos, sin = factors
+        cos, sin = self._get_position_factors(positions, vectors.ndim == 3, decode, decode_factor_cache)
         nope, rotary = vectors.split((INDEX_DIM - self.rope_dim, self.rope_dim), dim=-1)
         rotary_fp32 = rotary.float()
         even, odd = rotary_fp32[..., ::2], rotary_fp32[..., 1::2]
@@ -294,6 +271,32 @@ class FlashIndexPool(nn.Module):
             ),
             dim=-1,
         )
+
+    def _get_position_factors(self, positions, head_axis, decode, decode_factor_cache):
+        if decode_factor_cache is None:
+            return self._position_factors(positions, head_axis, decode)
+
+        cache, selection = decode_factor_cache
+        # The cache is local to the forward and stream. Key positions also depend on the request tile.
+        decode_key = (
+            "indexer_rope",
+            selection,
+            self.theta,
+            self.rope_dim,
+            tuple(self.sections or ()),
+            self.interleaved,
+            self.ratio,
+            positions.shape,
+            head_axis,
+        )
+        factor_table = cache.get("indexer_factors", cache)
+        factors = factor_table.get(decode_key)
+        if factors is None:
+            factors = self._position_factors(positions, head_axis, decode)
+            factor_table[decode_key] = factors
+        else:
+            logger.info_once("HY4 indexer factors reused")
+        return factors
 
     def _position_factors(self, positions, head_axis, decode):
         inverse = self._decode_inverse_frequency if decode else None
@@ -404,7 +407,9 @@ class FlashIndexPool(nn.Module):
             ):
                 # Each completed group uses its first token's position, including all MRoPE axes.
                 group_positions = positions[..., : groups * self.ratio : self.ratio]
-                factors = self._position_factors(group_positions, head_axis=False, decode=True)
+                factors = self._get_position_factors(
+                    group_positions, head_axis=False, decode=True, decode_factor_cache=decode_factor_cache
+                )
                 wk, gate = self.key_projection.weight.split(INDEX_DIM, dim=0)
                 pooled = pool_complete_groups(
                     raw, wk, gate, self.intra_group_ape, gamma=self.key_norm.weight, eps=self.eps, rope=factors

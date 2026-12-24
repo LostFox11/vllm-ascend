@@ -152,7 +152,9 @@ def select_pages(
                 out=out,
                 backend="ascendc",
             )
-            return indices
+            # PKI metadata encodes lengths, not the individual padded query rows.
+            # Mask in place so a bound DFly snapshot sees the same IDs as paged QSFA.
+            return indices.masked_fill_(visible[..., None] < 0, -1)
         groups, _ = ops.quant_lightning_indexer(
             encoded,
             pages,
